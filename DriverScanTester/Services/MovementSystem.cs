@@ -238,7 +238,7 @@ namespace DriverScanTester.Services
         PositionUnreadable
     }
 
-    public class MovementSystem
+    public partial class MovementSystem
     {
         private readonly GameMemoryService _memoryService;
         private readonly Action<string> _log;
@@ -557,7 +557,6 @@ namespace DriverScanTester.Services
         private volatile bool _postKillCloseMobCheckActive;
         private volatile bool _postKillNormalLootWithheld;
         /// <summary>When the current post-kill phase started (UtcNow) — pink-request TTL guard.</summary>
-        private DateTime _postKillCloseMobCheckSince = DateTime.MinValue;
         /// <summary>Log throttle for the SOD/SOP hold inside the post-kill phase.</summary>
         private bool _postKillCloseMobHoldLogged;
         /// <summary>Log throttle for the close-mob TAB search start of the current phase.</summary>
@@ -594,13 +593,7 @@ namespace DriverScanTester.Services
             }
         }
 
-        /// <summary>
-        /// True while the MoveAndAttackAndLoot post-kill close-mob TAB search is still
-        /// outstanding. The loot system withholds the normal post-kill item cycle while
-        /// this is true: a nearby mob is fought first, and only a search that ended
-        /// without a mob allows normal items to be looted. SOD/SOP pink loot is not
-        /// affected — it is collected right after the kill.
-        /// </summary>
+        /// <summary>True while the post-kill TAB search holds the combined scan.</summary>
         internal bool IsPostKillCloseMobCheckPending =>
             _postKillCloseMobCheckActive && !IsAutomaticLootDisabled;
 
@@ -1985,37 +1978,6 @@ namespace DriverScanTester.Services
             bool BlockedByReserve,
             bool WhitePotionOnly);
 
-        /// <summary>
-        /// Performs the configured class rebuff (Mage: key 4, Archer: key 5), pressing
-        /// the key twice roughly half a second apart. Unconfigured classes do nothing.
-        /// </summary>
-        internal async Task PerformRebuffAsync(PlayerClass playerClass, CancellationToken token)
-        {
-            var buff = ClassRebuffDefinition.ForClass(playerClass);
-            if (buff == null)
-                return;
-
-            // The client ignores the buff key while the character is running. Release W
-            // (and any A/D turn / camera W hold) and let the movement state settle before
-            // pressing the class buff key. The main loop is awaiting, so nothing re-presses W until the
-            // whole two-key rebuff sequence has finished.
-            StopMoving();
-            await Task.Delay(BotConstants.Rebuff.StopMovementSettleMs, token);
-
-            string slotValues = string.Join(", ", _combatHandler.LastBuffSlotValues);
-            char key = (char)buff.VirtualKey;
-            _log($"[Tick {_tickCount}] [Rebuff] {playerClass} {buff.Name} inactive (no buff slot = {buff.ActiveValue}; slots=[{slotValues}]) — movement stopped, pressing key {key} twice, {BotConstants.Rebuff.KeyPressIntervalMs} ms apart.");
-            _log($"[Key] {key} (rebuff, first press)");
-            GameInput.PressKey(buff.VirtualKey, buff.ScanCode);
-            await Task.Delay(BotConstants.Rebuff.KeyPressIntervalMs, token);
-            _log($"[Key] {key} (rebuff, second press)");
-            GameInput.PressKey(buff.VirtualKey, buff.ScanCode);
-
-            // Keep movement stopped for one more short window so the cast animation can
-            // finish before the next movement tick presses W again.
-            await Task.Delay(BotConstants.Rebuff.PostCastSettleMs, token);
-        }
-
         // ========================================================================
         //  MANA REGEN — AUTOMATIC SORCERER MANA RESTORATION (key 6, EXP hunting only)
         // ========================================================================
@@ -2265,7 +2227,7 @@ namespace DriverScanTester.Services
         /// Called from the idle-combat flow — i.e. AFTER the existing enemy detection
         /// (EvaluateCombatAction / TAB cycle / multi-stage retarget search) completed without
         /// acquiring a valid monster — and BEFORE ordinary movement/target cycling resumes.
-        /// The sequence mirrors <see cref="PerformRebuffAsync"/>: release the held attack key,
+        /// The sequence releases the held attack key,
         /// stop movement, let it settle, revalidate, press key 6 exactly once, wait the short
         /// post-cast interval and return. No new mob scanner and no changes to the existing
         /// target-classification rules are involved.
@@ -2384,6 +2346,100 @@ namespace DriverScanTester.Services
             // Keep movement stopped for one more short window so the cast can start before
             // the next movement tick presses W again.
             return true;
+        }
+
+        protected virtual Task DelaySpeedPotionAsync(CancellationToken token) =>
+            Task.Delay(BotConstants.SpeedPotion.PostPotionDelayMs, token);
+
+        private async Task UseRedAndWhitePotionsAsync(string speedDetail, CancellationToken token)
+        {
+            if (!PressSpeedPotion(GameInput.VK_6, GameInput.SCAN_6))
+                return;
+
+            _log($"[Tick {_tickCount}] Speed pot buff missing ({speedDetail}). Pressed key 6.");
+            _log("[Key] 6 (pot1, red)");
+            await DelaySpeedPotionAsync(token);
+            // Re-read both stacks after key 6. Potion key assignments vary between
+            // clients, so key 6 may have consumed the white stack. The original
+            // one-time check above could then let key 7 drink the last white potion.
+            int redPots = _memoryService.GetRedPotionCount();
+            int whitePots = _memoryService.GetWhitePotionCount();
+            if (redPots > BotConstants.Repot.PotionSlotReserve &&
+                whitePots > BotConstants.Repot.PotionSlotReserve)
+            {
+                if (PressSpeedPotion(GameInput.VK_7, GameInput.SCAN_7))
+                    _log("[Key] 7 (pot2, white)");
+            }
+            else
+            {
+                _log($"[Tick {_tickCount}] Skipping key 7 after key 6 left a potion stack at its slot reserve (red={redPots}, white={whitePots}) — keeping the last potion.");
+            }
+        }
+
+        private async Task UseMageWhitePotionAsync(string speedDetail, int redPots, int whitePots, CancellationToken token)
+        {
+            if (!PressSpeedPotion(_mageWhitePotionVk, _mageWhitePotionScan))
+                return;
+
+            int potionKey = _mageWhitePotionVk == GameInput.VK_6 ? 6 : 7;
+            _log($"[Tick {_tickCount}] Speed pot buff missing ({speedDetail}, red={redPots}, white={whitePots}). Mage/sorcerer pressed key {potionKey} for the white potion.");
+            _log($"[Key] {potionKey} (white pot, mage class)");
+
+            await DelaySpeedPotionAsync(token);
+
+            int whiteAfter = _memoryService.GetWhitePotionCount();
+            int redAfter = _memoryService.GetRedPotionCount();
+            int runSpeedAfter = _memoryService.GetRunSpeed();
+            _log($"[SpeedPot] Mage white pot press result: key {potionKey}, white {whitePots}->{whiteAfter}, red {redPots}->{redAfter}, runSpeed={runSpeedAfter}.");
+
+            if (whiteAfter < whitePots)
+            {
+                // The configured key really is the white-potion key.
+                _speedPotWhiteCountWarningLogged = false;
+            }
+            else if (_memoryService.GetWhitePotionCount() <= BotConstants.Repot.PotionSlotReserve)
+            {
+                // Do not probe the alternate key after the first press brought the
+                // white stack to its reserve. The key mapping can be ambiguous, so
+                // that probe could otherwise drink the last white potion.
+                _log($"[SpeedPot] Skipping alternate key test: white potions are at the slot reserve ({_memoryService.GetWhitePotionCount()}); keeping the last potion.");
+            }
+            else
+            {
+                // Key 7 may be the RED potion on this client/build. Prove it by
+                // pressing the other key (6/7) and watching which potion count moves.
+                byte otherVk = _mageWhitePotionVk == GameInput.VK_6
+                    ? GameInput.VK_7
+                    : GameInput.VK_6;
+                byte otherScan = otherVk == GameInput.VK_6
+                    ? GameInput.SCAN_6
+                    : GameInput.SCAN_7;
+                int otherKey = otherVk == GameInput.VK_6 ? 6 : 7;
+
+                if (!PressSpeedPotion(otherVk, otherScan))
+                    return;
+
+                _log($"[SpeedPot] Key {potionKey} did not consume a white potion (white {whitePots}->{whiteAfter}, red {redPots}->{redAfter}). Tested key {otherKey}.");
+                await DelaySpeedPotionAsync(token);
+
+                int whiteAfterOther = _memoryService.GetWhitePotionCount();
+                int redAfterOther = _memoryService.GetRedPotionCount();
+                int runSpeedAfterOther = _memoryService.GetRunSpeed();
+                _log($"[SpeedPot] Mage white pot check key {otherKey}: white {whiteAfter}->{whiteAfterOther}, red {redAfter}->{redAfterOther}, runSpeed={runSpeedAfterOther}.");
+
+                if (whiteAfterOther < whiteAfter)
+                {
+                    _mageWhitePotionVk = otherVk;
+                    _mageWhitePotionScan = otherScan;
+                    _speedPotWhiteCountWarningLogged = false;
+                    _log($"[SpeedPot] White potion is on key {otherKey} for this client — the mage white-pot key has been switched to {otherKey}.");
+                }
+                else if (!_speedPotWhiteCountWarningLogged)
+                {
+                    _log($"[SpeedPot] WARNING: neither key {potionKey} nor key {otherKey} consumed a white potion (white {whitePots}->{whiteAfterOther}) — check the white-potion hotkey/slot; runSpeed={runSpeedAfterOther}.");
+                    _speedPotWhiteCountWarningLogged = true;
+                }
+            }
         }
 
         /// <summary>
@@ -4177,12 +4233,11 @@ namespace DriverScanTester.Services
                 return;
 
             _postKillCloseMobCheckActive = true;
-            _postKillCloseMobCheckSince = DateTime.UtcNow;
             _postKillCloseMobHoldLogged = false;
             _postKillCloseMobLadderStartLogged = false;
             _postKillRetargetRequestId = requestId;
             _log($"[PostKillLoot] CombatGate return complete — close-mob check re-armed for request={requestId}; " +
-                 "normal items stay withheld until it ends without a mob.");
+                 "the shared scan waits until it ends without a mob.");
         }
 
         /// <summary>
@@ -4688,10 +4743,7 @@ namespace DriverScanTester.Services
             }
 
             // ── Post-kill SOD/SOP pink-scan hold ──
-            // MoveAndAttack: the close-camera TAB check runs first; only when it found no
-            // nearby mob does the loot system scan for SOD/SOP drops. MoveAndAttackAndLoot:
-            // the pink pass runs immediately after the kill, even when mobs are around.
-            // Either way combat and waypoint movement stay suspended for that whole scan.
+            // MoveAndAttack holds combat and movement during its post-kill loot request.
             if (LootSystemRef != null && LootSystemRef.IsPinkScanPendingOrActive)
             {
                 if (_pinkScanHoldSince == DateTime.MinValue)
@@ -4789,7 +4841,8 @@ namespace DriverScanTester.Services
             // Each game map has its own navigation file. If the player changed maps,
             // save the current map's data and load the new map's data.
             int currentMapId = _memoryService.GetMapNumber();
-            if (currentMapId != _currentMapId)
+            bool mapChanged = currentMapId != _currentMapId;
+            if (mapChanged)
             {
                 _connectionWatchdog.Reset();
                 CancelMobGrouping("map/teleport transition");
@@ -4854,91 +4907,12 @@ namespace DriverScanTester.Services
                 else if (plan.PressRed && plan.PressWhite)
                 {
                     _speedPotReserveLogged = false;
-                    _log($"[Tick {_tickCount}] Speed pot buff missing ({speedDetail}) — using potions (keys 6+7)");
-                    _log("[Key] 6 (pot1, red)");
-                    GameInput.PressKey(GameInput.VK_6, GameInput.SCAN_6);
-                    await Task.Delay(BotConstants.SpeedPotion.PostPotionDelayMs, token);
-                    // Re-read both stacks after key 6. Potion key assignments vary between
-                    // clients, so key 6 may have consumed the white stack. The original
-                    // one-time check above could then let key 7 drink the last white potion.
-                    redPots = _memoryService.GetRedPotionCount();
-                    whitePots = _memoryService.GetWhitePotionCount();
-                    if (redPots > BotConstants.Repot.PotionSlotReserve &&
-                        whitePots > BotConstants.Repot.PotionSlotReserve)
-                    {
-                        _log("[Key] 7 (pot2, white)");
-                        GameInput.PressKey(GameInput.VK_7, GameInput.SCAN_7);
-                    }
-                    else
-                    {
-                        _log($"[Tick {_tickCount}] Skipping key 7 after key 6 left a potion stack at its slot reserve (red={redPots}, white={whitePots}) — keeping the last potion.");
-                    }
+                    await UseRedAndWhitePotionsAsync(speedDetail, token);
                 }
                 else if (plan.PressWhite)
                 {
                     _speedPotReserveLogged = false;
-                    int potionKey = _mageWhitePotionVk == GameInput.VK_6 ? 6 : 7;
-                    _log($"[Tick {_tickCount}] Speed pot buff missing ({speedDetail}, red={redPots}, white={whitePots}) — mage/sorcerer class uses the white potion only (key {potionKey})");
-                    _log($"[Key] {potionKey} (white pot, mage class)");
-                    GameInput.PressKey(_mageWhitePotionVk, _mageWhitePotionScan);
-
-                    // Give the client a full input frame to consume the potion BEFORE the
-                    // class rebuff presses key 4 on the same movement tick. Without this gap
-                    // the rebuff was issued ~20 ms after the potion and the white pot was
-                    // never actually applied (run speed stayed at the no-potion value).
-                    await Task.Delay(BotConstants.SpeedPotion.PostPotionDelayMs, token);
-
-                    int whiteAfter = _memoryService.GetWhitePotionCount();
-                    int redAfter = _memoryService.GetRedPotionCount();
-                    int runSpeedAfter = _memoryService.GetRunSpeed();
-                    _log($"[SpeedPot] Mage white pot press result: key {potionKey}, white {whitePots}->{whiteAfter}, red {redPots}->{redAfter}, runSpeed={runSpeedAfter}.");
-
-                    if (whiteAfter < whitePots)
-                    {
-                        // The configured key really is the white-potion key.
-                        _speedPotWhiteCountWarningLogged = false;
-                    }
-                    else if (_memoryService.GetWhitePotionCount() <= BotConstants.Repot.PotionSlotReserve)
-                    {
-                        // Do not probe the alternate key after the first press brought the
-                        // white stack to its reserve. The key mapping can be ambiguous, so
-                        // that probe could otherwise drink the last white potion.
-                        _log($"[SpeedPot] Skipping alternate key test: white potions are at the slot reserve ({_memoryService.GetWhitePotionCount()}); keeping the last potion.");
-                    }
-                    else
-                    {
-                        // Key 7 may be the RED potion on this client/build. Prove it by
-                        // pressing the other key (6/7) and watching which potion count moves.
-                        byte otherVk = _mageWhitePotionVk == GameInput.VK_6
-                            ? GameInput.VK_7
-                            : GameInput.VK_6;
-                        byte otherScan = otherVk == GameInput.VK_6
-                            ? GameInput.SCAN_6
-                            : GameInput.SCAN_7;
-                        int otherKey = otherVk == GameInput.VK_6 ? 6 : 7;
-
-                        _log($"[SpeedPot] Key {potionKey} did not consume a white potion (white {whitePots}->{whiteAfter}, red {redPots}->{redAfter}) — testing key {otherKey}.");
-                        GameInput.PressKey(otherVk, otherScan);
-                        await Task.Delay(BotConstants.SpeedPotion.PostPotionDelayMs, token);
-
-                        int whiteAfterOther = _memoryService.GetWhitePotionCount();
-                        int redAfterOther = _memoryService.GetRedPotionCount();
-                        int runSpeedAfterOther = _memoryService.GetRunSpeed();
-                        _log($"[SpeedPot] Mage white pot check key {otherKey}: white {whiteAfter}->{whiteAfterOther}, red {redAfter}->{redAfterOther}, runSpeed={runSpeedAfterOther}.");
-
-                        if (whiteAfterOther < whiteAfter)
-                        {
-                            _mageWhitePotionVk = otherVk;
-                            _mageWhitePotionScan = otherScan;
-                            _speedPotWhiteCountWarningLogged = false;
-                            _log($"[SpeedPot] White potion is on key {otherKey} for this client — the mage white-pot key has been switched to {otherKey}.");
-                        }
-                        else if (!_speedPotWhiteCountWarningLogged)
-                        {
-                            _log($"[SpeedPot] WARNING: neither key {potionKey} nor key {otherKey} consumed a white potion (white {whitePots}->{whiteAfterOther}) — check the white-potion hotkey/slot; runSpeed={runSpeedAfterOther}.");
-                            _speedPotWhiteCountWarningLogged = true;
-                        }
-                    }
+                    await UseMageWhitePotionAsync(speedDetail, redPots, whitePots, token);
                 }
             }
             else if (playerClass == PlayerClass.Mage)
@@ -4961,14 +4935,8 @@ namespace DriverScanTester.Services
                 }
             }
 
-            // ── Class rebuff (same check cycle as the speed potions) ──
-            // Evaluated on the SAME throttle as the white/red potion check and only outside
-            // the city. CombatHandler.CheckRebuff uses the shared class definition for
-            // Mage rapid buff (3384) and Archer SpeedUpBuff (12).
-            if (_combatHandler.CheckRebuff(_memoryService, playerClass))
-            {
-                await PerformRebuffAsync(playerClass, token);
-            }
+            if (!mapChanged && await TryCastAutoBuffsAsync(token))
+                return;
 
             var (currX, currY, success) = _memoryService.GetPlayerPosition();
             if (!success)
@@ -5472,20 +5440,12 @@ namespace DriverScanTester.Services
                             _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
                             _log($"[PostKillTarget] Request={requestId} PreviousTarget={targetId}");
 
-                            // Post-kill order: SOD/SOP pink loot first — it is collected
-                            // even when other mobs are around. The normal item cycle of the
-                            // mandatory request stays Deferred until the close-mob TAB
-                            // search that follows confirms there is no mob nearby.
+                            // The shared scan starts after the existing close-mob gate.
                             _postKillCloseMobCheckActive = true;
-                            _postKillCloseMobCheckSince = DateTime.UtcNow;
                             _postKillCloseMobHoldLogged = false;
                             _postKillCloseMobLadderStartLogged = false;
-                            // The waypoint mode is authoritative here: make sure the loot
-                            // component is in the MoveAndAttackAndLoot post-kill phase before
-                            // the SOD/SOP request is armed (the host also pushes it per tick).
                             loot!.MoveAndAttackAndLootMode = true;
-                            loot.RequestPinkScan();
-                            _log("[PostKillLoot] SOD/SOP scan first; the normal item loot waits until the TAB mob check finds no mob.");
+                            _log("[PostKillLoot] Shared scan queued with SOD/SOP priority. Waiting for the close-mob check.");
                         }
                         else
                         {
@@ -5511,8 +5471,6 @@ namespace DriverScanTester.Services
                         return;
                     }
 
-                    if (!IsAutomaticLootDisabled)
-                        LootSystemRef?.RequestPinkScan();
                     goto case CombatAction.TabTarget;
 
                 case CombatAction.TabTarget:
@@ -10890,11 +10848,8 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Drives the MoveAndAttackAndLoot post-kill loot order. The SOD/SOP pink scan runs
-        /// first — its drops are collected even while mobs are around. When that scan has
-        /// finished, the close-camera TAB search looks for a nearby mob: a found mob is
-        /// fought first, and the withheld normal item cycle only starts when the search
-        /// ends without a mob. Returns true while the phase owns the tick.
+        /// Checks for nearby mobs before releasing the combined post-kill scan.
+        /// Returns true while the search owns the tick.
         /// </summary>
         private async Task<bool> TickPostKillCloseMobCheckAsync(BotMode currentMode, CancellationToken token)
         {
@@ -10915,45 +10870,12 @@ namespace DriverScanTester.Services
 
             LootSystem? loot = LootSystemRef;
 
-            // The SOD/SOP pass keeps priority over target selection: the drops next to the
-            // killed mob are collected first, even when other mobs are visible.
-            if (loot != null && loot.IsPinkScanPendingOrActive)
-            {
-                // A request that never starts (loot task stopped/disabled at runtime) must
-                // not block the post-kill order forever; the request expires with the same
-                // TTL inside the loot system.
-                bool requestExpired =
-                    !loot.IsPinkScanRunning &&
-                    (DateTime.UtcNow - _postKillCloseMobCheckSince).TotalMilliseconds >
-                        BotConstants.Loot.PinkScanRequestTtlMs;
-                if (!requestExpired)
-                {
-                    if (!_postKillCloseMobHoldLogged)
-                    {
-                        _postKillCloseMobHoldLogged = true;
-                        _log("[PostKillLoot] Holding the post-kill sequence until the SOD/SOP pink scan finishes.");
-                    }
-                    SetLootNavigationBarrierHoldsInput(true);
-                    StopMoving();
-                    ReleaseSkillThree();
-                    await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
-                    return true;
-                }
-
-                _log("[PostKillLoot] SOD/SOP request never started within its TTL — continuing with the close-mob TAB check.");
-            }
-
             if (_combatGateReturnActive)
                 return false;
 
             // ── CombatGate: attack disabled for this waypoint leg ──
-            // The player is outside the waypoint's AttackDisengageDistance ("attack disabled until
-            // waypoint is reached") or the CombatGate deliberately suppresses the selected target.
-            // In that state a TAB-driven target search can never run — the ordinary pipeline clears
-            // the retarget search on every such tick — so the withheld item cycle would freeze the
-            // bot with a mob beating on it (the exact "stands still and stares" report). The SOD/SOP
-            // pass has already run, so release the normal item cycle here: it still stops by itself
-            // the moment a mob is selected, and waypoint movement / CombatGate recovery continues.
+            // An attack-disengaged waypoint cannot run a TAB search. Release the
+            // combined scan so the barrier can finish when no mob is selected.
             if (_attackSuppressedForCurrentWaypoint || IsCombatGateTargetSuppressionActive)
             {
                 EndPostKillCloseMobCheck(
@@ -11010,8 +10932,8 @@ namespace DriverScanTester.Services
             if (!_postKillCloseMobLadderStartLogged)
             {
                 _postKillCloseMobLadderStartLogged = true;
-                _log($"[PostKillLoot] SOD/SOP pass finished — checking for nearby mobs at {CombatRetargetVeryLowCameraDistance}; " +
-                     "normal item loot stays withheld until that check finds no mob.");
+                _log($"[PostKillLoot] Post-kill target released — checking for nearby mobs at {CombatRetargetVeryLowCameraDistance}; " +
+                     "the shared loot scan waits until that check finds no mob.");
             }
             StartCombatRetargetSearch();
             await Task.Delay(BotConstants.Delays.CombatRetargetTabMs, token);
@@ -11019,10 +10941,8 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Ends the MoveAndAttackAndLoot post-kill SOD/SOP + close-mob phase. With
-        /// <paramref name="releaseNormalLoot"/> the search concluded without a mob and the
-        /// withheld normal item cycle may start; otherwise the phase is abandoned and the
-        /// ordinary barrier lifecycle decides (mode change / teardown).
+        /// Ends the post-kill close-mob check. <paramref name="releaseNormalLoot"/>
+        /// releases the combined scan when the search clears the area.
         /// </summary>
         private void EndPostKillCloseMobCheck(bool releaseNormalLoot, string reason)
         {
@@ -11030,7 +10950,6 @@ namespace DriverScanTester.Services
                 return;
 
             _postKillCloseMobCheckActive = false;
-            _postKillCloseMobCheckSince = DateTime.MinValue;
             _postKillCloseMobHoldLogged = false;
             _postKillCloseMobLadderStartLogged = false;
             // The target ladder has ended. Keep the normal-loot request deferred when
@@ -11040,7 +10959,7 @@ namespace DriverScanTester.Services
             if (releaseNormalLoot)
             {
                 _postKillNormalLootWithheld = false;
-                _log($"[PostKillLoot] Close-mob check finished ({reason}) — normal item loot runs as soon as no mob is selected.");
+                _log($"[PostKillLoot] Close-mob check finished ({reason}) — the shared loot scan runs as soon as no mob is selected.");
             }
             else
             {
@@ -11293,8 +11212,8 @@ namespace DriverScanTester.Services
             {
                 _log($"[CombatRetarget] Monster selected targetId={selectedTargetId} stage={GetCombatRetargetStageName(stage)}");
                 ClearCombatRetargetSearch();
-                // Post-kill order: a nearby mob beats the withheld normal item loot.
-                EndPostKillCloseMobCheck(releaseNormalLoot: false, "a nearby mob is selected — combat takes over; normal items remain withheld");
+                // Post-kill order: a nearby mob keeps the combined scan deferred.
+                EndPostKillCloseMobCheck(releaseNormalLoot: false, "a nearby mob is selected — combat takes over; the combined scan stays deferred");
                 return false;
             }
 

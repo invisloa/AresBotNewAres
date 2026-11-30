@@ -26,6 +26,7 @@ namespace DriverScanTester.ViewModels
 
         private readonly Action<string> _log;
         private readonly BotProfileLoader _profileLoader;
+        private readonly BuffCalibrationStore _buffCalibrations;
 
         /// <summary>
         /// Reads the current in-game player state for the "capture start position"
@@ -45,7 +46,16 @@ namespace DriverScanTester.ViewModels
             Action<string>? log = null,
             Func<(float X, float Y, int Map, bool Success)>? capturePosition = null,
             Func<bool>? isGameAttached = null)
+            : this(new BuffCalibrationStore(), log, capturePosition, isGameAttached)
         {
+        }
+
+        internal ProfileEditorViewModel(BuffCalibrationStore buffCalibrations,
+            Action<string>? log = null,
+            Func<(float X, float Y, int Map, bool Success)>? capturePosition = null,
+            Func<bool>? isGameAttached = null)
+        {
+            _buffCalibrations = buffCalibrations;
             _log = log ?? (_ => { });
             _capturePosition = capturePosition;
             _isGameAttached = isGameAttached;
@@ -61,6 +71,7 @@ namespace DriverScanTester.ViewModels
             DeleteProfileCommand = new RelayCommand(_ => DeleteSelectedProfile(), _ => SelectedProfileName != null);
             RefreshProfilesCommand = new RelayCommand(_ => RefreshProfiles());
             RefreshPathsCommand = new RelayCommand(_ => RefreshPaths());
+            AddAutoBuffCommand = new RelayCommand(_ => AddAutoBuff(), _ => GetFreeAutoBuffKey() != null);
 
             AddFlowStepCommand = new RelayCommand(_ => AddFlowStep(), _ => CurrentProfile != null);
             RemoveFlowStepCommand = new RelayCommand(_ => RemoveFlowStep(), _ => CanRemoveFlowStep);
@@ -176,6 +187,7 @@ namespace DriverScanTester.ViewModels
                     OnPropertyChanged(nameof(DotOpeningInputsEnabled));
                     OnPropertyChanged(nameof(DotOpeningAttackCount));
                     OnPropertyChanged(nameof(DotOpeningAttackIntervalMs));
+                    LoadAutoBuffs();
                     LoadProfileIntoEditor();
                     CommandManager.InvalidateRequerySuggested();
                 }
@@ -189,7 +201,179 @@ namespace DriverScanTester.ViewModels
         public string ProfileName
         {
             get => CurrentProfile?.Name ?? "";
-            set { if (CurrentProfile != null) { CurrentProfile.Name = value; OnPropertyChanged(); } }
+            set
+            {
+                if (CurrentProfile == null || CurrentProfile.Name == value)
+                    return;
+
+                CurrentProfile.Name = value;
+                OnPropertyChanged();
+                RefreshAutoBuffStatuses();
+            }
+        }
+
+        public IReadOnlyList<KeyValuePair<PlayerClass, string>> AutoBuffClassOptions { get; } =
+            new[]
+            {
+                new KeyValuePair<PlayerClass, string>(PlayerClass.Knight, "Knight"),
+                new KeyValuePair<PlayerClass, string>(PlayerClass.Archer, "Archer"),
+                new KeyValuePair<PlayerClass, string>(PlayerClass.Mage, "Sorcerer"),
+                new KeyValuePair<PlayerClass, string>(PlayerClass.Spear, "Spear")
+            };
+
+        private PlayerClass _selectedAutoBuffClass = PlayerClass.Knight;
+        public PlayerClass SelectedAutoBuffClass
+        {
+            get => _selectedAutoBuffClass;
+            set
+            {
+                if (SetProperty(ref _selectedAutoBuffClass, value))
+                    LoadAutoBuffs();
+            }
+        }
+
+        public bool AutoBuffEnabled
+        {
+            get => CurrentProfile?.GetAutoBuffSettings(SelectedAutoBuffClass).Enabled == true;
+            set
+            {
+                if (CurrentProfile == null || value == AutoBuffEnabled)
+                    return;
+
+                CurrentProfile.GetOrCreateAutoBuffSettings(SelectedAutoBuffClass).Enabled = value;
+                OnPropertyChanged();
+            }
+        }
+
+        public ObservableCollection<AutoBuffEntryViewModel> AutoBuffs { get; } = new();
+        public ICommand AddAutoBuffCommand { get; }
+
+        public IReadOnlyList<KeyValuePair<int, string>> AutoBuffKeyOptions =>
+            CurrentProfile == null ? Array.Empty<KeyValuePair<int, string>>() :
+                BotProfileLoader.GetAvailableAutoBuffKeys(CurrentProfile, SelectedAutoBuffClass)
+                    .Select(key => new KeyValuePair<int, string>(key, GameInput.FormatVirtualKey(key))).ToArray();
+
+        private int ActiveAutoBuffCount => AutoBuffs.Count(buff => buff.Enabled);
+
+        public string AutoBuffCapacityStatus => $"Active buffs: {ActiveAutoBuffCount} / {AutoBuffKeyOptions.Count}";
+
+        public string? AutoBuffCapacityHint =>
+            HasProfile && AutoBuffKeyOptions.All(option => AutoBuffs.Any(buff => buff.Enabled && buff.VirtualKey == option.Key))
+                ? "All available buff keys are in use."
+                : null;
+
+        public string? AutoBuffKeyConflicts
+        {
+            get
+            {
+                var profile = CurrentProfile;
+                if (profile?.AutoBuffByClass == null)
+                    return null;
+
+                return string.Join(Environment.NewLine, profile.AutoBuffByClass
+                    .Where(pair => pair.Value?.Buffs != null)
+                    .SelectMany(pair => BotProfileLoader.GetAutoBuffKeyErrors(profile, pair.Key, pair.Value)
+                        .Select(error => $"{pair.Key}: {error}")));
+            }
+        }
+
+        private void RefreshAutoBuffKeyOptions()
+        {
+            OnPropertyChanged(nameof(AutoBuffKeyOptions));
+            foreach (var buff in AutoBuffs)
+                buff.RefreshKeySelection();
+            RefreshAutoBuffKeyStatus();
+        }
+
+        private void RefreshAutoBuffKeyStatus()
+        {
+            OnPropertyChanged(nameof(AutoBuffCapacityStatus));
+            OnPropertyChanged(nameof(AutoBuffCapacityHint));
+            OnPropertyChanged(nameof(AutoBuffKeyConflicts));
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        private void LoadAutoBuffs()
+        {
+            AutoBuffs.Clear();
+            var buffs = CurrentProfile?.GetAutoBuffSettings(SelectedAutoBuffClass).Buffs;
+            if (buffs != null)
+            {
+                foreach (var buff in buffs.Where(buff => buff != null))
+                    AddAutoBuffRow(buff);
+            }
+
+            OnPropertyChanged(nameof(AutoBuffEnabled));
+            RefreshAutoBuffKeyOptions();
+        }
+
+        private int? GetFreeAutoBuffKey()
+        {
+            var options = AutoBuffKeyOptions;
+            if (ActiveAutoBuffCount >= options.Count)
+                return null;
+
+            return options.Select(option => (int?)option.Key)
+                .FirstOrDefault(key => !AutoBuffs.Any(buff => buff.Enabled && buff.VirtualKey == key));
+        }
+
+        private void AddAutoBuff()
+        {
+            if (CurrentProfile == null || GetFreeAutoBuffKey() is not int freeKey)
+                return;
+
+            var settings = CurrentProfile.GetOrCreateAutoBuffSettings(SelectedAutoBuffClass);
+            var buff = new AutoBuffEntry
+            {
+                Name = "New buff",
+                VirtualKey = freeKey
+            };
+            settings.Buffs.Add(buff);
+            AddAutoBuffRow(buff);
+            RefreshAutoBuffKeyStatus();
+        }
+
+        private void AddAutoBuffRow(AutoBuffEntry buff)
+        {
+            var playerClass = SelectedAutoBuffClass;
+            var profile = CurrentProfile!;
+            var settings = profile.GetAutoBuffSettings(playerClass);
+            var row = new AutoBuffEntryViewModel(buff, () => ReadBuffCalibration(playerClass, buff),
+                key => BotProfileLoader.IsAutoBuffKeyAvailable(profile, playerClass, key), removed =>
+            {
+                settings.Buffs.Remove(buff);
+                AutoBuffs.Remove(removed);
+                RefreshAutoBuffKeyStatus();
+            });
+            row.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName is nameof(AutoBuffEntryViewModel.Enabled) or
+                    nameof(AutoBuffEntryViewModel.VirtualKey) or nameof(AutoBuffEntryViewModel.Name))
+                    RefreshAutoBuffKeyStatus();
+            };
+            AutoBuffs.Add(row);
+        }
+
+        private short? ReadBuffCalibration(PlayerClass playerClass, AutoBuffEntry buff)
+        {
+            string? savedPath = CurrentProfile?.SavedProfilePath;
+            if (savedPath == null || string.IsNullOrWhiteSpace(ProfileName))
+                return null;
+
+            try
+            {
+                if (string.Equals(savedPath, BotProfileLoader.GetProfilePath(ProfileName.Trim()), StringComparison.OrdinalIgnoreCase))
+                    return _buffCalibrations.Load(savedPath, playerClass, buff.Id, buff.VirtualKey);
+            }
+            catch (ArgumentException) { }
+
+            return null;
+        }
+
+        internal void RefreshAutoBuffStatuses()
+        {
+            foreach (var buff in AutoBuffs)
+                buff.RefreshCalibration();
         }
 
         public IReadOnlyList<KeyValuePair<PlayerClass, string>> RepotClassOptions { get; } =
@@ -371,6 +555,7 @@ namespace DriverScanTester.ViewModels
                 GetOrCreateDisplayedDotOpeningSettings().Enabled = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(DotOpeningInputsEnabled));
+                RefreshAutoBuffKeyOptions();
             }
         }
 
@@ -497,7 +682,15 @@ namespace DriverScanTester.ViewModels
         public int TeleportKey
         {
             get => CurrentProfile?.TeleportKey ?? BotConstants.Workflow.DefaultTeleportKey;
-            set { if (CurrentProfile != null) { CurrentProfile.TeleportKey = value; OnPropertyChanged(); } }
+            set
+            {
+                if (CurrentProfile == null || CurrentProfile.TeleportKey == value)
+                    return;
+
+                CurrentProfile.TeleportKey = value;
+                OnPropertyChanged();
+                RefreshAutoBuffKeyOptions();
+            }
         }
 
         public int TeleportScanCode
@@ -774,6 +967,7 @@ namespace DriverScanTester.ViewModels
             // 7. Success: refresh the profile list (preserves editor state) and report success
             // using the captured name.
             RefreshProfiles();
+            RefreshAutoBuffStatuses();
             StatusText = $"Saved profile '{savedName}'.";
         }
 
@@ -1186,6 +1380,91 @@ namespace DriverScanTester.ViewModels
     }
 
     // ──────────────────── Helper ViewModels ────────────────────
+
+    public sealed class AutoBuffEntryViewModel : BaseViewModel
+    {
+        private readonly AutoBuffEntry _entry;
+        private readonly Func<short?> _readCalibration;
+        private readonly Func<int, bool> _isKeyAvailable;
+
+        internal AutoBuffEntryViewModel(AutoBuffEntry entry, Func<short?> readCalibration,
+            Func<int, bool> isKeyAvailable, Action<AutoBuffEntryViewModel> remove)
+        {
+            _entry = entry;
+            _readCalibration = readCalibration;
+            _isKeyAvailable = isKeyAvailable;
+            ResetLearningCommand = new RelayCommand(_ => ResetLearning());
+            RemoveCommand = new RelayCommand(_ => remove(this));
+            RefreshCalibration();
+        }
+
+        public string Name
+        {
+            get => _entry.Name;
+            set { _entry.Name = value; OnPropertyChanged(); }
+        }
+
+        public bool Enabled
+        {
+            get => _entry.Enabled;
+            set { _entry.Enabled = value; OnPropertyChanged(); }
+        }
+
+        public int VirtualKey
+        {
+            get => _entry.VirtualKey;
+            set
+            {
+                if (value == _entry.VirtualKey)
+                    return;
+
+                _entry.VirtualKey = value;
+                ResetLearning();
+                OnPropertyChanged();
+                RefreshKeySelection();
+            }
+        }
+
+        // WPF clears its selection when a refreshed list no longer contains the saved key.
+        // Keep the saved key and its calibration until the user chooses an available one.
+        public int? SelectedKey
+        {
+            get => _isKeyAvailable(VirtualKey) ? VirtualKey : null;
+            set
+            {
+                if (value is int key && _isKeyAvailable(key))
+                    VirtualKey = key;
+            }
+        }
+
+        public string? UnavailableKey => SelectedKey == null ? GameInput.FormatVirtualKey(VirtualKey) : null;
+
+        internal void RefreshKeySelection()
+        {
+            OnPropertyChanged(nameof(SelectedKey));
+            OnPropertyChanged(nameof(UnavailableKey));
+        }
+
+        private short? _learnedValue;
+        public string CalibrationStatus => _learnedValue.HasValue ? "Learned" : "Not learned";
+        public string CalibrationDetail => _learnedValue is short value ? $"Memory value {value}" : "Use the buff while inactive to learn its value.";
+
+        public ICommand ResetLearningCommand { get; }
+        public ICommand RemoveCommand { get; }
+
+        private void ResetLearning()
+        {
+            _entry.Id = Guid.NewGuid();
+            RefreshCalibration();
+        }
+
+        internal void RefreshCalibration()
+        {
+            _learnedValue = _readCalibration();
+            OnPropertyChanged(nameof(CalibrationStatus));
+            OnPropertyChanged(nameof(CalibrationDetail));
+        }
+    }
 
     /// <summary>
     /// Editor representation of one flow step. Which fields are used depends on Type.

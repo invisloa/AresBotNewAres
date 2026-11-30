@@ -37,6 +37,9 @@ namespace DriverScanTester.Models
         Stopping,
 
         /// <summary>Bot encountered an unrecoverable error.</summary>
-        Failed
+        Failed,
+
+        /// <summary>Recovering position and returning to town after a protected route start failed.</summary>
+        StartProtectionRecovery
     }
 }

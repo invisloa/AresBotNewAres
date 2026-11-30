@@ -483,6 +483,21 @@ namespace DriverScanTester.Services
             }
         }
 
+        /// <summary>Retries a failed physical W-up while keeping the current workflow session open.</summary>
+        internal bool TryReleaseUnresolvedW()
+        {
+            lock (_gate)
+            {
+                if (_unresolvedWUpOwner is not { } owner)
+                    return true;
+                if (!IsCurrentGeneration() || !TryRetryUnresolvedWUp(owner, "workflow recovery W-up retry"))
+                    return false;
+
+                FinishClosingIfNeeded("workflow recovery W-up retry");
+                return true;
+            }
+        }
+
         /// <summary>
         /// Prevents stale path work from starting a new W press after workflow shutdown.
         /// Active owners are still allowed to release; the final release restores

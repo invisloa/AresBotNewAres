@@ -968,6 +968,7 @@ namespace DriverScanTester.Services
             }
 
             int liveMismatchReads = 0;
+            PlayerStateSnapshot? lastLiveMismatch = null;
 
             for (int attempt = 1; attempt <= _options.MaxWRefreshAttempts; attempt++)
             {
@@ -1098,9 +1099,10 @@ namespace DriverScanTester.Services
                                    after.Map == before.Map &&
                                    after.PositionChangedFrom(before);
                 int stepTiles = before.HasCoherentState && after.HasCoherentState && after.Map == before.Map
-                    ? Math.Max(Math.Abs((int)after.X - before.X), Math.Abs((int)after.Y - before.Y))
+                    ? TileDistance(before, after)
                     : int.MaxValue;
-                bool plausibleStep = liveChanged && stepTiles <= Math.Max(0, _options.MaxPlausibleStepTiles);
+                int maxPlausibleStep = Math.Max(0, _options.MaxPlausibleStepTiles);
+                bool plausibleStep = liveChanged && stepTiles <= maxPlausibleStep;
                 bool destinationMapOk = destination == null ||
                                         !destination.HasMapExpectation ||
                                         (after.HasCoherentState && after.Map == destination.ExpectedMap);
@@ -1109,6 +1111,34 @@ namespace DriverScanTester.Services
                 bool inStaleNeighbourhood = staleReference is { HasCoherentState: true } stale &&
                                             stale.Map != after.Map &&
                                             IsWithinStaleNeighbourhood(after, stale);
+
+                if (destination != null)
+                {
+                    // Recovery can confirm a live mismatch on any stable map when the
+                    // caller deliberately leaves expectedMap unconstrained.
+                    bool validMismatchSample = released && !destinationMatched &&
+                        before.HasCoherentState && after.HasCoherentState &&
+                        before.Map == lastStableMap && after.Map == lastStableMap &&
+                        before.PlayerBase == after.PlayerBase &&
+                        (expectedMap <= 0 || destinationMapOk) && !inStaleNeighbourhood;
+                    bool continuous = lastLiveMismatch is { } last &&
+                        before.Map == last.Map && before.PlayerBase == last.PlayerBase &&
+                        TileDistance(before, last) <= maxPlausibleStep;
+
+                    if (!validMismatchSample || !continuous || (liveChanged && !plausibleStep))
+                    {
+                        liveMismatchReads = 0;
+                        lastLiveMismatch = null;
+                    }
+
+                    if (validMismatchSample && plausibleStep)
+                    {
+                        liveMismatchReads++;
+                        lastLiveMismatch = after;
+                    }
+                    // A blocked W in the same local area adds no evidence and
+                    // leaves the previous live response available for the next press.
+                }
 
                 _log($"[PositionSync] W refresh completed: Attempt={attempt}/{_options.MaxWRefreshAttempts} KeyReleased={released} MapBefore={(before.MapReadSucceeded ? before.Map.ToString() : "unreadable")} PositionBefore={(before.PositionReadSucceeded ? $"({before.X},{before.Y})" : "(unreadable)")} MapAfter={(after.MapReadSucceeded ? after.Map.ToString() : "unreadable")} PositionAfter={(after.PositionReadSucceeded ? $"({after.X},{after.Y})" : "(unreadable)")} Changed={liveChanged} StepTiles={stepTiles} PlausibleStep={plausibleStep} StaleNeighbourhood={inStaleNeighbourhood} DestinationMapOk={destinationMapOk} DestinationMatch={destinationMatched} Destination={(destination != null ? destination.Describe() : "none")} LiveMismatchConfirmations={liveMismatchReads}/{_options.LiveMismatchConfirmations}");
 
@@ -1119,17 +1149,6 @@ namespace DriverScanTester.Services
 
                 if (destination != null)
                 {
-                    // A bounded W response that moves the player by a real STEP while
-                    // clearly away from the destination expectation is evidence of a
-                    // live, genuinely different position. A stale→real location jump or
-                    // a candidate still sitting in the previous location's neighbourhood
-                    // never counts. Repeated observations are required so a lingering
-                    // stale read can never be routed into destructive recovery.
-                    if (plausibleStep && destinationMapOk && !inStaleNeighbourhood)
-                        liveMismatchReads++;
-                    else
-                        liveMismatchReads = 0;
-
                     if (liveMismatchReads >= _options.LiveMismatchConfirmations && !initialPositionSuspicious)
                     {
                         return DestinationMismatchResult(
@@ -1526,10 +1545,11 @@ namespace DriverScanTester.Services
             if (!candidate.HasCoherentState)
                 return false;
 
-            int offsetX = Math.Abs((int)candidate.X - source.X);
-            int offsetY = Math.Abs((int)candidate.Y - source.Y);
-            return Math.Max(offsetX, offsetY) <= Math.Max(0, _options.StaleSourceRadiusTiles);
+            return TileDistance(candidate, source) <= Math.Max(0, _options.StaleSourceRadiusTiles);
         }
+
+        private static int TileDistance(PlayerStateSnapshot first, PlayerStateSnapshot second)
+            => Math.Max(Math.Abs((int)first.X - second.X), Math.Abs((int)first.Y - second.Y));
 
         private bool IsBeyondStaleNeighbourhood(PlayerStateSnapshot candidate, PlayerStateSnapshot reference)
             => !IsWithinStaleNeighbourhood(candidate, reference);

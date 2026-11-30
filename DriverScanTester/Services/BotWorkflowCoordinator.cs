@@ -67,6 +67,7 @@ namespace DriverScanTester.Services
         private readonly Action _focusGameWindow;
 
         private readonly BotProfile _profile;
+        private AutoBuffController? _autoBuffController;
 
         /// <summary>
         /// LOOT PRIORITY weight relief: drinks surplus potions (white/red buffs → mana →
@@ -174,13 +175,10 @@ namespace DriverScanTester.Services
         /// </summary>
         private int _postRepotVerifyRetryCount;
 
-        /// <summary>
-        /// True when the last start-protection run ended by performing its configured
-        /// recovery town teleport and validating the town destination on its own. The
-        /// flow must then return through the existing Repot path instead of comparing
-        /// town coordinates with the route start.
-        /// </summary>
-        private bool _startProtectionRecoveredToTown;
+        private (string Reason, DestinationValidationContext Destination, PositionSyncResult Position)? _routeStartFailure;
+
+        internal int StartProtectionRecoveryRetryDelayMs { get; set; } =
+            BotConstants.Delays.StartProtectionRecoveryRetryDelayMs;
 
         /// <summary>
         /// PositionSync result of the LAST town teleport performed by
@@ -332,6 +330,12 @@ namespace DriverScanTester.Services
         /// </summary>
         public Func<CancellationToken, Task<bool>>? TownTeleportOverride { get; set; }
 
+        internal BotOperations.OperationDelegate? OperationOverride { get; set; }
+
+        internal Func<CancellationToken, Task<bool>>? ExpPathOverride { get; set; }
+        internal Func<CancellationToken, Task>? ExpPollDelayOverride { get; set; }
+        internal Func<DateTime> ExpRepotUtcNow { get; set; } = () => DateTime.UtcNow;
+
         private bool _pauseLogged;
 
         /// <summary>
@@ -430,14 +434,6 @@ namespace DriverScanTester.Services
                 ? PauseController.PausableDelayAsync(millisecondsDelay, token)
                 : Task.Delay(millisecondsDelay, token);
 
-        private Task PausableDelayAsync(TimeSpan delay, CancellationToken token)
-        {
-            long ms = (long)delay.TotalMilliseconds;
-            if (ms < 0) ms = 0;
-            if (ms > int.MaxValue) ms = int.MaxValue;
-            return PausableDelayAsync((int)ms, token);
-        }
-
         // ======================== Constructor ========================
 
         /// <summary>
@@ -532,15 +528,7 @@ namespace DriverScanTester.Services
             _stopRequested = false;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
-            _flowIndex = 0;
-            _repotPathIndex = 0;
-            _stepRouteIndex.Clear();
-            _moveToRepotRetryCount = 0;
-            _pathStepRetryCount = 0;
-            _teleportRetryCount = 0;
-            _postRepotVerifyRetryCount = 0;
-            _playerMarkerInterruptionsSinceFullExpCycle = 0;
-            _startupRouteEntry = null;
+            ResetWorkflowExecution();
             StartupSelectionText = "";
             _positionSync.Reset();
             ResetDeathRecoveryState(createNewCancellationSource: true);
@@ -567,6 +555,7 @@ namespace DriverScanTester.Services
             Task? healTask = null;
             try
             {
+                _autoBuffController = AutoBuffController.Create(_profile, _log);
                 // ── Map-based startup action detection (exactly once per explicit start) ──
                 // Only this StartAsync path runs the detection: normal loop iterations,
                 // repot, recovery, pause/resume and flow wrapping never do.
@@ -634,6 +623,7 @@ namespace DriverScanTester.Services
             }
             finally
             {
+                _autoBuffController = null;
                 _pathRunner.Stop();
                 if (healTask != null)
                 {
@@ -654,7 +644,9 @@ namespace DriverScanTester.Services
                     if (!_stopRequested)
                         _log("[DeathRecovery] Death recovery cancelled by the workflow stop.");
                 }
-                if (!_stopRequested && CurrentPhase != BotPhase.Failed && CurrentPhase != BotPhase.Stopping)
+                if (_stopRequested)
+                    CurrentPhase = BotPhase.Stopping;
+                else if (CurrentPhase != BotPhase.Failed && CurrentPhase != BotPhase.Stopping)
                     CurrentPhase = BotPhase.Idle;
                 _log("[Coordinator] Workflow stopped.");
                 OnStopped?.Invoke();
@@ -887,16 +879,7 @@ namespace DriverScanTester.Services
                 //    combat context and waypoint queue are discarded (PathRunner already stopped
                 //    the MovementSystem; the next step creates a fresh one from its route file).
                 //    The user-start map detection is deliberately NOT used here.
-                _flowIndex = 0;
-                _repotPathIndex = 0;
-                _stepRouteIndex.Clear();
-                _startupRouteEntry = null;
-                _startProtectionRecoveredToTown = false;
-                _moveToRepotRetryCount = 0;
-                _pathStepRetryCount = 0;
-                _teleportRetryCount = 0;
-                _postRepotVerifyRetryCount = 0;
-                _playerMarkerInterruptionsSinceFullExpCycle = 0;
+                ResetWorkflowExecution();
 
                 int stepCount = _profile.FlowSteps?.Count ?? 0;
                 string firstStep = stepCount > 0 ? DescribeStep(_profile.FlowSteps[0]) : "(no flow steps)";
@@ -914,6 +897,22 @@ namespace DriverScanTester.Services
                 // Manual stop (or a global stop) during the countdown: no automatic restart.
                 _log("[DeathRecovery] Recovery interrupted by stop/cancellation — no automatic restart.");
             }
+        }
+
+        // Keep the validated position and the workflow cancellation token across
+        // recovery. The next action starts in the same coordinator loop.
+        private void ResetWorkflowExecution()
+        {
+            _flowIndex = 0;
+            _repotPathIndex = 0;
+            _stepRouteIndex.Clear();
+            _routeStartFailure = null;
+            _startupRouteEntry = null;
+            _moveToRepotRetryCount = 0;
+            _pathStepRetryCount = 0;
+            _teleportRetryCount = 0;
+            _postRepotVerifyRetryCount = 0;
+            _playerMarkerInterruptionsSinceFullExpCycle = 0;
         }
 
         private async Task RunWorkflowLoop(CancellationToken token)
@@ -968,7 +967,17 @@ namespace DriverScanTester.Services
                 // A death during the step makes its result meaningless: never advance the flow
                 // or count a failure — the loop top performs the death recovery instead.
                 if (IsDeathRecoveryRequested)
+                {
+                    _routeStartFailure = null;
                     continue;
+                }
+
+                if (_routeStartFailure is { } failure)
+                {
+                    _routeStartFailure = null;
+                    await RecoverRouteStartAsync(failure.Reason, failure.Destination, failure.Position, token);
+                    continue;
+                }
 
                 if (advance)
                 {
@@ -1043,11 +1052,8 @@ namespace DriverScanTester.Services
                 }
                 ConsumeStartupRouteEntry(step, routeIndex);
             }
-            else if (!await RunRouteStartProtectionAsync(route, token))
-            {
-                HandleRouteStartProtectionFailure("Path step");
+            else if (!await RunRouteStartProtectionAsync(route, "Path step", token))
                 return false;
-            }
 
             var result = await RunTravelRouteAsync(step, route, _flowIndex + 1, _profile.FlowSteps.Count, token);
             if (token.IsCancellationRequested) return false;
@@ -1197,11 +1203,8 @@ namespace DriverScanTester.Services
             {
                 _log($"[Repot] Walking to repot point using repot path {_repotPathIndex + 1}/{repotPaths.Count} — '{repotPath.PathFile}'.");
 
-                if (!await RunRouteStartProtectionAsync(repotPath, token))
-                {
-                    HandleRouteStartProtectionFailure("Repot path");
+                if (!await RunRouteStartProtectionAsync(repotPath, "Repot path", token))
                     return false;
-                }
 
                 var result = await RunRouteOnceAsync(repotPath, "Repot path", token);
                 if (token.IsCancellationRequested) return false;
@@ -1561,11 +1564,8 @@ namespace DriverScanTester.Services
             }
             else
             {
-                if (!await RunRouteStartProtectionAsync(route, token))
-                {
-                    HandleRouteStartProtectionFailure("ExpLoop");
+                if (!await RunRouteStartProtectionAsync(route, "ExpLoop", token))
                     return false;
-                }
 
                 // Destination gate: the EXP path runner (including its initial RouteResync)
                 // must not initialize until the post-transition position was validated for
@@ -1573,7 +1573,8 @@ namespace DriverScanTester.Services
                 // selecting waypoints from coordinates that may belong to the previous map.
                 if (!await EnsureRouteEntryValidatedAsync(route, "ExpLoop", token))
                 {
-                    CurrentPhase = BotPhase.Failed;
+                    if (!route.StartCheckEnabled && !token.IsCancellationRequested)
+                        CurrentPhase = BotPhase.Failed;
                     return false;
                 }
             }
@@ -1598,7 +1599,7 @@ namespace DriverScanTester.Services
             var expToken = expCts.Token;
             int otherPlayerMarkerDetected = 0;
 
-            var pathTask = _pathRunner.RunPathAsync(
+            var pathTask = ExpPathOverride?.Invoke(expToken) ?? _pathRunner.RunPathAsync(
                 waypoints,
                 loop: true,
                 token: expToken,
@@ -1614,7 +1615,8 @@ namespace DriverScanTester.Services
                 expHuntLoop: true,
                 // DoT opening is scoped to this EXP route execution only; the
                 // path runner copies the class settings before the run starts.
-                dotOpeningByClass: _profile.DotOpeningByClass);
+                dotOpeningByClass: _profile.DotOpeningByClass,
+                autoBuffController: _autoBuffController);
 
             // The EXP route is a hunting route: run the loot system in parallel so drops
             // are collected while walking and after kills. MoveAndAttackAndLoot routes use
@@ -1681,6 +1683,12 @@ namespace DriverScanTester.Services
                         {
                             while (!expToken.IsCancellationRequested && lootSystem != null)
                             {
+                                if (_pathRunner.CurrentMovement?.IsAutoBuffCastActive == true)
+                                {
+                                    await PausableDelayAsync(BotConstants.Delays.LootUpdateMs, expToken);
+                                    continue;
+                                }
+
                                 // Profile/path policy is authoritative for this tick. It is
                                 // re-evaluated so a mixed path can suspend loot on a disabled
                                 // waypoint and resume normally on an enabled one.
@@ -1754,7 +1762,7 @@ namespace DriverScanTester.Services
                         }
                     }, expToken);
                     _log(hasAttackLootRoute
-                        ? "[ExpLoop] Loot system started (MoveAndAttackAndLoot route — post-kill order: SOD/SOP pink scan first, then the TAB close-mob check, and normal white-pixel items only when no mob is nearby)."
+                        ? "[ExpLoop] Loot system started (MoveAndAttackAndLoot route — post-kill shared scan with SOD/SOP priority after the close-mob check)."
                         : "[ExpLoop] Loot system started (MoveAndAttack route — SOD/SOP pink-pixel scan only, big region, after each kill).");
                     if (_profile.LootPriority)
                         _log("[ExpLoop] LOOT PRIORITY MODE ON — looting outranks combat; attack and waypoint movement are suspended while loot is being scanned/collected.");
@@ -1813,7 +1821,7 @@ namespace DriverScanTester.Services
                         break;
                     }
 
-                    await PausableDelayAsync(500, expToken);
+                    await (ExpPollDelayOverride?.Invoke(expToken) ?? PausableDelayAsync(500, expToken));
 
                     if (CheckExpPathTeleportAbort(pathTask, out bool isWaypointRepotAfter))
                     {
@@ -1866,9 +1874,10 @@ namespace DriverScanTester.Services
                         inCityConsecutiveReads = 0;
                     }
 
-                    if ((DateTime.UtcNow - lastRepotCheckAt).TotalMilliseconds < BotConstants.Delays.ExpLoopRepotCheckIntervalMs)
+                    DateTime repotCheckTime = ExpRepotUtcNow();
+                    if ((repotCheckTime - lastRepotCheckAt).TotalMilliseconds < BotConstants.Delays.ExpLoopRepotCheckIntervalMs)
                         continue;
-                    lastRepotCheckAt = DateTime.UtcNow;
+                    lastRepotCheckAt = repotCheckTime;
 
                     ApplyClassRepotSettings();
                     RepotReason repotReason = _repotDetector.Diagnose(snapshot);
@@ -1894,35 +1903,42 @@ namespace DriverScanTester.Services
                         {
                             _log($"[ExpLoop] Weight repot: potion dump skipped — the profile potion limit (HP {_repotDetector.MinHpPotions}, mana {_repotDetector.MinManaPotions}) is at/above the dump keep values (HP {BotConstants.Repot.LootPriorityWeightDumpKeepHpPotions}, mana {BotConstants.Repot.LootPriorityWeightDumpKeepManaPotions}), so a repot would follow the dump immediately.");
                         }
-                        else if (await _weightDumpService.TryDumpSurplusAsync(token))
+                        else
                         {
-                            // The client applies the weight of the drunk potions
-                            // asynchronously, so give the weight value a bounded moment to
-                            // settle before deciding whether the town teleport is still needed.
-                            var (weightAfterDump, maxWeightAfterDump) = _memoryService.GetWeight();
-                            DateTime weightSettleDeadline = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.WeightReliefTimeoutMs);
-                            while (_repotDetector.IsWeightLimitReached(weightAfterDump, maxWeightAfterDump)
-                                && !token.IsCancellationRequested
-                                && DateTime.UtcNow < weightSettleDeadline)
-                            {
-                                await PausableDelayAsync(BotConstants.Delays.WeightReliefPollMs, token);
-                                (weightAfterDump, maxWeightAfterDump) = _memoryService.GetWeight();
-                            }
-
-                            // The dump changed the potion stocks substantially, so every
-                            // decision after it uses a fresh snapshot (a fresh low-potion
-                            // trigger must still fire normally).
-                            snapshot = _memoryService.GetSnapshot();
-
-                            if (!_repotDetector.IsWeightRepotNeeded(snapshot))
-                            {
-                                _log($"[ExpLoop] Weight limit relieved by drinking surplus potions (weight now {snapshot.CurrentWeight}/{snapshot.MaxWeight}) — continuing EXP instead of teleporting to the city.");
-                                lastRepotCheckAt = DateTime.UtcNow;
+                            var dumpResult = await _weightDumpService.TryDumpSurplusAsync(token);
+                            if (dumpResult == WeightDumpResult.Deferred)
                                 continue;
-                            }
 
-                            _log($"[ExpLoop] Weight still at the limit after the potion dump ({snapshot.CurrentWeight}/{snapshot.MaxWeight}) — proceeding with the repot.");
-                            repotReason = _repotDetector.Diagnose(snapshot);
+                            if (dumpResult == WeightDumpResult.Consumed)
+                            {
+                                // The client applies the weight of the drunk potions
+                                // asynchronously, so give the weight value a bounded moment to
+                                // settle before deciding whether the town teleport is still needed.
+                                var (weightAfterDump, maxWeightAfterDump) = _memoryService.GetWeight();
+                                DateTime weightSettleDeadline = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.WeightReliefTimeoutMs);
+                                while (_repotDetector.IsWeightLimitReached(weightAfterDump, maxWeightAfterDump)
+                                    && !token.IsCancellationRequested
+                                    && DateTime.UtcNow < weightSettleDeadline)
+                                {
+                                    await PausableDelayAsync(BotConstants.Delays.WeightReliefPollMs, token);
+                                    (weightAfterDump, maxWeightAfterDump) = _memoryService.GetWeight();
+                                }
+
+                                // The dump changed the potion stocks substantially, so every
+                                // decision after it uses a fresh snapshot (a fresh low-potion
+                                // trigger must still fire normally).
+                                snapshot = _memoryService.GetSnapshot();
+
+                                if (!_repotDetector.IsWeightRepotNeeded(snapshot))
+                                {
+                                    _log($"[ExpLoop] Weight limit relieved by drinking surplus potions (weight now {snapshot.CurrentWeight}/{snapshot.MaxWeight}) — continuing EXP instead of teleporting to the city.");
+                                    lastRepotCheckAt = ExpRepotUtcNow();
+                                    continue;
+                                }
+
+                                _log($"[ExpLoop] Weight still at the limit after the potion dump ({snapshot.CurrentWeight}/{snapshot.MaxWeight}) — proceeding with the repot.");
+                                repotReason = _repotDetector.Diagnose(snapshot);
+                            }
                         }
                     }
 
@@ -2540,7 +2556,7 @@ namespace DriverScanTester.Services
         /// Returns true when the operation ultimately succeeded.
         /// </summary>
         private Task<bool> RunOperationWithRetryAsync(string operationName, CancellationToken token)
-            => _operationRunner.RunWithRetryAsync(operationName, token);
+            => _operationRunner.RunWithRetryAsync(operationName, token, OperationOverride);
 
         /// <summary>
         /// Runs one non-loop BotRouteStep (e.g. one repot path): waits the configured
@@ -2647,7 +2663,8 @@ namespace DriverScanTester.Services
                     waypoints, loop: false, token,
                     disableAllLoot: _profile.DisableAllLoot,
                     ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
-                    ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers);
+                    ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
+                    autoBuffController: _autoBuffController);
                 if (token.IsCancellationRequested) return TravelRouteRunResult.Cancelled;
 
                 if (completed)
@@ -2718,7 +2735,8 @@ namespace DriverScanTester.Services
                 waypoints, loop: false, routeToken,
                 disableAllLoot: _profile.DisableAllLoot,
                 ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
-                ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers);
+                ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
+                autoBuffController: _autoBuffController);
 
             int consecutiveDestReads = 0;
             bool destinationConfirmed = false;
@@ -2916,29 +2934,103 @@ namespace DriverScanTester.Services
             return TravelRouteRunResult.InvalidMapState;
         }
 
-        /// <summary>
-        /// Routes control after a failed route start check. When the failure ended with
-        /// the configured recovery town teleport (validated against the town destination
-        /// on its own), the flow is redirected to the existing Repot step instead of
-        /// resetting to step 0 / comparing town coordinates with the route start. Every
-        /// other failure keeps the existing "restart the flow from the beginning" path.
-        /// </summary>
-        private void HandleRouteStartProtectionFailure(string context)
+        private async Task RecoverRouteStartAsync(
+            string reason,
+            DestinationValidationContext destination,
+            PositionSyncResult initialPosition,
+            CancellationToken workflowToken)
         {
-            if (_startProtectionRecoveredToTown)
-            {
-                _startProtectionRecoveredToTown = false;
-                _log($"[StartProtection] {context}: recovery town teleport completed and validated — routing the flow to the Repot step for the normal return sequence.");
-                if (RedirectToRepotStep($"{context} start protection town recovery"))
-                    return;
-
-                // No Repot step exists — fall back to the ordinary restart.
-                _flowIndex = 0;
+            if (workflowToken.IsCancellationRequested || IsDeathRecoveryRequested)
                 return;
-            }
 
-            _log("[StartProtection] Route start check failed — resetting the flow from the beginning.");
-            _flowIndex = 0;
+            using var recoveryCts = CancellationTokenSource.CreateLinkedTokenSource(
+                workflowToken, DeathRecoveryCancellationToken);
+            var token = recoveryCts.Token;
+            _log($"[StartProtection] Automatic recovery requested: {reason}.");
+            _pathRunner.Stop();
+            if (token.IsCancellationRequested)
+                return;
+
+            CurrentPhase = BotPhase.StartProtectionRecovery;
+            CurrentStepText = "Start protection: recovering position and returning to town";
+
+            bool townAttempted = false;
+            var townDestination = CreateTownDestinationValidationContext();
+            try
+            {
+                for (int attempt = 1; ; attempt++)
+                {
+                    await WaitIfPausedAsync(token);
+                    token.ThrowIfCancellationRequested();
+                    _log($"[StartProtection] Starting recovery attempt {attempt}.");
+
+                    if (_pathRunner.WCameraController?.TryReleaseUnresolvedW() == false)
+                    {
+                        _log("[StartProtection] Recovery blocked by an unresolved W release.");
+                        await WaitBeforeStartProtectionRecoveryRetryAsync(token);
+                        continue;
+                    }
+
+                    bool checkingTownArrival = townAttempted && _memoryService.GetIsInCity();
+                    PositionSyncResult position = initialPosition;
+                    if (attempt > 1 || !position.IsValidated)
+                    {
+                        // Keep the start destination and the pre-transition reference for
+                        // freshness checks, but allow proof of a live position on any map.
+                        // Once a town teleport was sent its own pending transition takes over.
+                        var recoveryDestination = townAttempted
+                            ? (checkingTownArrival ? townDestination : null)
+                            : destination;
+                        position = await _positionSync.EnsurePositionReadyAsync(
+                            "StartProtection recovery", expectedMap: 0, recoveryDestination, token);
+                    }
+
+                    token.ThrowIfCancellationRequested();
+                    _log($"[StartProtection] Position recovery result: {position.Kind} ({position.Message}; {position.State.Describe()}).");
+
+                    bool arrived = checkingTownArrival && position.IsReady && _memoryService.GetIsInCity();
+                    if (!arrived && position.IsValidated)
+                    {
+                        // If the city flag appeared during synchronization, verify the
+                        // arrival against the town context on the next attempt.
+                        if (!townAttempted || !_memoryService.GetIsInCity())
+                        {
+                            townAttempted = true;
+                            arrived = await TeleportToCity(token) && _memoryService.GetIsInCity();
+                        }
+                    }
+                    else if (!position.IsValidated)
+                    {
+                        _log("[StartProtection] Town teleport BLOCKED: position validity not established.");
+                    }
+
+                    token.ThrowIfCancellationRequested();
+                    if (townAttempted)
+                        _log($"[StartProtection] Town return result: {(arrived ? "validated" : "unconfirmed")}.");
+
+                    if (arrived)
+                    {
+                        ResetWorkflowExecution();
+                        _hasRepotPoint = false;
+                        _shopClosedRepotRestartCount = 0;
+                        _lastTownTeleportSync = null;
+                        _log($"[StartProtection] Workflow '{_profile.Name}' reset to its first step.");
+                        return;
+                    }
+
+                    await WaitBeforeStartProtectionRecoveryRetryAsync(token);
+                }
+            }
+            catch (OperationCanceledException) when (!workflowToken.IsCancellationRequested && IsDeathRecoveryRequested)
+            {
+                // The coordinator loop handles death before dispatching another step.
+            }
+        }
+
+        private Task WaitBeforeStartProtectionRecoveryRetryAsync(CancellationToken token)
+        {
+            _log($"[StartProtection] Retrying recovery in {StartProtectionRecoveryRetryDelayMs} ms.");
+            return PausableDelayAsync(StartProtectionRecoveryRetryDelayMs, token);
         }
 
         /// <summary>
@@ -2988,6 +3080,9 @@ namespace DriverScanTester.Services
             }
 
             _log($"[{stageName}] Route entry position NOT validated ({sync.Kind}: {sync.Message}; DestinationStatus={sync.DestinationStatus}) — the path runner and initial RouteResync stay blocked so no waypoint is selected from unvalidated coordinates.");
+            if (route.StartCheckEnabled && destination != null)
+                _routeStartFailure = ($"{stageName} route '{route.PathFile}' entry: {sync.Kind}: {sync.Message}", destination, sync);
+
             return false;
         }
 
@@ -3481,279 +3576,49 @@ namespace DriverScanTester.Services
             return false;
         }
 
-        /// <summary>
-        /// Runs the start-position protection for one route that has the start check
-        /// enabled (<see cref="BotRouteStep.StartCheckEnabled"/>), using the ROUTE's OWN
-        /// start position / protected map / tolerance. Returns true when the route may
-        /// proceed; false when the protection failed and the workflow stops.
-        /// </summary>
-        private async Task<bool> RunRouteStartProtectionAsync(BotRouteStep route, CancellationToken token)
+        private async Task<bool> RunRouteStartProtectionAsync(
+            BotRouteStep route, string stageName, CancellationToken token)
         {
-            if (route == null || !route.StartCheckEnabled)
+            if (!route.StartCheckEnabled)
                 return true;
 
-            _log($"[StartProtection] Route '{route.PathFile}' has the start check enabled — verifying position before it starts (own start ({route.StartPositionX}, {route.StartPositionY}), map {route.ProtectionMapNumber}, tolerance {route.StartPositionTolerance}).");
-            return await RunStartProtectionCoreAsync(
+            var destination = DestinationValidationContext.ForStartPosition(
+                route.ProtectionMapNumber,
                 route.StartPositionX,
                 route.StartPositionY,
-                route.ProtectionMapNumber,
-                Math.Max(0, route.StartPositionTolerance),
-                token);
-        }
+                $"{stageName} route '{route.PathFile}' start");
+            int tolerance = Math.Max(0, route.StartPositionTolerance);
+            _log($"[StartProtection] Checking {destination.Describe()} Tolerance={tolerance}.");
 
-        /// <summary>
-        /// Core start-position protection check, used by both the profile-level start
-        /// gate and individual routes with the start check enabled. The values checked
-        /// (start position, protected map, tolerance) are passed in by the caller —
-        /// every route carries its own.
-        ///
-        /// Before ANY position comparison the check waits for
-        /// <see cref="PositionSyncService"/> to prove that the coordinates belong to the
-        /// current location AND satisfy the destination expectation of this start check
-        /// (map + start position, validated with the fixed synchronization radius).
-        /// A map read alone is not enough and neither is a small coordinate shift from
-        /// the pre-transition snapshot: immediately after a portal the game can expose
-        /// the new map while X/Y still belong to the previous location. In that case a
-        /// bounded mini-W refresh runs and the position is only accepted when it matches
-        /// the destination expectation or is proven live while genuinely different.
-        ///
-        /// Only a validated position may produce a genuine mismatch. When validation is
-        /// unconfirmed/timed out the check is postponed and the town teleport is BLOCKED
-        /// — a stale position must never trigger destructive recovery.
-        ///
-        /// When the attempt ultimately fails, the check is retried up to
-        /// <see cref="BotConstants.Delays.StartProtectionMaxRetries"/> times: each retry
-        /// waits (15 s, then x10 per retry: 15s → 150s → 1500s), performs a repot and
-        /// starts the whole protection over from scratch. Synchronization failures do
-        /// not enter this repot/teleport retry chain. A recovery town teleport ends the
-        /// check immediately and hands control back to the flow's normal return path.
-        /// Only when every retry fails does the check return false.
-        /// </summary>
-        private async Task<bool> RunStartProtectionCoreAsync(
-            int startX,
-            int startY,
-            int mapNumber,
-            int tolerance,
-            CancellationToken token)
-        {
-            _startProtectionRecoveredToTown = false;
+            PositionSyncResult sync = await _positionSync.EnsurePositionReadyAsync(
+                "StartProtection", route.ProtectionMapNumber, destination, token);
+            if (token.IsCancellationRequested || IsDeathRecoveryRequested)
+                return false;
 
-            DestinationValidationContext destination = DestinationValidationContext.ForStartPosition(
-                mapNumber,
-                startX,
-                startY,
-                $"start check map {(mapNumber > 0 ? mapNumber.ToString() : "any")} ({startX},{startY})");
-
-            // Attempt 0 is the initial pass; retries 1..MaxRetries add the wait + repot.
-            for (int retry = 0; retry <= BotConstants.Delays.StartProtectionMaxRetries; retry++)
+            _log($"[StartProtection] PositionSync {sync.Kind.ToString().ToUpperInvariant()} ({sync.Message}; {sync.State.Describe()}).");
+            string cause;
+            if (sync.IsValidated)
             {
-                if (retry > 0)
+                if (StartPositionMatches(sync.State, route.StartPositionX, route.StartPositionY,
+                    route.ProtectionMapNumber, tolerance, out bool mapMatches, out bool positionMatches))
                 {
-                    // Wait before the retry — 15s, then x10 after each retry
-                    // (15s → 150s → 1500s), so a persistently failing protection
-                    // backs off progressively instead of hammering the server.
-                    double waitSeconds = BotConstants.Delays.StartProtectionRetryBaseWaitSeconds * Math.Pow(10, retry - 1);
-                    _log($"[StartProtection] Protection failed — retry {retry}/{BotConstants.Delays.StartProtectionMaxRetries}: waiting {waitSeconds:F0}s, then repot and start over.");
-                    await PausableDelayAsync(TimeSpan.FromSeconds(waitSeconds), token);
-                    if (token.IsCancellationRequested) return false;
-
-                    await RepotBeforeStartProtectionRetryAsync(token);
-                    if (token.IsCancellationRequested) return false;
-                }
-
-                _log($"[StartProtection] Waiting for PositionSync (destination validation: {destination.Describe()})...");
-                PositionSyncResult sync = await _positionSync.EnsurePositionReadyAsync(
-                    $"StartProtection (retry {retry})",
-                    mapNumber,
-                    destination,
-                    token);
-
-                if (token.IsCancellationRequested) return false;
-
-                if (!sync.IsValidated)
-                {
-                    _log($"[StartProtection] PositionSync {sync.Kind.ToString().ToUpperInvariant()} — {sync.Message}");
-                    _log($"[StartProtection] Destination validation UNCONFIRMED (DestinationStatus={sync.DestinationStatus}, Destination={destination.Describe()}, Candidate={sync.State.Describe()}) — Start check postponed.");
-                    if (sync.Kind == PositionSyncResultKind.MapNotReached)
-                        _log("[StartProtection] Destination map not confirmed — Town teleport BLOCKED (map transition failure, not a position mismatch).");
-                    else
-                        _log("[StartProtection] Town teleport BLOCKED: position validity not established.");
-                    CurrentPhase = BotPhase.Failed;
-                    return false;
-                }
-
-                if (sync.Kind == PositionSyncResultKind.DestinationMismatch)
-                {
-                    _log($"[StartProtection] Position VALIDATED but genuinely outside the expected start — recovery ALLOWED (DestinationStatus={sync.DestinationStatus}, Candidate={sync.State.Describe()}, Destination={destination.Describe()}, OffsetX={destination.OffsetX(sync.State)}, OffsetY={destination.OffsetY(sync.State)}).");
-                }
-                else
-                {
-                    _log($"[StartProtection] PositionSync READY — {sync.State.Describe()}.");
-                }
-
-                StartProtectionAttemptOutcome outcome = await RunStartProtectionAttemptAsync(
-                    startX, startY, mapNumber, tolerance, sync.State, token);
-
-                if (outcome == StartProtectionAttemptOutcome.Passed)
+                    _log("[StartProtection] PASS");
                     return true;
-
-                if (token.IsCancellationRequested) return false;
-
-                // A synchronization failure is not a genuine route-position mismatch:
-                // do not run the repot/teleport retry chain on it. Stop at this safe
-                // boundary — movement must not resume with unvalidated coordinates.
-                if (outcome == StartProtectionAttemptOutcome.PositionNotReady)
-                {
-                    CurrentPhase = BotPhase.Failed;
-                    return false;
                 }
 
-                // The configured recovery teleported the player to town, and that town
-                // destination was validated on its own. The original route start cannot
-                // be judged from town — hand control back to the flow's normal return
-                // sequence instead of comparing town coordinates with the route start.
-                if (outcome == StartProtectionAttemptOutcome.RecoveryTeleported)
-                {
-                    _startProtectionRecoveredToTown = true;
-                    _log("[StartProtection] Recovery teleport validated against the town destination — the start check is not re-evaluated from town and no repeated repot is scheduled here. Returning to the flow's normal recovery sequence.");
-                    return false;
-                }
+                cause = $"protected start mismatch (map matches: {mapMatches}, position matches: {positionMatches})";
+                _log($"[StartProtection] Genuine mismatch confirmed: {cause}.");
+            }
+            else
+            {
+                cause = $"{sync.Kind}: {sync.Message}";
+                _log("[StartProtection] Destination validation UNCONFIRMED. Start check postponed. Town teleport BLOCKED: position validity not established.");
             }
 
-            _log("[StartProtection] PROTECTION FAILED — the current map/position do not match the expected start position/protected map after all retries. Stopping.");
+            _routeStartFailure = ($"{stageName} route '{route.PathFile}', {cause}", destination, sync);
             return false;
         }
 
-        private enum StartProtectionAttemptOutcome
-        {
-            Passed,
-            GenuineMismatch,
-            PositionNotReady,
-
-            /// <summary>
-            /// The configured recovery town teleport completed and its own destination
-            /// was validated. The original route start is NOT checked from town.
-            /// </summary>
-            RecoveryTeleported
-        }
-
-        /// <summary>
-        /// One start-protection pass using a snapshot whose post-transition freshness has
-        /// already been validated by <see cref="PositionSyncService"/> (either against the
-        /// start-check destination or as a live, genuinely different position).
-        ///
-        /// - Map and coordinates match the configured start (and protected map) → PASS.
-        /// - Validated coordinates genuinely differ → the existing town-teleport recovery
-        ///   is eligible. The teleport is then validated against the TOWN destination
-        ///   (in-city flag + synchronized position), never against the original route
-        ///   start coordinates of a different map.
-        /// - Validation fails after the teleport → POSITION_NOT_READY: no route, no
-        ///   further recovery, and no mismatch counter based on untrustworthy data.
-        /// </summary>
-        private async Task<StartProtectionAttemptOutcome> RunStartProtectionAttemptAsync(
-            int startX,
-            int startY,
-            int mapNumber,
-            int tolerance,
-            PlayerStateSnapshot trusted,
-            CancellationToken token)
-        {
-            if (!trusted.HasCoherentState)
-            {
-                _log($"[StartProtection] Start check postponed — no validated player snapshot ({trusted.Describe()}).");
-                return StartProtectionAttemptOutcome.PositionNotReady;
-            }
-
-            bool mapConfigured = mapNumber > 0;
-            bool mapMatches;
-            bool posMatches;
-            bool matches = StartPositionMatches(
-                trusted, startX, startY, mapNumber, tolerance, out mapMatches, out posMatches);
-
-            _log($"[StartProtection] Actual=({trusted.X},{trusted.Y}) Map={trusted.Map}");
-            _log($"[StartProtection] Expected=({startX},{startY}) Map={(mapConfigured ? mapNumber.ToString() : "any")}");
-
-            if (matches)
-            {
-                _log("[StartProtection] PASS");
-                return StartProtectionAttemptOutcome.Passed;
-            }
-
-            // The snapshot was validated before the comparison, so this is a genuine
-            // mismatch — not a stale post-transition read.
-            _log("[StartProtection] Genuine mismatch confirmed (validated position, not a stale read)");
-            _log($"[StartProtection] Starting configured recovery (mapConfig={mapConfigured}, mapMatches={mapMatches}, positionMatches={posMatches}, tolerance={tolerance}).");
-            bool teleportPositionReady = await TeleportToCity(token);
-            if (token.IsCancellationRequested)
-                return StartProtectionAttemptOutcome.PositionNotReady;
-
-            if (!teleportPositionReady)
-                _log("[StartProtection] Town teleport position is not ready yet — waiting for PositionSync before the final decision.");
-
-            // After a town teleport the destination is the TOWN, not the route start.
-            // Never demand the route's map here (that made the check compare town
-            // coordinates with COT coordinates and schedule endless repots).
-            _log("[StartProtection] Waiting for PositionSync after town teleport (town destination validation, map and position of the route are NOT demanded)...");
-            PositionSyncResult sync = await _positionSync.EnsurePositionReadyAsync(
-                "StartProtection after town teleport",
-                expectedMap: 0,
-                destination: null,
-                token);
-
-            if (token.IsCancellationRequested)
-                return StartProtectionAttemptOutcome.PositionNotReady;
-
-            if (!sync.IsReady)
-            {
-                _log($"[StartProtection] PositionSync {sync.Kind.ToString().ToUpperInvariant()} after town teleport — {sync.Message}");
-                _log($"[StartProtection] Start check postponed — {sync.State.Describe()}.");
-                _log("[StartProtection] Further recovery BLOCKED: town destination position validity not established.");
-                return StartProtectionAttemptOutcome.PositionNotReady;
-            }
-
-            PlayerStateSnapshot actual = sync.State;
-            bool inCity = _memoryService.GetIsInCity();
-            bool actualMapMatches;
-            bool actualPosMatches;
-            bool actualMatches = StartPositionMatches(
-                actual, startX, startY, mapNumber, tolerance, out actualMapMatches, out actualPosMatches);
-
-            _log($"[StartProtection] Actual after teleport=({actual.X},{actual.Y}) Map={actual.Map} InCity={inCity}");
-            _log($"[StartProtection] Expected=({startX},{startY}) Map={(mapConfigured ? mapNumber.ToString() : "any")}");
-
-            if (actualMatches)
-            {
-                _log("[StartProtection] PASS");
-                return StartProtectionAttemptOutcome.Passed;
-            }
-
-            if (mapConfigured && actual.MapReadSucceeded && actual.Map != mapNumber)
-            {
-                // The town teleport landed on a DIFFERENT map than the expected start.
-                // Comparing its coordinates with the route start is logically invalid.
-                // Validate the teleport against its OWN destination (the town) instead.
-                if (!inCity)
-                {
-                    _log($"[StartProtection] Town teleport NOT validated: InCity=False Map={actual.Map} Position=({actual.X},{actual.Y}) — recovery BLOCKED, no further teleport. Route start check postponed.");
-                    return StartProtectionAttemptOutcome.PositionNotReady;
-                }
-
-                _log($"[StartProtection] Town teleport validated against the town destination: InCity=True Map={actual.Map} Position=({actual.X},{actual.Y}) (COT/route start ({startX},{startY}) map {mapNumber} is NOT compared with town coordinates).");
-                return StartProtectionAttemptOutcome.RecoveryTeleported;
-            }
-
-            // The recovery teleport stayed on (or returned to) the expected map: the
-            // existing comparison remains legitimate and keeps its retry behavior.
-            _log($"[StartProtection] CHECK BAD — HERE ({actual.X}, {actual.Y}) map {actual.Map} | EXPECTED ({startX}, {startY}) map {mapNumber} | off {Math.Abs((int)actual.X - startX):F0}/{Math.Abs((int)actual.Y - startY):F0} tiles (tol {tolerance}) even after the town teleport. Not proceeding to the next step.");
-            return StartProtectionAttemptOutcome.GenuineMismatch;
-        }
-
-        /// <summary>
-        /// Pure start-position comparison shared by the pre-teleport check and the
-        /// post-teleport re-check. The map and the coordinates are evaluated
-        /// independently: reaching the expected map does not make a far position match,
-        /// and a position near the start does not make the wrong map acceptable.
-        /// </summary>
         private static bool StartPositionMatches(
             PlayerStateSnapshot state,
             int startX,
@@ -3768,127 +3633,6 @@ namespace DriverScanTester.Services
                               Math.Abs((int)state.X - startX) <= tolerance &&
                               Math.Abs((int)state.Y - startY) <= tolerance;
             return mapMatches && positionMatches;
-        }
-
-        /// <summary>
-        /// Best-effort repot before a start-protection retry: teleport to the city, WALK
-        /// the profile's repot path to the shop, and ONLY when that path reports success
-        /// (Completed) run the sell/buy sequence — the repot must never pop up while the
-        /// player is still standing somewhere else in the city. Failures are logged but
-        /// never abort the retry chain — the next protection pass re-checks everything.
-        /// </summary>
-        private async Task RepotBeforeStartProtectionRetryAsync(CancellationToken token)
-        {
-            _log("[StartProtection] Repotting before the retry...");
-            try
-            {
-                if (!_memoryService.GetIsInCity())
-                {
-                    _log("[StartProtection] Not in city — teleporting before repot.");
-                    bool teleportPositionReady = await TeleportToCity(token);
-                    if (token.IsCancellationRequested) return;
-                    if (!teleportPositionReady)
-                    {
-                        _log("[StartProtection] Position synchronization after the town teleport did not complete — skipping the repot path and shop sequence.");
-                        return;
-                    }
-                }
-
-                // Walk to the repot point FIRST using the profile's Repot step path.
-                // The shop sequence runs ONLY after the path completed successfully —
-                // never while the player is still god-knows-where in the city.
-                var repotRoute = GetRepotRouteForRetry();
-                if (repotRoute == null)
-                {
-                    _log("[StartProtection] No repot path available for the retry — skipping the shop sequence.");
-                    return;
-                }
-
-                var result = await RunRouteOnceAsync(repotRoute, "StartProtection retry — repot path", token);
-                if (token.IsCancellationRequested) return;
-
-                if (result != RouteRunResult.Completed)
-                {
-                    _log($"[StartProtection] Repot path '{repotRoute.PathFile}' did not complete ({result}) — the player is not at the repot point, skipping the shop sequence.");
-                    return;
-                }
-
-                if (_profile.DryRunRepot)
-                {
-                    _log("[StartProtection] DryRunRepot=true — skipping the actual shop sequence.");
-                    return;
-                }
-
-                ApplyClassRepotSettings();
-                await _repotSystem.RepotAsync(token, PausableDelayAsync);
-                _log("[StartProtection] Repot completed.");
-            }
-            catch (BotStopRequestedException)
-            {
-                // The game window lost focus during the seller scan — the whole bot
-                // must stop. Rethrow so StartAsync handles it as a stop; the retry
-                // chain must not continue.
-                throw;
-            }
-            catch (ShopWindowClosedException ex)
-            {
-                // The shop window disappeared mid-repot: the sequence aborted before the
-                // next predefined click (those clicks would hit the game world and walk
-                // the character away). Close any leftover shop UI with Escape only — no
-                // clicks — and let the retry chain continue.
-                _log($"[StartProtection] Shop window closed mid-repot: {ex.Message} — no further clicks sent; continuing with the retry.");
-                try
-                {
-                    _repotSystem.CloseShopWindowIfOpen();
-                }
-                catch (Exception closeEx)
-                {
-                    _log($"[StartProtection] Could not close the leftover shop window: {closeEx.Message}");
-                }
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _log($"[StartProtection] Repot failed: {ex.Message} — continuing with the retry.");
-            }
-        }
-
-        /// <summary>
-        /// Returns the next repot path from the profile's Repot flow step (cycling on
-        /// each call, mirroring <see cref="ExecuteRepotStepAsync"/>), or null when the
-        /// profile has no Repot step / no repot paths configured.
-        /// </summary>
-        private BotRouteStep? GetRepotRouteForRetry()
-        {
-            var repotStep = _profile.FlowSteps?.FirstOrDefault(s => s != null && s.Type == BotFlowStepType.Repot);
-            var repotPaths = repotStep?.RepotPaths ?? new List<BotRouteStep>();
-            if (repotPaths.Count == 0) return null;
-
-            if (_repotPathIndex < 0 || _repotPathIndex >= repotPaths.Count)
-                _repotPathIndex = 0;
-
-            var route = repotPaths[_repotPathIndex];
-            _repotPathIndex = (_repotPathIndex + 1) % repotPaths.Count;
-            return route;
-        }
-
-        /// <summary>
-        /// Taps the W key very briefly (like a real player taking a single step). The
-        /// release is guaranteed by <see cref="PositionSyncService.PressWRefreshAsync"/>,
-        /// including cancellation and exceptions. Position synchronization owns the
-        /// actual refresh decision; this method remains as the StartProtection-facing
-        /// wrapper for the existing mini-W capability.
-        /// </summary>
-        private async Task NudgeMoveAsync(CancellationToken token)
-        {
-            await WaitIfPausedAsync(token);
-            if (token.IsCancellationRequested) return;
-
-            _log("[StartProtection] Quick step W refresh requested...");
-            await _positionSync.PressWRefreshAsync(token);
         }
 
         /// <summary>

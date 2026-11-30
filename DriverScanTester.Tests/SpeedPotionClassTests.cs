@@ -201,6 +201,56 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, runSpeed);
         }
 
+        [Fact]
+        public async Task RealPotionSendDefersBuffsButCanOverlapWeightDump()
+        {
+            var memory = new Memory().Create();
+            var rig = new Rig(memory);
+            using var pressed = new ManualResetEventSlim();
+            using var resume = new ManualResetEventSlim();
+            var sending = Task.Run(() =>
+            {
+                rig.OnPotion = key =>
+                {
+                    Assert.Equal(GameInput.VK_6, key);
+                    pressed.Set();
+                    Assert.True(resume.Wait(TimeSpan.FromSeconds(5)));
+                };
+                return rig.PressSpeedPotion(GameInput.VK_6, GameInput.SCAN_6);
+            });
+
+            try
+            {
+                Assert.True(pressed.Wait(TimeSpan.FromSeconds(5)));
+                Assert.False(memory.TryReserveAutoBuffInput(out string? owner));
+                Assert.Equal("a speed potion key press", owner);
+                Assert.True(memory.TryReserveWeightDumpInput());
+                memory.ReleaseWeightDumpInput();
+                Assert.False(memory.TryReserveAutoBuffInput(out _));
+                Assert.Equal(DateTime.MinValue, memory.LastSpeedPotionInputAt);
+            }
+            finally
+            {
+                resume.Set();
+            }
+
+            Assert.True(await sending);
+            Assert.Equal(rig.Now, memory.LastSpeedPotionInputAt);
+            Assert.True(memory.TryReserveWeightDumpInput());
+            rig.Now = rig.Now.AddSeconds(1);
+            rig.OnPotion = key => Assert.Equal(GameInput.VK_7, key);
+            Assert.True(rig.PressSpeedPotion(GameInput.VK_7, GameInput.SCAN_7));
+            Assert.Equal(rig.Now, memory.LastSpeedPotionInputAt);
+            memory.ReleaseWeightDumpInput();
+
+            Assert.True(memory.TryReserveAutoBuffInput(out _));
+            rig.Now = rig.Now.AddSeconds(1);
+            rig.OnPotion = _ => throw new InvalidOperationException("Input should be deferred.");
+            Assert.False(rig.PressSpeedPotion(GameInput.VK_7, GameInput.SCAN_7));
+            Assert.Equal(rig.Now.AddSeconds(-1), memory.LastSpeedPotionInputAt);
+            memory.ReleaseAutoBuffInput();
+        }
+
         private sealed class Rig : MovementSystem
         {
             public Rig(GameMemoryService memory) : base(memory, _ => { }, 5000, 5000,
@@ -210,6 +260,11 @@ namespace DriverScanTester.Tests
                 targetSafety: CombatSafetyFixtures.WithPresence(
                     () => 0, new StubCombatPlayerPresenceScanner())) { }
 
+            public DateTime Now { get; set; } = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            public Action<byte>? OnPotion { get; set; }
+
+            protected override DateTime AutoBuffNow => Now;
+            protected override void SendSpeedPotionInput(byte key, byte scan) => OnPotion?.Invoke(key);
             protected override void SendSkillThreeKeyEvent(bool keyUp) { }
             protected override void SendSyntheticForwardKeyEvent(bool keyUp) { }
             protected override void SendSyntheticBackwardKeyEvent(bool keyUp) { }
