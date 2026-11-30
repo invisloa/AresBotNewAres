@@ -337,7 +337,7 @@ namespace DriverScanTester.Services
                 }
                 _currentTargetId = targetId;
 
-                // The opener handles animation startup and its own timeout. Run the ordinary
+                // The opener handles cast confirmation and its own timeout. Run the ordinary
                 // stall timers when skill 3 takes over and establishes its input baseline.
                 if (dotOpeningActive)
                     return CombatAction.CombatWait;

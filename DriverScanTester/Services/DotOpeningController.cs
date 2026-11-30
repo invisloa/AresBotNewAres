@@ -12,12 +12,14 @@ namespace DriverScanTester.Services
 
     internal sealed class DotOpeningController(Action<string> log)
     {
-        internal const int AnimationStartTimeoutMs = 3000;
+        internal const int CastStallTimeoutMs = 3000;
 
-        private DateTime? _keyDownAt;
-        private DateTime? _animationStartedAt;
+        private DateTime? _lastCastProgressAt;
+        private DateTime? _timedHoldStartedAt;
         private TimeSpan _remaining;
-        private bool _canObserveNewAnimation;
+        private bool _castConfirmed;
+        private short? _lastMana;
+        private (float X, float Y)? _movementAnchor;
 
         public DotOpeningPhase Phase { get; private set; }
         public int ActiveTargetId { get; private set; }
@@ -25,6 +27,7 @@ namespace DriverScanTester.Services
         public bool IsOpeningActive => Phase == DotOpeningPhase.OpeningWithSkill4;
         public bool IsMainAttackActive => Phase == DotOpeningPhase.MainAttackWithSkill3;
         public bool OwnsAttackSequence => Phase != DotOpeningPhase.Inactive;
+        public bool IsWaitingForManaDrop => !_castConfirmed && _lastCastProgressAt.HasValue;
 
         public void BeginEncounter(int targetId, PlayerClass playerClass, int durationMs)
         {
@@ -33,8 +36,8 @@ namespace DriverScanTester.Services
             ActiveTargetId = targetId;
             ActiveClass = playerClass;
             _remaining = TimeSpan.FromMilliseconds(durationMs);
-            _keyDownAt = null;
-            _animationStartedAt = null;
+            ResetHold();
+            _castConfirmed = false;
 
             if (previousTargetId > 0 && previousTargetId != targetId)
                 log($"[DoT] Target changed {previousTargetId} -> {targetId}, new opening");
@@ -42,33 +45,54 @@ namespace DriverScanTester.Services
                 log($"[DoT] New target={targetId}, starting opening sequence");
         }
 
-        public void StartHold(DateTime now, bool? attackingBeforeKeyDown)
+        public void StartHold(DateTime now, short? manaBeforeKeyDown, (float X, float Y)? position)
         {
-            _keyDownAt = now;
-            _canObserveNewAnimation = attackingBeforeKeyDown == false;
+            _lastCastProgressAt = now;
+            _lastMana = manaBeforeKeyDown;
+            _movementAnchor = position;
+            _timedHoldStartedAt = _castConfirmed ? now : null;
         }
 
-        public void ObserveAnimation(DateTime now, bool attacking)
+        public void ObserveCastProgress(DateTime now, short? sampledMana, (float X, float Y)? position = null)
         {
-            if (_keyDownAt == null || _animationStartedAt != null)
+            if (!IsWaitingForManaDrop)
                 return;
 
-            if (!attacking)
-                _canObserveNewAnimation = true;
-            else if (_canObserveNewAnimation)
+            if (sampledMana is short mana)
             {
-                _animationStartedAt = now;
-                log($"[DoT] Target={ActiveTargetId}, attack animation detected; holding skill 4 for {_remaining.TotalMilliseconds:F0} ms");
+                if (_lastMana is short previous && mana < previous)
+                {
+                    _castConfirmed = true;
+                    _timedHoldStartedAt = now;
+                    log($"[DoT] Target={ActiveTargetId}, mana dropped {previous} -> {mana}; holding skill 4 for {_remaining.TotalMilliseconds:F0} ms");
+                    return;
+                }
+
+                // Compare with the last valid sample so regeneration before the cast
+                // cannot hide a subsequent drop that stays above the initial mana.
+                _lastMana = mana;
             }
+
+            if (position is not { } current)
+                return;
+
+            if (_movementAnchor is { } anchor &&
+                GeometryUtils.Distance(current.X, current.Y, anchor.X, anchor.Y) >=
+                BotConstants.Combat.CombatManaStuckMoveProgressUnits)
+            {
+                _lastCastProgressAt = now;
+                _movementAnchor = current;
+            }
+            _movementAnchor ??= current;
         }
 
-        public bool AnimationStartTimedOut(DateTime now) =>
-            _animationStartedAt == null && _keyDownAt is DateTime pressedAt &&
-            now - pressedAt >= TimeSpan.FromMilliseconds(AnimationStartTimeoutMs);
+        public bool CastStalled(DateTime now) =>
+            !_castConfirmed && _lastCastProgressAt is DateTime lastProgress &&
+            now - lastProgress >= TimeSpan.FromMilliseconds(CastStallTimeoutMs);
 
         public bool CanSwitchToMainAttack(DateTime now) =>
             _remaining <= TimeSpan.Zero ||
-            (_animationStartedAt is DateTime startedAt && now - startedAt >= _remaining);
+            (_timedHoldStartedAt is DateTime startedAt && now - startedAt >= _remaining);
 
         public void CompleteOpening()
         {
@@ -78,10 +102,9 @@ namespace DriverScanTester.Services
 
         public void Suspend(DateTime now)
         {
-            if (_animationStartedAt is DateTime startedAt)
+            if (_timedHoldStartedAt is DateTime startedAt)
                 _remaining -= now - startedAt;
-            _keyDownAt = null;
-            _animationStartedAt = null;
+            ResetHold();
         }
 
         public void Cancel(string reason, bool logCancellation = true)
@@ -96,8 +119,16 @@ namespace DriverScanTester.Services
             Phase = DotOpeningPhase.Inactive;
             ActiveTargetId = 0;
             ActiveClass = PlayerClass.Unknown;
-            _keyDownAt = null;
-            _animationStartedAt = null;
+            ResetHold();
+            _castConfirmed = false;
+        }
+
+        private void ResetHold()
+        {
+            _lastCastProgressAt = null;
+            _timedHoldStartedAt = null;
+            _lastMana = null;
+            _movementAnchor = null;
         }
     }
 }
