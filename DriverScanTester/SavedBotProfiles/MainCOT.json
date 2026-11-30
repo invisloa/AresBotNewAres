@@ -197,6 +197,19 @@
     }
   },
   "DotOpeningByClass": {},
+  "AutoBuffByClass": {
+    "Mage": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "5ecbf682-401f-4db1-a2a9-443cad51dcf0",
+          "Name": "Rapid",
+          "Enabled": true,
+          "VirtualKey": 52
+        }
+      ]
+    }
+  },
   "DryRunRepot": false,
   "EnableStartPositionCheck": true,
   "StartPositionX": 214,

@@ -117,8 +117,8 @@
   "MinMana": 100,
   "HpBuyTarget": 999,
   "ManaBuyTarget": 99,
-  "RedBuyTarget": 3,
-  "WhiteBuyTarget": 3,
+  "RedBuyTarget": 4,
+  "WhiteBuyTarget": 4,
   "RepotSettingsByClass": {},
   "DotOpeningByClass": {
     "Archer": {
@@ -136,6 +136,17 @@
           "Name": "Move_SPeed",
           "Enabled": true,
           "VirtualKey": 53
+        }
+      ]
+    },
+    "Mage": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "05b5d7ad-75fa-4e8d-b888-40910e72f0af",
+          "Name": "Rapid",
+          "Enabled": true,
+          "VirtualKey": 52
         }
       ]
     }
