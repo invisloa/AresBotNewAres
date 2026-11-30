@@ -19,6 +19,8 @@ namespace DriverScanTester.Services
         private PlayerClass _pendingAutoBuffClass = PlayerClass.Unknown;
         private int _pendingAutoBuffMap;
         private AutoBuffController.BuffState[] _pendingAutoBuffs = Array.Empty<AutoBuffController.BuffState>();
+        private string? _autoBuffDeferral;
+        private bool _speedPotionDeferralReported;
 
         protected virtual DateTime AutoBuffNow => DateTime.UtcNow;
 
@@ -40,16 +42,16 @@ namespace DriverScanTester.Services
 
         protected virtual void SendSpeedPotionInput(byte key, byte scan) => GameInput.PressKey(key, scan);
 
-        internal void PressSpeedPotion(byte key, byte scan)
+        internal bool PressSpeedPotion(byte key, byte scan)
         {
+            bool sent;
             lock (_inputLock)
-            {
-                if (IsAutoBuffCastActive)
-                    return;
+                sent = _memoryService.TryExecuteSpeedPotionInput(() => SendSpeedPotionInput(key, scan), () => AutoBuffNow);
 
-                _memoryService.RecordSpeedPotionInput(AutoBuffNow);
-                SendSpeedPotionInput(key, scan);
-            }
+            if (!sent && !_speedPotionDeferralReported)
+                _log("[SpeedPot] Deferred: Automatic Buffs owns buff input.");
+            _speedPotionDeferralReported = !sent;
+            return sent;
         }
 
         internal async Task<bool> TryCastAutoBuffsAsync(CancellationToken token)
@@ -74,31 +76,53 @@ namespace DriverScanTester.Services
             }
 
             if (_pendingAutoBuffs.Length == 0)
+            {
+                ReportAutoBuffDeferral(null);
                 return false;
-
-            bool canLearn = CanLearnAutoBuff(now);
-            var candidates = canLearn ? _pendingAutoBuffs : _pendingAutoBuffs.Where(buff => buff.Value.HasValue).ToArray();
-            if (candidates.Length == 0)
-                return false;
+            }
 
             PlayerClass playerClass = _pendingAutoBuffClass;
             int map = _pendingAutoBuffMap;
             if (GetAutoBuffBlockReason(playerClass, map, beforePress: true) != null)
+            {
+                ReportAutoBuffDeferral(null);
                 return false;
+            }
 
-            LootSystem? loot = LootSystemRef;
-            if (loot != null && !loot.TryReserveInputForAutoBuff())
+            if (!_memoryService.TryReserveAutoBuffInput(out string? owner))
+            {
+                ReportAutoBuffDeferral($"Activation deferred: {owner} owns buff input.");
                 return false;
+            }
 
-            _autoBuffCastActive = true;
-            _pendingAutoBuffs = canLearn
-                ? Array.Empty<AutoBuffController.BuffState>()
-                : _pendingAutoBuffs.Where(buff => !buff.Value.HasValue).ToArray();
-
+            LootSystem? reservedLoot = null;
+            bool movementStopped = false;
             bool cameraHeld = false;
             try
             {
+                token.ThrowIfCancellationRequested();
+                if (GetAutoBuffBlockReason(playerClass, map, beforePress: true) != null)
+                {
+                    ReportAutoBuffDeferral(null);
+                    return false;
+                }
+
+                bool canLearn = CanLearnAutoBuff(AutoBuffNow);
+                var candidates = canLearn ? _pendingAutoBuffs : _pendingAutoBuffs.Where(buff => buff.Value.HasValue).ToArray();
+                ReportAutoBuffDeferral(candidates.Length == _pendingAutoBuffs.Length
+                    ? null
+                    : "Learning deferred: waiting for the speed potion effect to settle.");
+                if (candidates.Length == 0)
+                    return false;
+
+                LootSystem? loot = LootSystemRef;
+                if (loot != null && !loot.TryReserveInputForAutoBuff())
+                    return false;
+                reservedLoot = loot;
+                _autoBuffCastActive = true;
+
                 StopMoving();
+                movementStopped = true;
                 ReleaseCombatKeys();
                 if (_wKeyCameraController != null)
                 {
@@ -107,6 +131,9 @@ namespace DriverScanTester.Services
                         return true;
                 }
 
+                _pendingAutoBuffs = canLearn
+                    ? Array.Empty<AutoBuffController.BuffState>()
+                    : _pendingAutoBuffs.Where(buff => !buff.Value.HasValue).ToArray();
                 await DelayAutoBuffAsync(BotConstants.AutoBuff.StopMovementSettleMs, token);
                 foreach (var buff in candidates)
                 {
@@ -123,19 +150,39 @@ namespace DriverScanTester.Services
                     if (cameraHeld)
                         _wKeyCameraController!.ReleaseExternalCameraOwner(_autoBuffCameraOwner, restoreStationary: false);
 
-                    ResetActionStuckTracking();
-                    ResetNavigationProgressTracking();
-                    _connectionWatchdog.Reset();
-                    _lastMoveProgressPos = null;
-                    _lastMoveProgressTime = DateTime.MinValue;
-                    _finalGoalLastProgressTime = DateTime.Now;
+                    if (movementStopped)
+                    {
+                        ResetActionStuckTracking();
+                        ResetNavigationProgressTracking();
+                        _connectionWatchdog.Reset();
+                        _lastMoveProgressPos = null;
+                        _lastMoveProgressTime = DateTime.MinValue;
+                        _finalGoalLastProgressTime = DateTime.Now;
+                    }
                 }
                 finally
                 {
                     _autoBuffCastActive = false;
-                    loot?.ReleaseInputForAutoBuff();
+                    try
+                    {
+                        reservedLoot?.ReleaseInputForAutoBuff();
+                    }
+                    finally
+                    {
+                        _memoryService.ReleaseAutoBuffInput();
+                    }
                 }
             }
+        }
+
+        private void ReportAutoBuffDeferral(string? reason)
+        {
+            if (_autoBuffDeferral == reason)
+                return;
+
+            _autoBuffDeferral = reason;
+            if (reason != null)
+                _log($"[AutoBuff] {reason}");
         }
 
         private bool CanLearnAutoBuff(DateTime now) =>
@@ -154,6 +201,8 @@ namespace DriverScanTester.Services
             {
                 if (potionCounts == null)
                     _log($"[AutoBuff] Learning deferred for {buff.Description}: speed potion counts unreadable before cast.");
+                else
+                    ReportAutoBuffDeferral("Learning deferred: waiting for the speed potion effect to settle.");
                 return true;
             }
 
@@ -174,7 +223,10 @@ namespace DriverScanTester.Services
                 if (GetAutoBuffBlockReason(playerClass, map, beforePress: true) != null)
                     return false;
                 if (learning && !CanLearnAutoBuff(AutoBuffNow))
+                {
+                    ReportAutoBuffDeferral("Learning deferred: waiting for the speed potion effect to settle.");
                     return true;
+                }
                 if (!SendAutoBuffKey(buff.Key))
                 {
                     _log($"[AutoBuff] Activation deferred for {buff.Description}: no scan code for this key.");

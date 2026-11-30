@@ -36,13 +36,16 @@ namespace DriverScanTester.Services
                 var active = settings.Buffs.Where(buff => buff?.Enabled == true).ToArray();
                 if (active.Length == 0)
                     continue;
-                if (active.Length > BotConstants.MemoryOffsets.BuffSlotCount ||
-                    active.Any(buff => !BotProfileLoader.IsAutoBuffKeyAvailable(profile, playerClass, buff.VirtualKey)) ||
-                    active.Select(buff => buff.VirtualKey).Distinct().Count() != active.Length ||
-                    settings.Buffs.Any(buff => buff == null || buff.Id == Guid.Empty) ||
+                string? keyError = BotProfileLoader.GetAutoBuffKeyErrors(profile, playerClass, settings, activeOnly: true).FirstOrDefault();
+                if (keyError != null)
+                {
+                    _log($"[AutoBuff] Invalid configuration for {playerClass}: {keyError}");
+                    continue;
+                }
+                if (settings.Buffs.Any(buff => buff == null || buff.Id == Guid.Empty) ||
                     settings.Buffs.Select(buff => buff.Id).Distinct().Count() != settings.Buffs.Count)
                 {
-                    _log($"[AutoBuff] Profile={profile.Name} Class={playerClass} has invalid buff settings.");
+                    _log($"[AutoBuff] Invalid configuration for {playerClass}: each buff must have a unique, non-empty ID.");
                     continue;
                 }
 

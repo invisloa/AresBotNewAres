@@ -143,13 +143,8 @@ namespace DriverScanTester.Services
             => scanMode == LootScanMode.NormalCombined ||
                (scanMode == LootScanMode.PinkOnly && pinkLootOnlyMode);
 
-        /// <summary>
-        /// True while a pink-only scan pass may run: the MoveAndAttack SOD/SOP-only mode, or
-        /// the post-kill SOD/SOP phase of a MoveAndAttackAndLoot waypoint. The latter exists
-        /// so SOD/SOP drops are still collected when mobs are around.
-        /// </summary>
         private bool IsPinkScanAuthorized =>
-            _pinkLootOnlyMode || _lootState == LootMachineState.PinkScan;
+            _pinkLootOnlyMode || Volatile.Read(ref _diagnosticScanActive) != 0;
 
         internal static int MouseOverSettleMsForCandidate(LootCandidateKind candidateKind)
             => candidateKind == LootCandidateKind.SodSopPink
@@ -215,30 +210,14 @@ namespace DriverScanTester.Services
         private DateTime _lastCaptureFailureLogAt = DateTime.MinValue;
         private bool _focusCaptureSkipLogged;
 
-        // ── Scan-phase spacebar spam ──
+        // ── Scan-phase spacebar pickup ──
         // A background task spams spacebar while the pixel scan is running so items
         // under the character are collected even if the character sprite occludes them.
-        private CancellationTokenSource? _scanSpacebarCts;
-
-        // ── Loot state machine ──
-        // Phases:
-        //   PostMobTab  → after mob death, press TAB to check for more mobs
-        //   AreaLoot    → press spacebar x3, snapshot inventory, check after 100ms
-        //   AreaLootWait→ compare inventory snapshot; if changed → keep spacebar-looting;
-        //                  if no change after several tries → switch to Scan
-        //   Scan        → one combined aquamarine + pink pixel scan; label each family
-        //                  independently and probe only accepted loot-like components
-        //   PinkScan   → SOD/SOP-only pass. MoveAndAttack: after the close-mob check found
-        //                  no mob. MoveAndAttackAndLoot: immediately after every kill, even
-        //                  while mobs are around. Sweeps the WHOLE captured client bitmap
-        //                  for PINK pixels in ONE continuous mouse pass over every candidate
-        //                  pixel, and repeats a fresh sweep after each successful pickup.
-        //                  When a confirmed SOD/SOP pickup cannot fit (bag at the weight
-        //                  limit) the player first drinks the potion type it has more of
-        //                  (HP/mana) — one potion frees enough weight for one 1-lb scroll.
-        //   ScanComplete→ a full scan pass found no items; hold briefly so the movement
-        //                  system can walk away, then restart the cycle from Idle
-        private enum LootMachineState { Idle, PostMobTab, AreaLoot, AreaLootWait, Scan, PinkScan, ScanComplete }
+        // The pixel scan prioritizes SOD/SOP. Optional spacebar pickup follows an
+        // exhausted scan and returns to the pixel scan before the next spacebar round.
+        // PostKillSodSopLoot tracks the post-kill request in MoveAndAttack, using the same
+        // scan and candidate order with pickup limited to SOD/SOP.
+        private enum LootMachineState { Idle, PostMobTab, AreaLoot, AreaLootWait, Scan, PostKillSodSopLoot, ScanComplete }
         private volatile LootMachineState _lootState = LootMachineState.Idle;
         private DateTime _nextActionTime = DateTime.MinValue;
         private GameMemoryService.InventorySnapshot _areaLootInventoryBefore;
@@ -248,7 +227,7 @@ namespace DriverScanTester.Services
         private int _consecutivePinkCaptureFailures;
         private bool _pinkPickupRetryUsed;
         private const int UnconfirmedPickupHoldMs = 10000;
-        private const int MaxEmptySpacePressesBeforeScan = 3;
+        private const int MaxEmptySpacebarRounds = 3;
         private const int MaxImmediatePinkCaptureFailures = 3;
 
         /// <summary>Until this time the ScanComplete state holds (no area-loot/scan).</summary>
@@ -257,13 +236,8 @@ namespace DriverScanTester.Services
         /// <summary>Last time an item was actually collected (spacebar pickup or pixel-scan click).</summary>
         private DateTime _lastItemCollectedAt = DateTime.MinValue;
 
-        // ── SOD/SOP pink-scan request (post-kill) ──
-        // MoveAndAttack: the movement system requests the pink scan only after its
-        // close-camera TAB check finds no nearby mob. There is exactly one post-kill pass:
-        // when that check finds a mob the bot keeps fighting and no scan is armed.
-        // MoveAndAttackAndLoot: the pink scan is requested FIRST after every kill and runs
-        // even while mobs are around; the normal item cycle only starts after the separate
-        // close-mob TAB check found no mob (ShouldWithholdPostKillNormalLoot).
+        // MoveAndAttack requests a shared scan after the close-camera TAB check
+        // finds no nearby mob. MoveAndAttackAndLoot uses the mandatory loot request.
         private CancellationToken _scanToken;
 
         /// <summary>0 = idle, 1 = a manual diagnostic scan owns the capture and cursor.</summary>
@@ -299,7 +273,6 @@ namespace DriverScanTester.Services
         private volatile bool _pinkScanRequested;
         private DateTime _pinkScanRequestedAt = DateTime.MinValue;
         private bool _pinkScanOwnsCameraCursor;
-        private short? _pinkScanRestoreDistance;
         private volatile bool _pinkLootOnlyMode;
 
         // Automatic item MouseOver discovery and its persisted agreement.
@@ -541,7 +514,7 @@ namespace DriverScanTester.Services
             _lootState == LootMachineState.AreaLoot ||
             _lootState == LootMachineState.AreaLootWait ||
             _lootState == LootMachineState.Scan ||
-            _lootState == LootMachineState.PinkScan;
+            _lootState == LootMachineState.PostKillSodSopLoot;
 
         internal bool TryReserveInputForAutoBuff()
         {
@@ -577,34 +550,14 @@ namespace DriverScanTester.Services
             {
                 lock (_cameraCursorOwnershipGate)
                 {
-                    bool changed = _moveAndAttackAndLootMode != value;
                     _moveAndAttackAndLootMode = value;
                     if (!value)
                         ClearPostKillHandoff();
-                    if (!value && !_pinkLootOnlyMode &&
-                        (changed || _pinkScanRequested || _pinkScanOwnsCameraCursor ||
-                         _lootState == LootMachineState.PinkScan))
-                    {
-                        // The post-kill SOD/SOP phase belongs to this mode only: leaving it
-                        // cancels outstanding pink work instead of leaking it into the next
-                        // waypoint mode.
-                        CancelPinkModeWorkLocked();
-                    }
                 }
             }
         }
 
-        /// <summary>
-        /// Optional live gate owned by MovementSystem: true while the post-kill close-mob
-        /// TAB search of a MoveAndAttackAndLoot waypoint is still outstanding.
-        ///
-        /// While it returns true the mandatory post-kill normal-loot request stays
-        /// Deferred — normal items are only looted after the check confirmed that no mob
-        /// can be selected nearby. SOD/SOP pink loot is not affected: it is collected
-        /// right after the kill, even when mobs are around. Null keeps the legacy
-        /// behaviour (the normal item cycle starts as soon as the post-kill request is
-        /// serviced).
-        /// </summary>
+        /// <summary>Defers the combined post-kill scan while MovementSystem checks for nearby mobs.</summary>
         public Func<bool>? ShouldWithholdPostKillNormalLoot { get; set; }
 
         /// <summary>
@@ -630,7 +583,6 @@ namespace DriverScanTester.Services
                 if (value)
                 {
                     ClearPostKillHandoff();
-                    StopScanSpacebarSpam();
                     ResetPlayerMarkerConfirmation();
                     CancelAllLootWork("automatic loot disabled by profile/path policy");
                     _log("[Loot] Automatic loot DISABLED by profile/path policy — no scans, loot camera changes, loot screenshots or collection; movement/combat continue.");
@@ -843,8 +795,7 @@ namespace DriverScanTester.Services
 
                 // Never begin the handoff while a capture/collection still drives the
                 // character or the camera.
-                if (_isCollecting || _lootState == LootMachineState.Scan ||
-                    _lootState == LootMachineState.PinkScan)
+                if (_isCollecting || _lootState == LootMachineState.PostKillSodSopLoot)
                     return false;
 
                 _combatRecoveryMovementRequestId = requestId;
@@ -903,15 +854,8 @@ namespace DriverScanTester.Services
         public bool LootPriorityMode { get; set; } = false;
 
         /// <summary>
-        /// SOD/SOP-only loot mode, used for MoveAndAttack waypoints: after each mob kill
-        /// the loot machine runs ONE full-window pixel scan that looks ONLY for PINK
-        /// (SOD/SOP) blobs — no small-region pass, no normal-loot scanning and no
-        /// spacebar area-loot cycle. Every candidate pixel is probed in one continuous
-        /// mouse sweep; a fresh sweep starts after each successful pickup, and a sweep
-        /// that collects nothing over its whole candidate set ends the post-kill check.
-        /// While no kill is being processed the loot machine stays idle (it never starts
-        /// the usual loot cycle). Set per-tick by the host from the current waypoint
-        /// mode; while false the normal MoveAndAttackAndLoot behaviour is unchanged.
+        /// Limits automatic pickups in MoveAndAttack to SOD/SOP. Its post-kill
+        /// request uses the shared loot scan and camera.
         /// </summary>
         public bool PinkLootOnlyMode
         {
@@ -923,9 +867,8 @@ namespace DriverScanTester.Services
                     bool changed = _pinkLootOnlyMode != value;
                     _pinkLootOnlyMode = value;
                     if (!value &&
-                        !_moveAndAttackAndLootMode &&
                         (changed || _pinkScanRequested || _pinkScanOwnsCameraCursor ||
-                         _lootState == LootMachineState.PinkScan))
+                         _lootState == LootMachineState.PostKillSodSopLoot))
                     {
                         CancelPinkModeWorkLocked();
                     }
@@ -1028,15 +971,7 @@ namespace DriverScanTester.Services
             }
         }
 
-        /// <summary>
-        /// Requests the immediate post-kill SOD/SOP pink scan. In MoveAndAttack this happens
-        /// after MovementSystem tried a close-camera TAB and found no nearby mob. In
-        /// MoveAndAttackAndLoot it is requested immediately after every kill and runs even
-        /// while mobs are around (the normal item cycle is withheld separately until the
-        /// close-mob check finds none). No-op when automatic loot is disabled or when
-        /// neither post-kill pink mode applies. The request is consumed by
-        /// <see cref="Update"/>.
-        /// </summary>
+        /// <summary>Requests a shared post-kill scan for SOD/SOP in MoveAndAttack.</summary>
         public void RequestPinkScan()
         {
             DateTime now = DateTime.UtcNow;
@@ -1045,15 +980,13 @@ namespace DriverScanTester.Services
                 if (_automaticLootDisabled)
                     return;
 
-                if (!_pinkLootOnlyMode && !_moveAndAttackAndLootMode)
+                if (!_pinkLootOnlyMode)
                     return;
 
                 _pinkScanRequestedAt = now;
                 _pinkScanRequested = true;
             }
-            _log(_pinkLootOnlyMode
-                ? "[Loot] SOD/SOP pink scan requested (no close mob found after kill)."
-                : "[Loot] SOD/SOP pink scan requested (post-kill first pass — collected even while mobs are around).");
+            _log("[Loot] Post-kill loot scan requested with SOD/SOP pickup enabled.");
         }
 
         /// <summary>
@@ -1062,14 +995,7 @@ namespace DriverScanTester.Services
         /// always finishes before the bot walks away or starts the next fight.
         /// </summary>
         public bool IsPinkScanPendingOrActive =>
-            _pinkScanRequested || _lootState == LootMachineState.PinkScan;
-
-        /// <summary>
-        /// True while the post-kill SOD/SOP pink scan pass is actually executing (the
-        /// request was already consumed). MovementSystem uses it to distinguish a scan in
-        /// progress from a request that never started.
-        /// </summary>
-        internal bool IsPinkScanRunning => _lootState == LootMachineState.PinkScan;
+            _pinkScanRequested || _lootState == LootMachineState.PostKillSodSopLoot;
 
         /// <summary>
         /// Runs a movement camera write only when loot does not own the camera. The
@@ -1111,7 +1037,7 @@ namespace DriverScanTester.Services
                 bool pinkOwnsTargeting = !_automaticLootDisabled &&
                                          (_pinkScanRequested || _pinkScanOwnsCameraCursor ||
                                           _isCollecting ||
-                                          _lootState == LootMachineState.PinkScan);
+                                          _lootState == LootMachineState.PostKillSodSopLoot);
                 bool mandatoryLootOwnsTargeting = !_automaticLootDisabled &&
                     _activeMandatoryLootRequest != null &&
                     (_activeMandatoryLootRequest.State == LootRequestState.Pending ||
@@ -1133,10 +1059,10 @@ namespace DriverScanTester.Services
             _pinkScanRequested = false;
             _pinkScanRequestedAt = DateTime.MinValue;
 
-            if (_pinkScanOwnsCameraCursor || _lootState == LootMachineState.PinkScan)
-                RestorePinkCameraLocked();
+            if (_pinkScanOwnsCameraCursor || _lootState == LootMachineState.PostKillSodSopLoot)
+                ReleaseLootScanCameraLocked("post-kill pickup cancelled by mode change");
             _pinkScanOwnsCameraCursor = false;
-            if (_lootState == LootMachineState.PinkScan)
+            if (_lootState == LootMachineState.PostKillSodSopLoot)
             {
                 _lootState = LootMachineState.Idle;
                 _nextActionTime = DateTime.MinValue;
@@ -1161,7 +1087,7 @@ namespace DriverScanTester.Services
         /// looking for, clicking and walking to ground items.
         /// </summary>
         public bool IsScanActive => _lootState == LootMachineState.Scan ||
-                                    _lootState == LootMachineState.PinkScan;
+                                    _lootState == LootMachineState.PostKillSodSopLoot;
 
         /// <summary>
         /// True while the loot system is actually collecting a found item (mouseover
@@ -1583,7 +1509,6 @@ namespace DriverScanTester.Services
 
         public void Stop()
         {
-            StopScanSpacebarSpam();
             CancelAllLootWork("loot loop stopped");
         }
 
@@ -1597,7 +1522,6 @@ namespace DriverScanTester.Services
         /// </summary>
         public void SuspendForRecovery(string reason)
         {
-            StopScanSpacebarSpam();
             CancelAllLootWork(reason, deferMandatoryRequest: true);
         }
 
@@ -1650,7 +1574,6 @@ namespace DriverScanTester.Services
                 diagnosticCameraOwnerHeld = true;
             }
 
-            bool previousPinkMode = _pinkLootOnlyMode;
             bool previousCaptureEnabled = ScreenshotService.LootScanCaptureEnabled;
             bool previousProjectScreenshotCapture = ScreenshotService.LootScanCaptureToProjectScreenshots;
             short previousCamera = BotConstants.Camera.DefaultDistanceLock;
@@ -1666,9 +1589,7 @@ namespace DriverScanTester.Services
             else
                 _log($"[LootTest] Previous camera vertical lock unreadable; normal loot view {BotConstants.Camera.StationaryVerticalLock} will be left in place.");
 
-            short scanCamera = pinkOnly
-                ? BotConstants.Camera.SodSopLootScanDistance
-                : BotConstants.Camera.LootScanDistance;
+            short scanCamera = NormalLootScanDistance;
             short scanVerticalLock = BotConstants.Camera.StationaryVerticalLock;
             bool cameraSet = false;
             bool cursorSaved = MouseOperations.TryGetCursorPosition(out int cursorX, out int cursorY);
@@ -1722,40 +1643,17 @@ namespace DriverScanTester.Services
                 }
                 await Task.Delay(DiagnosticCameraSettleMs, token).ConfigureAwait(false);
 
-                if (pinkOnly)
+                var scanMode = pinkOnly ? LootScanMode.PinkOnly : LootScanMode.NormalCombined;
+                while (passes < MaxDiagnosticPickupPasses)
                 {
-                    // The pink scan accepts probes only while the host reports SOD/SOP mode.
-                    _pinkLootOnlyMode = true;
-
-                    while (passes < MaxDiagnosticPickupPasses)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        passes++;
-                        LootScanPassResult pass = PinkPixelScan("manual-diagnostic");
-                        if (pass == LootScanPassResult.Collected)
-                        {
-                            items++;
-                            continue;
-                        }
+                    token.ThrowIfCancellationRequested();
+                    passes++;
+                    LootScanPassResult pass = ScanRegion(
+                        bigX, bigY, "BigScan-Diag", scanMode, scanReason: "manual-diagnostic");
+                    if (pass != LootScanPassResult.Collected)
                         return CompleteDiagnosticPass(mode, pass, items, passes);
-                    }
-                }
-                else
-                {
-                    while (passes < MaxDiagnosticPickupPasses)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        passes++;
 
-                        LootScanPassResult big = ScanRegion(
-                            bigX, bigY, "BigScan-Diag", scanMode: LootScanMode.NormalCombined);
-                        if (big == LootScanPassResult.Collected)
-                        {
-                            items++;
-                            continue;
-                        }
-                        return CompleteDiagnosticPass(mode, big, items, passes);
-                    }
+                    items++;
                 }
 
                 return BuildDiagnosticResult(mode, LootDiagnosticOutcome.Collected, items, passes,
@@ -1800,7 +1698,6 @@ namespace DriverScanTester.Services
                 {
                     _log($"[LootTest] Cleanup failed (camera/cursor restore): {ex.Message}");
                 }
-                _pinkLootOnlyMode = previousPinkMode;
                 ScreenshotService.LootScanCaptureEnabled = previousCaptureEnabled;
                 ScreenshotService.LootScanCaptureToProjectScreenshots = previousProjectScreenshotCapture;
                 _scanToken = default;
@@ -1872,7 +1769,6 @@ namespace DriverScanTester.Services
             }
             catch (OperationCanceledException)
             {
-                StopScanSpacebarSpam();
                 CancelAllLootWork("stop/cancellation during scan");
                 throw;
             }
@@ -1889,7 +1785,6 @@ namespace DriverScanTester.Services
             if (token.IsCancellationRequested)
             {
                 CancelAllLootWork("stop/cancellation");
-                StopScanSpacebarSpam();
                 return;
             }
 
@@ -1899,7 +1794,6 @@ namespace DriverScanTester.Services
             // permitted cleanup, never a completed scan.
             if (_automaticLootDisabled)
             {
-                StopScanSpacebarSpam();
                 CancelAllLootWork("automatic loot disabled by profile/path policy");
                 await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
                 return;
@@ -1910,7 +1804,6 @@ namespace DriverScanTester.Services
             if (!IsGameWindowFocused())
             {
                 ResetPlayerMarkerConfirmation();
-                StopScanSpacebarSpam();
                 CancelAllLootWork("game window is not foreground", deferMandatoryRequest: true);
                 if (!_focusCaptureSkipLogged)
                 {
@@ -1934,14 +1827,13 @@ namespace DriverScanTester.Services
             if (_memoryService.GetIsInCity())
             {
                 ResetPlayerMarkerConfirmation();
-                StopScanSpacebarSpam();
                 CancelAllLootWork("city entry");
                 await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
                 return;
             }
 
-            if (!PinkLootOnlyMode && !MoveAndAttackAndLootMode &&
-                _lootState == LootMachineState.PinkScan)
+            if (!PinkLootOnlyMode &&
+                _lootState == LootMachineState.PostKillSodSopLoot)
                 CancelPinkScanWork("waypoint mode changed");
 
             if (ConfirmPlayerMarkerIfDue())
@@ -1956,9 +1848,7 @@ namespace DriverScanTester.Services
 
             // ── Post-kill SOD/SOP pink-scan request ──
             // Keep a fresh request marked pending until it is atomically transferred to
-            // the PinkScan state, so movement cannot steal camera/cursor ownership in
-            // the handoff. Valid in MoveAndAttack (SOD/SOP-only waypoints) and in the
-            // post-kill phase of MoveAndAttackAndLoot (pink loot even with mobs around).
+            // the post-kill state so movement cannot take camera ownership in the handoff.
             bool pinkScanRequested = false;
             bool droppedPinkRequest = false;
             bool modeChangedPinkRequest = false;
@@ -1968,7 +1858,7 @@ namespace DriverScanTester.Services
                 {
                     bool fresh = (DateTime.UtcNow - _pinkScanRequestedAt).TotalMilliseconds <=
                                  BotConstants.Loot.PinkScanRequestTtlMs;
-                    bool modeAllowsPinkScan = _pinkLootOnlyMode || _moveAndAttackAndLootMode;
+                    bool modeAllowsPinkScan = _pinkLootOnlyMode;
                     if (!modeAllowsPinkScan || !fresh)
                     {
                         _pinkScanRequested = false;
@@ -2010,20 +1900,17 @@ namespace DriverScanTester.Services
                     // The mandatory post-kill request belongs to MovementSystem.
                     // Never start the legacy timer-driven collector here: that was the
                     // source of repeated stationary scans during ordinary travel.
-                    // Post-kill order: SOD/SOP pink loot first (it is collected even when
-                    // mobs are around), then the close-mob TAB check, and only when that
-                    // check finds no mob may the normal item cycle start.
                     _lootState = LootMachineState.Idle;
                     _nextActionTime = DateTime.UtcNow;
                     _consecutiveEmptySpacePresses = 0;
                     IsLootingActive = false;
-                    _log("[Loot] Mob killed — waiting for the mandatory post-kill loot request (reason=PostKillMandatory); SOD/SOP first, normal items only after the close-mob check.");
+                    _log("[Loot] Mob killed — waiting for the mandatory post-kill loot request (reason=PostKillMandatory); the combined scan follows the close-mob check.");
                 }
                 else if (LootPriorityMode)
                 {
-                    _log($"[Loot] Mob killed (loot priority) — waiting {BotConstants.Delays.LootPostKillDelayMs}ms for drops, then looting everything.");
+                    _log($"[Loot] Mob killed (loot priority) — waiting {BotConstants.Delays.LootPostKillDelayMs}ms for drops, then scanning with SOD/SOP priority.");
                     IsLootingActive = true;
-                    _lootState = LootMachineState.AreaLoot;
+                    _lootState = LootMachineState.Scan;
                     _nextActionTime = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.LootPostKillDelayMs);
                     _consecutiveEmptySpacePresses = 0;
                 }
@@ -2044,21 +1931,21 @@ namespace DriverScanTester.Services
             {
                 lock (_cameraCursorOwnershipGate)
                 {
-                    bool modeAllowsPinkScan = _pinkLootOnlyMode || _moveAndAttackAndLootMode;
+                    bool modeAllowsPinkScan = _pinkLootOnlyMode;
                     if (modeAllowsPinkScan && _pinkScanRequested &&
-                        _lootState != LootMachineState.PinkScan)
+                        _lootState != LootMachineState.PostKillSodSopLoot)
                     {
                         _pinkScanRequested = false;
                         _pinkScanRequestedAt = DateTime.MinValue;
                         _pinkScanOwnsCameraCursor = true;
                         IsLootingActive = true;
-                        _lootState = LootMachineState.PinkScan;
+                        _lootState = LootMachineState.PostKillSodSopLoot;
                         _pinkPickupRetryUsed = false;
                         _nextActionTime = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.LootPostKillDelayMs);
                         _consecutiveEmptySpacePresses = 0;
                         pinkScanStarted = true;
                     }
-                    else if (_lootState == LootMachineState.PinkScan)
+                    else if (_lootState == LootMachineState.PostKillSodSopLoot)
                     {
                         _pinkScanRequested = false;
                         _pinkScanRequestedAt = DateTime.MinValue;
@@ -2066,13 +1953,8 @@ namespace DriverScanTester.Services
                 }
             }
             if (pinkScanStarted)
-                _log(MoveAndAttackAndLootMode
-                    ? $"[Loot] Post-kill SOD/SOP pink scan starting first (big region, pink pixels; waiting {BotConstants.Delays.LootPostKillDelayMs}ms for drops) — normal items stay withheld until the close-mob check is clear."
-                    : $"[Loot] SOD/SOP pink scan starting after close-mob check (big region, pink pixels; waiting {BotConstants.Delays.LootPostKillDelayMs}ms for drops).");
+                _log($"[Loot] Shared post-kill scan requested for SOD/SOP, waiting {BotConstants.Delays.LootPostKillDelayMs} ms for drops.");
 
-            // ── Mandatory post-kill / travel-candidate obligation ──
-            // The request is serviced only after the combat pause and pink-scan
-            // handling above. A selected mob defers it; the obligation stays alive.
             ServiceMandatoryLootRequest(isMobSelected);
 
             // ── Passive moving pre-scan (MoveAndAttackAndLoot) ──
@@ -2094,8 +1976,7 @@ namespace DriverScanTester.Services
             // While a mob is targeted (combat in progress) the loot machine does NOT
             // scan — it just waits for the fight to end. Looting while fighting looks
             // unnatural. Loot resumes when the mob dies (death detection above) or the
-            // target is lost. Exception: a requested/active SOD/SOP pink scan is never
-            // cancelled — it belongs to the mob that just died and must finish.
+            // target is lost. An active MoveAndAttack post-kill scan may finish.
             if (isMobSelected)
             {
                 if (!_wasMobSelectedPrev)
@@ -2103,11 +1984,10 @@ namespace DriverScanTester.Services
                 // Remember the selection for mob-death detection.
                 _wasMobSelectedPrev = true;
 
-                if (_lootState != LootMachineState.PinkScan)
+                if (_lootState != LootMachineState.PostKillSodSopLoot)
                 {
                     if (_lootState != LootMachineState.Idle)
                     {
-                        StopScanSpacebarSpam();
                         _lootState = LootMachineState.Idle;
                         _consecutiveEmptySpacePresses = 0;
                     }
@@ -2123,21 +2003,6 @@ namespace DriverScanTester.Services
                     return;
                 }
             }
-
-            // ── Loot state machine ──
-            // PostMobTab→ press TAB (best-effort), then immediately start loot
-            //   (combat bot's own targeting interrupts loot via IsMobSelected check;
-            //   in loot-priority mode loot never interrupts)
-            // AreaLoot → (only when spacebar looting is enabled) press spacebar x3,
-            //   snapshot inventory → AreaLootWait → compare →
-            //   (items collected) → AreaLoot again (keep spacebar-looting)
-            //   (no items after N tries) → Scan (with 200ms delay)
-            //   When spacebar looting is disabled this state is skipped and the
-            //   cycle goes straight to the pixel scan.
-            // Scan → pixel-scan for items (spamming spacebar only when enabled),
-            //   collect them → back to AreaLoot
-            // PinkScan → SOD/SOP-only mode: big region, pink pixels, repeat until none left
-            // ===================================================================
 
             switch (_lootState)
             {
@@ -2158,22 +2023,22 @@ namespace DriverScanTester.Services
                     }
 
                     // Start the loot cycle.
-                    _lootState = LootMachineState.AreaLoot;
+                    _lootState = LootMachineState.Scan;
                     _nextActionTime = DateTime.UtcNow;
                     _consecutiveEmptySpacePresses = 0;
-                    goto case LootMachineState.AreaLoot;
+                    goto case LootMachineState.Scan;
 
                 case LootMachineState.PostMobTab:
                     if (DateTime.UtcNow >= _nextActionTime)
                     {
                         // Press TAB (best-effort to check for more mobs), then immediately
-                        // start area loot. If the combat bot acquires a new target, the
+                        // start the shared scan. If the combat bot acquires a new target, the
                         // IsMobSelected check at the top of Update() will cancel loot.
                         // Do NOT wait and check the result — that would conflict with
                         // the combat bot's own TAB cycle and might keep loot stuck in Idle.
                         GameInput.PressKey(GameInput.VK_TAB, GameInput.SCAN_TAB);
                         _log("[Loot] TAB pressed — starting loot cycle.");
-                        _lootState = LootMachineState.AreaLoot;
+                        _lootState = LootMachineState.Scan;
                         _nextActionTime = DateTime.UtcNow;
                     }
                     break;
@@ -2225,53 +2090,26 @@ namespace DriverScanTester.Services
                         if (DetermineItemCollected(_areaLootInventoryBeforeValid, _areaLootInventoryBefore,
                             inventoryAfterValid, inventoryAfter) == true)
                         {
-                            _log($"[Loot] Spacebar pickup confirmed in inventory — repeating spacebar{KillElapsed()}.");
+                            _log($"[Loot] Spacebar pickup confirmed in inventory{KillElapsed()}.");
                             _lastItemCollectedAt = DateTime.UtcNow;
                             if (_areaLootRequestId > 0)
                                 RecordMandatoryItemCollected(_areaLootRequestId);
                             _consecutiveEmptySpacePresses = 0;
-                            _nextActionTime = DateTime.UtcNow.AddMilliseconds(50);
-                            _lootState = LootMachineState.AreaLoot;
                         }
                         else
                         {
                             _consecutiveEmptySpacePresses++;
-                            if (_consecutiveEmptySpacePresses >= MaxEmptySpacePressesBeforeScan)
-                            {
-                                // No more items via spacebar → switch to scan after 100ms delay.
-                                _log($"[Loot] No confirmed spacebar pickup after {_consecutiveEmptySpacePresses} rounds — switching to pixel scan in 100ms{KillElapsed()}.");
-                                _consecutiveEmptySpacePresses = 0;
-                                _lootState = LootMachineState.Scan;
-                                _nextActionTime = DateTime.UtcNow.AddMilliseconds(100);
-                            }
-                            else
-                            {
-                                // Try spacebar again after a brief pause.
-                                _log($"[Loot] Spacebar pickup unconfirmed ({_consecutiveEmptySpacePresses}/{MaxEmptySpacePressesBeforeScan}) — retry in {BotConstants.Delays.LootSpacePressMs}ms{KillElapsed()}.");
-                                _nextActionTime = DateTime.UtcNow.AddMilliseconds(
-                                    BotConstants.Delays.LootSpacePressMs);
-                                _lootState = LootMachineState.AreaLoot;
-                            }
                         }
+
+                        _nextActionTime = DateTime.UtcNow;
+                        _lootState = LootMachineState.Scan;
                     }
                     break;
 
                 case LootMachineState.Scan:
                 {
-                    // ── Wait 100ms before the pixel scan. During this wait, when
-                    //    spacebar looting is enabled, spam spacebar to opportunistically
-                    //    collect items that are already under / near the character. ──
                     if (DateTime.UtcNow < _nextActionTime)
-                    {
-                        if (LootRuntimeSettings.SpacebarLootEnabled)
-                        {
-                            GameInput.PressKey(GameInput.VK_SPACE, GameInput.SCAN_SPACE);
-                            Thread.Sleep(30);
-                            if (LootRuntimeSettings.SpacebarLootEnabled && GetCollectionAbortReason(LootScanMode.NormalCombined) == null)
-                                GameInput.PressKey(GameInput.VK_SPACE, GameInput.SCAN_SPACE);
-                        }
                         break;
-                    }
 
                     // A pass belongs to the mandatory request only when that exact
                     // request was already Running when the pass started. A request
@@ -2279,22 +2117,9 @@ namespace DriverScanTester.Services
                     MandatoryLootRequest? mandatoryRequest = GetRunningMandatoryRequestForScan();
                     long mandatoryRequestId = mandatoryRequest?.Id ?? 0;
 
-                    // ── Pixel scan with spacebar spam on a background thread.
-                    //    Each successful scan loots one (or more) items, then we
-                    //    rescan to catch any other items that may be visible.
-                    //    The character-center area is scanned too; spacebar spam still
-                    //    covers items the character sprite physically occludes. ──
-                    StartScanSpacebarSpam();
-                    LootScanPassOutcome outcome;
-                    try
-                    {
-                        _log($"[Loot] PixelScan starting (request={(mandatoryRequestId > 0 ? mandatoryRequestId.ToString() : "none")}).");
-                        outcome = PixelScan(mandatoryRequestId, allowPickupRecovery: mandatoryRequest?.PickupRetryUsed != true);
-                    }
-                    finally
-                    {
-                        StopScanSpacebarSpam();
-                    }
+                    _log($"[Loot] PixelScan starting (request={(mandatoryRequestId > 0 ? mandatoryRequestId.ToString() : "none")}).");
+                    LootScanPassOutcome outcome = PixelScan(
+                        mandatoryRequestId, allowPickupRecovery: mandatoryRequest?.PickupRetryUsed != true);
 
                     if (outcome.Result == LootScanPassResult.Collected)
                     {
@@ -2320,6 +2145,14 @@ namespace DriverScanTester.Services
                     }
                     else if (outcome.Result == LootScanPassResult.NoItem && outcome.IsValidComplete)
                     {
+                        if (LootRuntimeSettings.SpacebarLootEnabled &&
+                            _consecutiveEmptySpacePresses < MaxEmptySpacebarRounds)
+                        {
+                            _lootState = LootMachineState.AreaLoot;
+                            _nextActionTime = DateTime.UtcNow;
+                            break;
+                        }
+
                         if (mandatoryRequestId > 0)
                         {
                             CompleteMandatoryLootRequest(mandatoryRequestId, outcome);
@@ -2415,21 +2248,13 @@ namespace DriverScanTester.Services
                     break;
                 }
 
-                case LootMachineState.PinkScan:
-                    // ── SOD/SOP-only post-kill scan (MoveAndAttack waypoints) ──
-                    // ONE whole-client pink pass. A valid empty pass completes normally;
-                    // capture failures are retried and never reported as zero-pink frames.
+                case LootMachineState.PostKillSodSopLoot:
                     if (DateTime.UtcNow < _nextActionTime)
                         break;
 
-                    SetPinkScanCameraDistance();
-                    if (_scanToken.WaitHandle.WaitOne(BotConstants.Delays.SodSopCameraSettleMs))
-                    {
-                        CancelPinkScanWork("cancelled during camera settle");
-                        break;
-                    }
-
-                    LootScanPassResult pinkResult = PinkPixelScan("post-kill", allowPickupRecovery: !_pinkPickupRetryUsed);
+                    LootScanPassResult pinkResult = PixelScan(
+                        mandatoryRequestId: 0, allowPickupRecovery: !_pinkPickupRetryUsed,
+                        scanMode: LootScanMode.PinkOnly).Result;
                     if (pinkResult == LootScanPassResult.Collected)
                     {
                         _consecutivePinkCaptureFailures = 0;
@@ -2457,15 +2282,16 @@ namespace DriverScanTester.Services
                         CompleteImmediatePinkScan(
                             $"[Loot] Pink scan complete — valid frame had no remaining collectable SOD/SOP{elapsed}.");
                     }
-                    else if (pinkResult == LootScanPassResult.CaptureFailed)
+                    else if (pinkResult is LootScanPassResult.CaptureFailed or
+                             LootScanPassResult.CameraVerificationFailed or LootScanPassResult.InvalidGeometry)
                     {
                         _consecutivePinkCaptureFailures++;
                         if (_consecutivePinkCaptureFailures < MaxImmediatePinkCaptureFailures)
                         {
-                            _log($"[Loot] SOD/SOP frame capture failed " +
+                            _log($"[Loot] SOD/SOP scan failed ({pinkResult}) " +
                                  $"({_consecutivePinkCaptureFailures}/{MaxImmediatePinkCaptureFailures}); retrying, not treating it as empty.");
                             _nextActionTime = DateTime.UtcNow.AddMilliseconds(
-                                Math.Max(BotConstants.Delays.LootUpdateMs, BotConstants.Delays.SodSopCameraSettleMs));
+                                Math.Max(BotConstants.Delays.LootUpdateMs, BotConstants.Camera.LootScanCameraSettleMs));
                         }
                         else
                         {
@@ -2481,7 +2307,7 @@ namespace DriverScanTester.Services
                     break;
 
                 case LootMachineState.ScanComplete:
-                    // Full scan found nothing. Hold (no spacebar spam / no captures) until
+                    // Full scan found nothing. Hold (no spacebar pickup / no captures) until
                     // the hold expires, then restart the cycle from Idle.
                     if (DateTime.UtcNow >= _scanCompleteUntil)
                     {
@@ -2493,71 +2319,6 @@ namespace DriverScanTester.Services
             }
 
             await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
-        }
-
-        /// <summary>
-        /// Starts a background task that spams spacebar (double-press every ~130ms)
-        /// while the pixel scan is active. This collects any items reachable via
-        /// mouseover + spacebar area-loot, including items hidden by the character.
-        /// Does nothing while <see cref="LootRuntimeSettings.SpacebarLootEnabled"/> is false.
-        /// </summary>
-        private void StartScanSpacebarSpam()
-        {
-            StopScanSpacebarSpam(); // Ensure any previous spam task is stopped.
-            if (_automaticLootDisabled || !LootRuntimeSettings.SpacebarLootEnabled)
-                return;
-
-            _scanSpacebarCts = new CancellationTokenSource();
-            var token = _scanSpacebarCts.Token;
-
-            Task.Run(() =>
-            {
-                while (!token.IsCancellationRequested)
-                {
-                    // A runtime toggle-off must stop the spam immediately.
-                    if (!LootRuntimeSettings.SpacebarLootEnabled || _automaticLootDisabled ||
-                        _scanToken.IsCancellationRequested || _lootState != LootMachineState.Scan)
-                        break;
-
-                    // If the game window lost focus, stop spamming to avoid
-                    // sending keypresses to whatever window is on top.
-                    if (!IsGameWindowForeground(_hwnd))
-                        break;
-
-                    // Double-press spacebar with 30ms gap (same pattern as AreaLoot).
-                    PressScanSpacebar(token);
-                    Thread.Sleep(30);
-                    if (token.IsCancellationRequested || !IsGameWindowForeground(_hwnd) ||
-                        !LootRuntimeSettings.SpacebarLootEnabled || _automaticLootDisabled ||
-                        _scanToken.IsCancellationRequested || _lootState != LootMachineState.Scan)
-                        break;
-                    PressScanSpacebar(token);
-                    Thread.Sleep(100);
-                }
-            }, token);
-        }
-
-        private void PressScanSpacebar(CancellationToken token)
-        {
-            lock (_cameraCursorOwnershipGate)
-            {
-                if (!_autoBuffInputReserved && !token.IsCancellationRequested && LootRuntimeSettings.SpacebarLootEnabled)
-                    GameInput.PressKey(GameInput.VK_SPACE, GameInput.SCAN_SPACE);
-            }
-        }
-
-        /// <summary>
-        /// Stops the scan-phase spacebar spam task.
-        /// Safe to call even if no spam task is running.
-        /// </summary>
-        private void StopScanSpacebarSpam()
-        {
-            if (_scanSpacebarCts != null)
-            {
-                _scanSpacebarCts.Cancel();
-                _scanSpacebarCts.Dispose();
-                _scanSpacebarCts = null;
-            }
         }
 
         /// <summary>
@@ -2930,15 +2691,11 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            // ── MoveAndAttackAndLoot post-kill order ──
-            // MovementSystem owns the close-mob TAB check. While it is outstanding the
-            // normal item cycle must not start: a nearby mob is fought first and only a
-            // search that ends without a mob releases these items. SOD/SOP pink loot has
-            // already been collected by the post-kill pink scan and is not affected.
+            // The post-kill request runs one combined scan once the close-mob check ends.
             if (request.Reason == LootBarrierReason.PostKill &&
                 ShouldWithholdPostKillNormalLoot?.Invoke() == true)
             {
-                DeferMandatoryLootRequest(request.Id, "close-mob check pending (normal items withheld)");
+                DeferMandatoryLootRequest(request.Id, "close-mob check pending (combined scan withheld)");
                 return;
             }
 
@@ -2950,12 +2707,11 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            // Never interrupt an in-flight capture/collection: the current pass is
-            // simply not tagged with this request, so it cannot satisfy the obligation.
+            // Update services the request between passes. A pass already in flight
+            // keeps its original request ID and cannot satisfy a newer request.
             lock (_cameraCursorOwnershipGate)
             {
-                if (_isCollecting || _lootState == LootMachineState.Scan ||
-                    _lootState == LootMachineState.PinkScan)
+                if (_isCollecting || _lootState == LootMachineState.PostKillSodSopLoot)
                     return;
 
                 request = _activeMandatoryLootRequest;
@@ -2975,8 +2731,10 @@ namespace DriverScanTester.Services
                 request.NeedsFreshCycle = false;
                 request.Detail = "fresh mandatory loot cycle running";
                 request.UpdatedAtUtc = DateTime.UtcNow;
-                _lootState = LootMachineState.AreaLoot;
-                _nextActionTime = DateTime.UtcNow;
+                _lootState = LootMachineState.Scan;
+                _nextActionTime = request.Reason == LootBarrierReason.PostKill
+                    ? request.CreatedAtUtc.AddMilliseconds(BotConstants.Delays.LootPostKillDelayMs)
+                    : DateTime.UtcNow;
                 _consecutiveEmptySpacePresses = 0;
                 _lastKillAt = DateTime.UtcNow;
                 _log($"[LootVerify] Starting stationary verification request={request.Id} " +
@@ -3013,7 +2771,7 @@ namespace DriverScanTester.Services
                 request.Detail = reason ?? "loot deferred";
                 request.UpdatedAtUtc = DateTime.UtcNow;
                 ReleaseLootScanCameraLocked($"request {requestId} deferred");
-                if (_lootState != LootMachineState.PinkScan)
+                if (_lootState != LootMachineState.PostKillSodSopLoot)
                     _lootState = LootMachineState.Idle;
                 _consecutiveEmptySpacePresses = 0;
                 IsLootingActive = false;
@@ -3945,8 +3703,16 @@ namespace DriverScanTester.Services
         /// discovery request itself is decided before the scan; the result feeds the
         /// failed-item count during the scan.
         /// </summary>
-        private LootScanPassOutcome PixelScan(long mandatoryRequestId, bool allowPickupRecovery)
+        private LootScanPassOutcome PixelScan(
+            long mandatoryRequestId, bool allowPickupRecovery, LootScanMode scanMode = LootScanMode.NormalCombined)
         {
+            if (scanMode == LootScanMode.PinkOnly)
+            {
+                LootScanPassOutcome filteredOutcome = PixelScanCore(allowPickupRecovery, scanMode);
+                NoteItemScanResult(filteredOutcome.Result);
+                return filteredOutcome;
+            }
+
             if (mandatoryRequestId == 0 || mandatoryRequestId != _failedItemRequestId)
             {
                 _failedItemAnchors.Clear();
@@ -3960,7 +3726,7 @@ namespace DriverScanTester.Services
             bool hasOutcome = false;
             try
             {
-                outcome = PixelScanCore(allowPickupRecovery);
+                outcome = PixelScanCore(allowPickupRecovery, scanMode);
                 hasOutcome = true;
                 NoteItemScanResult(outcome.Result);
             }
@@ -3988,7 +3754,7 @@ namespace DriverScanTester.Services
                 hasOutcome = false;
                 try
                 {
-                    outcome = PixelScanCore(allowPickupRecovery);
+                    outcome = PixelScanCore(allowPickupRecovery, scanMode);
                     hasOutcome = true;
                     NoteItemScanResult(outcome.Result);
                 }
@@ -4015,7 +3781,7 @@ namespace DriverScanTester.Services
             return outcome;
         }
 
-        private LootScanPassOutcome PixelScanCore(bool allowPickupRecovery)
+        private LootScanPassOutcome PixelScanCore(bool allowPickupRecovery, LootScanMode scanMode)
         {
             if (!EnsureLootScanCamera(out string cameraDetail))
             {
@@ -4032,7 +3798,7 @@ namespace DriverScanTester.Services
             // inside the small rectangle before a nearer one outside it.
             _log("[Loot] BigScan started");
             LootScanPassResult big = ScanRegion(
-                bigX, bigY, "BigScan", scanMode: LootScanMode.NormalCombined, verifyLootCamera: true,
+                bigX, bigY, "BigScan", scanMode, verifyLootCamera: true,
                 allowPickupRecovery: allowPickupRecovery);
             _log($"[Loot] BigScan completed status={big}");
 
@@ -4041,27 +3807,7 @@ namespace DriverScanTester.Services
             // contract: only a verified, fully exhausted scan can report either empty.
             return new LootScanPassOutcome(
                 big, big, big, cameraVerified,
-                $"Combined nearest-first scan={big}");
-        }
-
-        /// <summary>
-        /// SOD/SOP-only pixel scan (MoveAndAttack post-kill): a single pass over the
-        /// WHOLE captured game window looking only for pink pixels. It ignores the
-        /// BigScan rectangle because a pink drop can land anywhere on screen
-        /// (including under the player after a kill). There
-        /// is no small-region pass and no normal-loot detection. Every candidate
-        /// pixel is probed in one continuous mouse sweep; the caller repeats a fresh
-        /// sweep after each successful pickup so remaining drops are still collected,
-        /// and a sweep that collects nothing ends the post-kill check.
-        /// </summary>
-        private LootScanPassResult PinkPixelScan(string scanReason, bool allowPickupRecovery = true)
-        {
-            LootScanPassResult result = ScanRegion(
-                bigX, bigY, "BigScan-Pink", scanMode: LootScanMode.PinkOnly, scanReason: scanReason,
-                allowPickupRecovery: allowPickupRecovery);
-            if (_diagnosticScanActive == 0)
-                NoteItemScanResult(result);
-            return result;
+                $"Shared prioritized scan={big}");
         }
 
         // ── SOD/SOP hot-pink pixel classifier thresholds ──
@@ -4405,7 +4151,7 @@ namespace DriverScanTester.Services
             bool allowPickupRecovery = true)
         {
             bool pinkOnly = scanMode == LootScanMode.PinkOnly;
-            string pixelNoun = pinkOnly ? "pink" : "aquamarine+pink";
+            const string pixelNoun = "aquamarine+pink";
 
             // ── Loot diagnostics ──
             // Clone the exact frame that is scanned and save it (annotated) to
@@ -4505,12 +4251,10 @@ namespace DriverScanTester.Services
                 int yStart = Math.Clamp(yRange[0] - refY, 0, _bitmap.Height - 1);
                 int yEnd   = Math.Clamp(yRange[1] - refY, 0, _bitmap.Height);
 
-                // PinkOnly and combined BigScan inspect pink across the whole client.
-                // Aquamarine remains clipped to the configured normal scan rectangle.
+                // Pink is detected across the client. The configured rectangle
+                // still bounds the normal item mask.
                 Rectangle aquamarineBounds = new(xStart, yStart, xEnd - xStart, yEnd - yStart);
-                bool fullClientPink = scanMode == LootScanMode.PinkOnly ||
-                    (scanMode == LootScanMode.NormalCombined &&
-                     regionName.StartsWith("BigScan", StringComparison.Ordinal));
+                bool fullClientPink = regionName.StartsWith("BigScan", StringComparison.Ordinal);
                 if (fullClientPink)
                 {
                     xStart = 0;
@@ -4518,10 +4262,6 @@ namespace DriverScanTester.Services
                     yStart = 0;
                     yEnd = _bitmap.Height;
                 }
-
-                // Every loot pass scans its whole region, including the character-
-                // center area. Items there are probed normally; the spacebar spam
-                // remains a complementary way to pick up occluded drops.
 
                 if (xStart >= xEnd || yStart >= yEnd)
                 {
@@ -4548,32 +4288,17 @@ namespace DriverScanTester.Services
                     return FinishRegion(LootScanPassResult.Cancelled, "city-abort");
                 }
 
-                // ── Phase A: collect both enabled pixel families from this one frame.
-                //    PinkOnly enables only the SOD/SOP mask; NormalCombined enables
-                //    aquamarine and pink, with the marker-magenta exclusion retained. ──
-                var targetPoints = new List<Point>();
+                var aquamarinePoints = new List<Point>();
                 var pinkPoints = new List<Point>();
                 pixelStats = CollectScanTargetPoints(
                     xStart, xEnd, yStart, yEnd,
-                    pinkOnly, targetPoints,
-                    out diagnosticPixelFormat,
-                    out diagnosticStride,
-                    pinkOnly ? null : pinkPoints,
-                    fullClientPink && scanMode == LootScanMode.NormalCombined ? aquamarineBounds : null);
-                diagnosticLootCount = targetPoints.Count + pinkPoints.Count;
-                diagnosticAquamarineCount = pinkOnly ? 0 : targetPoints.Count;
-
-                // ── Phase B: independently label and filter both masks through the same
-                //    production analysis used by passive pre-scans. Only accepted typed
-                //    candidates are merged for the coordinated probe pass. ──
-                List<Point> aquamarineMaskPoints = pinkOnly ? new List<Point>() : targetPoints;
-                List<Point> pinkMaskPoints = pinkOnly ? targetPoints : pinkPoints;
-                var pinkStats = pinkOnly
-                    ? pixelStats
-                    : new PixelCollectionStats(pixelStats.PixelsExamined, pixelStats.RawPinkPixels,
-                        pixelStats.MarkerPixelsRejected, pinkMaskPoints.Count);
+                    pinkOnly: false, aquamarinePoints,
+                    out diagnosticPixelFormat, out diagnosticStride,
+                    pinkPoints, fullClientPink ? aquamarineBounds : null);
+                var pinkStats = new PixelCollectionStats(pixelStats.PixelsExamined, pixelStats.RawPinkPixels,
+                    pixelStats.MarkerPixelsRejected, pinkPoints.Count);
                 List<TypedLootCandidate> typedCandidates = AnalyzeLootCandidateMasks(
-                    _bitmap, aquamarineMaskPoints, pinkMaskPoints, pinkStats, scanMode,
+                    _bitmap, aquamarinePoints, pinkPoints, pinkStats, scanMode,
                     out pinkAnalysis, out List<LootComponent> components,
                     out HashSet<LootComponent> textGlyphs, out int rejectedNormalComponents);
                 List<LootComponent> candidates = typedCandidates
@@ -4583,8 +4308,8 @@ namespace DriverScanTester.Services
                 int tinyPinkComponents = pinkAnalysis.TinyComponents;
                 int mobMarkerComponents = pinkAnalysis.MobMarkerRings;
 
-                diagnosticAquamarineCount = pinkOnly ? 0 : targetPoints.Count;
-                diagnosticPinkCount = pinkMaskPoints.Count;
+                diagnosticAquamarineCount = aquamarinePoints.Count;
+                diagnosticPinkCount = pinkPoints.Count;
                 diagnosticLootCount = diagnosticAquamarineCount + diagnosticPinkCount;
                 diagnosticComponentCount = components.Count;
                 diagnosticCandidateCount = typedCandidates.Count;
@@ -4595,9 +4320,9 @@ namespace DriverScanTester.Services
 
                 if (ScreenshotService.LootScanCaptureEnabled)
                 {
-                    diagnosticDetectedLootPixels.AddRange(targetPoints);
+                    diagnosticDetectedLootPixels.AddRange(pinkPoints);
                     if (!pinkOnly)
-                        diagnosticDetectedLootPixels.AddRange(pinkMaskPoints);
+                        diagnosticDetectedLootPixels.AddRange(aquamarinePoints);
                 }
 
                 // Retain the exact captured clone until the probe results are known so
@@ -4630,22 +4355,17 @@ namespace DriverScanTester.Services
                 //    so UI clutter can never stall it; hitting that budget returns
                 //    Incomplete (never NoItem) and the next pass continues with the
                 //    already-examined coordinates skipped while the frame is unchanged.
-                //    The SOD/SOP pink pass has NO probe budget: it probes EVERY candidate
-                //    pixel in this single pass, in the unchanged candidate order. ──
-                string probeProgressKey = scanMode == LootScanMode.PinkOnly
-                    ? string.Empty
-                    : BuildLootProbeProgressKey(regionName, diagnosticGeometry, candidates);
-                if (scanMode == LootScanMode.NormalCombined &&
-                    !string.Equals(probeProgressKey, _lootProbeProgressKey, StringComparison.Ordinal))
+                //    SOD/SOP probes do not count against the normal item budget. ──
+                string probeProgressKey = BuildLootProbeProgressKey(regionName, diagnosticGeometry, candidates);
+                if (!string.Equals(probeProgressKey, _lootProbeProgressKey, StringComparison.Ordinal))
                 {
                     // Screen/candidate geometry changed — do not trust old coordinates.
                     _probedLootProbeProgress.Clear();
                     _lootProbeProgressKey = probeProgressKey;
                 }
 
-                LootProbePlanner probePlanner = scanMode == LootScanMode.PinkOnly
-                    ? LootProbePlanner.CreateForPink(candidates)
-                    : LootProbePlanner.CreateForCombined(typedCandidates, _probedLootProbeProgress);
+                LootProbePlanner probePlanner = LootProbePlanner.CreateForCombined(
+                    typedCandidates, _probedLootProbeProgress);
                 diagnosticPreviouslyProbedSkipped = probePlanner.PreviouslyProbedSkipped;
 
                 int probesUsed = 0;
@@ -4739,7 +4459,7 @@ namespace DriverScanTester.Services
                     }
 
                     // Count the texture once, after its last planned point misses.
-                    if (scanMode == LootScanMode.NormalCombined && !isPinkCandidate &&
+                    if (!isPinkCandidate &&
                         _diagnosticScanActive == 0 && _itemCalibration == null &&
                         probePlanner.AttemptsFor(candidateIndex) == probePlanner.InitialRemainingFor(candidateIndex) &&
                         _failedItemCandidates < BotConstants.Loot.ItemCalibrationAfterFailedItems &&
@@ -4751,8 +4471,7 @@ namespace DriverScanTester.Services
                     }
 
                     // Only the normal-loot scan keeps the probe budget.
-                    if (scanMode == LootScanMode.NormalCombined &&
-                        candidate.Kind == LootCandidateKind.NormalAquamarine &&
+                    if (!isPinkCandidate &&
                         normalProbesUsed >= MaxLootProbesPerRegion &&
                         probePlanner.RemainingProbeCount > 0)
                     {
@@ -4794,8 +4513,6 @@ namespace DriverScanTester.Services
                 {
                     _log($"[Loot] {regionName}: scanned {scanPixels} px, no {pixelNoun} pixels.");
                 }
-                if (scanMode == LootScanMode.NormalCombined)
-                    ClearLootProbeProgress();
                 string sweepOutcome = sweepResult == LootScanPassResult.NoItem ? "no-item" : "probe-sequence-incomplete";
                 return FinishRegion(sweepResult, sweepOutcome);
             }
@@ -4830,7 +4547,7 @@ namespace DriverScanTester.Services
                 // Keep probe progress ONLY for a bounded Incomplete pass. Every other
                 // outcome either finished the candidate sweep, collected an item (the
                 // screen changes) or lost a trustworthy frame.
-                if (!pinkOnly && diagnosticOutcome != "probe-budget-exhausted")
+                if (diagnosticOutcome != "probe-budget-exhausted")
                     ClearLootProbeProgress();
 
                 // Write exactly one annotated image for this actual loot-scan pass.
@@ -5146,7 +4863,6 @@ namespace DriverScanTester.Services
 
                 _pinkScanRequested = false;
                 _pinkScanRequestedAt = DateTime.MinValue;
-                RestorePinkCameraLocked();
                 _pinkScanOwnsCameraCursor = false;
                 _lootState = LootMachineState.Idle;
                 _consecutiveEmptySpacePresses = 0;
@@ -5186,9 +4902,9 @@ namespace DriverScanTester.Services
             {
                 _pinkScanRequested = false;
                 _pinkScanRequestedAt = DateTime.MinValue;
-                RestorePinkCameraLocked();
                 _pinkScanOwnsCameraCursor = false;
-                if (_lootState == LootMachineState.PinkScan)
+                ReleaseLootScanCameraLocked("post-kill pickup finished");
+                if (_lootState == LootMachineState.PostKillSodSopLoot)
                     _lootState = LootMachineState.Idle;
                 IsLootingActive = false;
                 _consecutiveEmptySpacePresses = 0;
@@ -5198,17 +4914,6 @@ namespace DriverScanTester.Services
             _log($"[Loot] SOD/SOP work cancelled: {reason}.");
         }
 
-        private void RestorePinkCameraLocked()
-        {
-            if (_pinkScanRestoreDistance.HasValue &&
-                (!_memoryService.TryGetCameraDistance(out short currentDistance) ||
-                 currentDistance == BotConstants.Camera.SodSopLootScanDistance))
-            {
-                RestoreCameraDistance(_pinkScanRestoreDistance.Value);
-            }
-            _pinkScanRestoreDistance = null;
-        }
-
         private void RestoreCameraDistance(short distance)
         {
             if (_memoryService.TrySetCameraDistance(distance))
@@ -5216,37 +4921,15 @@ namespace DriverScanTester.Services
 
             _memoryService.SetCameraDistance(distance);
             if (!_memoryService.TryGetCameraDistance(out short restored) || restored != distance)
-                _log($"[LootCamera] Could not restore camera distance to {distance} after pink scan.");
-        }
-
-        private void SetPinkScanCameraDistance()
-        {
-            lock (_cameraCursorOwnershipGate)
-            {
-                if (_automaticLootDisabled)
-                    return;
-
-                if (!_pinkScanRestoreDistance.HasValue)
-                {
-                    if (_memoryService.TryGetCameraDistance(out short previousDistance))
-                        _pinkScanRestoreDistance = previousDistance;
-                    else
-                    {
-                        _pinkScanRestoreDistance = BotConstants.Camera.DefaultDistanceLock;
-                        _log("[LootCamera] Previous camera distance unreadable; using the default lock for restoration.");
-                    }
-                }
-                _pinkScanOwnsCameraCursor = true;
-                _memoryService.SetCameraDistance(BotConstants.Camera.SodSopLootScanDistance);
-            }
+                _log($"[LootCamera] Could not restore camera distance to {distance} after diagnostic scan.");
         }
 
         private void CompleteImmediatePinkScan(string outcome)
         {
             lock (_cameraCursorOwnershipGate)
             {
-                RestorePinkCameraLocked();
                 _pinkScanOwnsCameraCursor = false;
+                ReleaseLootScanCameraLocked("post-kill pickup finished");
                 _lootState = LootMachineState.ScanComplete;
                 _scanCompleteUntil = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.LootScanCompleteHoldMs);
                 _consecutiveEmptySpacePresses = 0;
@@ -6573,7 +6256,7 @@ namespace DriverScanTester.Services
         private bool IsCollectionScanActive(LootScanMode scanMode) =>
             IsLootScanModeAuthorized(scanMode, IsPinkScanAuthorized) &&
             (Volatile.Read(ref _diagnosticScanActive) != 0 ||
-             _lootState == (scanMode == LootScanMode.PinkOnly ? LootMachineState.PinkScan : LootMachineState.Scan));
+             _lootState == (scanMode == LootScanMode.PinkOnly ? LootMachineState.PostKillSodSopLoot : LootMachineState.Scan));
 
         private string? GetCollectionAbortReason(LootScanMode scanMode) =>
             IsCollectionScanActive(scanMode) ? GetLootInputAbortReason() : "LootAborted";

@@ -30,7 +30,7 @@ namespace DriverScanTester.Services
         internal static bool PressVirtualKey(int key)
         {
             const uint vkToScanCode = 0;
-            if (key is <= 0 or > byte.MaxValue)
+            if (!BotProfileLoader.IsAutoBuffKeySupported(key))
                 return false;
 
             uint scan = MapVirtualKey((uint)key, vkToScanCode);

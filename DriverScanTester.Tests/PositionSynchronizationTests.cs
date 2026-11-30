@@ -25,13 +25,9 @@ namespace DriverScanTester.Tests
             .GetMethod("StartPositionMatches", PrivateStatic)
             ?? throw new InvalidOperationException("StartPositionMatches not found.");
 
-        private static readonly MethodInfo RunStartProtectionCoreMethod = typeof(BotWorkflowCoordinator)
-            .GetMethod("RunStartProtectionCoreAsync", PrivateInstance)
-            ?? throw new InvalidOperationException("RunStartProtectionCoreAsync not found.");
-
-        private static readonly MethodInfo RunStartProtectionAttemptMethod = typeof(BotWorkflowCoordinator)
-            .GetMethod("RunStartProtectionAttemptAsync", PrivateInstance)
-            ?? throw new InvalidOperationException("RunStartProtectionAttemptAsync not found.");
+        private static readonly MethodInfo RunRouteStartProtectionMethod = typeof(BotWorkflowCoordinator)
+            .GetMethod("RunRouteStartProtectionAsync", PrivateInstance)
+            ?? throw new InvalidOperationException("RunRouteStartProtectionAsync not found.");
 
         private static readonly MethodInfo EnsureRouteEntryValidatedMethod = typeof(BotWorkflowCoordinator)
             .GetMethod("EnsureRouteEntryValidatedAsync", PrivateInstance)
@@ -64,14 +60,10 @@ namespace DriverScanTester.Tests
         };
 
         private static async Task<bool> RunStartProtectionAsync(
-            BotWorkflowCoordinator coordinator,
-            int startX,
-            int startY,
-            int mapNumber,
-            int tolerance)
+            BotWorkflowCoordinator coordinator, CancellationToken token = default)
         {
-            object?[] arguments = { startX, startY, mapNumber, tolerance, CancellationToken.None };
-            var task = (Task<bool>?)RunStartProtectionCoreMethod.Invoke(coordinator, arguments);
+            var task = (Task<bool>?)RunRouteStartProtectionMethod.Invoke(
+                coordinator, new object[] { CotRoute(), "Path step", token });
             Assert.NotNull(task);
             return await task!;
         }
@@ -85,28 +77,6 @@ namespace DriverScanTester.Tests
                 new object[] { route, "ExpLoop", CancellationToken.None });
             Assert.NotNull(task);
             return await task!;
-        }
-
-        private static async Task<object> RunStartProtectionAttemptAsync(
-            BotWorkflowCoordinator coordinator,
-            int startX,
-            int startY,
-            int mapNumber,
-            int tolerance,
-            PlayerStateSnapshot trusted)
-        {
-            // The attempt returns a private enum; invoke it and unwrap through Task<...>.
-            object? raw = RunStartProtectionAttemptMethod.Invoke(
-                coordinator,
-                new object[] { startX, startY, mapNumber, tolerance, trusted, CancellationToken.None });
-            Assert.NotNull(raw);
-
-            var taskObject = (Task)raw!;
-            await taskObject;
-
-            PropertyInfo resultProperty = raw!.GetType().GetProperty("Result")
-                ?? throw new InvalidOperationException("Task result property not found.");
-            return resultProperty.GetValue(raw!)!;
         }
 
         private static BotRouteStep CotRoute() => new()
@@ -154,7 +124,7 @@ namespace DriverScanTester.Tests
             memory.X = 335;
             memory.Y = 146;
 
-            bool passed = await RunStartProtectionAsync(coordinator, 128, 145, 36, 5);
+            bool passed = await RunStartProtectionAsync(coordinator);
 
             Assert.True(passed, "StartProtection must PASS once the mini-W revealed the real COT start.");
             Assert.Equal(1, nudges);
@@ -206,7 +176,7 @@ namespace DriverScanTester.Tests
             memory.X = 335;
             memory.Y = 146;
 
-            bool passed = await RunStartProtectionAsync(coordinator, 128, 145, 36, 5);
+            bool passed = await RunStartProtectionAsync(coordinator);
 
             Assert.False(passed);
             Assert.Equal(0, townTeleports);
@@ -272,7 +242,7 @@ namespace DriverScanTester.Tests
             memory.X = 335;
             memory.Y = 146;
 
-            bool passed = await RunStartProtectionAsync(coordinator, 128, 145, 36, 5);
+            bool passed = await RunStartProtectionAsync(coordinator);
 
             Assert.False(passed);
             Assert.Equal(2, nudges);
@@ -310,7 +280,7 @@ namespace DriverScanTester.Tests
             memory.FreshY = 145;
             memory.FreshAt = DateTime.UtcNow.AddMilliseconds(40);
 
-            bool passed = await RunStartProtectionAsync(coordinator, 128, 145, 36, 5);
+            bool passed = await RunStartProtectionAsync(coordinator);
 
             Assert.True(passed);
             Assert.Equal(0, nudges);
@@ -354,11 +324,7 @@ namespace DriverScanTester.Tests
             memory.X = 335;
             memory.Y = 146;
 
-            object?[] arguments = { 128, 145, 36, 5, cts.Token };
-            var task = (Task<bool>?)RunStartProtectionCoreMethod.Invoke(coordinator, arguments);
-            Assert.NotNull(task);
-
-            bool passed = await task!;
+            bool passed = await RunStartProtectionAsync(coordinator, cts.Token);
 
             Assert.False(passed);
             Assert.Equal(1, nudges);
@@ -390,7 +356,7 @@ namespace DriverScanTester.Tests
             memory.X = 335;
             memory.Y = 146;
 
-            bool passed = await RunStartProtectionAsync(coordinator, 128, 145, 36, 5);
+            bool passed = await RunStartProtectionAsync(coordinator);
 
             Assert.False(passed);
             Assert.True(nudges >= 1);
@@ -434,88 +400,6 @@ namespace DriverScanTester.Tests
 
             Assert.False(await RunExpRouteEntryGateAsync(coordinator, CotRoute()));
             Assert.Contains(log, line => line.Contains("Route entry position NOT validated"));
-        }
-
-        [Fact]
-        public async Task LegitimateLiveDistantPositionIsConfirmedAndRecoveryTeleportsToTown()
-        {
-            var memory = new SyncMemory { Map = 35, X = 335, Y = 144, InCity = false };
-            int nudges = 0;
-            int townTeleports = 0;
-            var options = FastOptions();
-
-            var service = CreateService(memory, options, _ =>
-            {
-                // A live position: each bounded refresh moves the player one real step.
-                nudges++;
-                memory.X = (short)(memory.X + 1);
-                return Task.CompletedTask;
-            }, out List<string> log);
-
-            var coordinator = CreateCoordinator(memory, service, log, _ =>
-            {
-                townTeleports++;
-                memory.Map = 35;
-                memory.InCity = true;
-                memory.X = 214;
-                memory.Y = 211;
-                return Task.FromResult(true);
-            });
-
-            service.MarkTransitionImminent("GoInsideCOT");
-            memory.Map = 36;
-            memory.X = 300;
-            memory.Y = 300;
-
-            bool passed = await RunStartProtectionAsync(coordinator, 128, 145, 36, 5);
-
-            // Distant but live: the genuine mismatch is confirmed only after repeated
-            // W responses, then the configured recovery teleports to town exactly once.
-            Assert.False(passed);
-            Assert.Equal(1, townTeleports);
-            Assert.True(nudges >= 2);
-            Assert.Contains(log, line => line.Contains("Destination mismatch confirmed (live position, not stale)"));
-            Assert.Contains(log, line => line.Contains("Genuine mismatch confirmed"));
-
-            // The town arrival is validated against the TOWN destination — never against
-            // the COT coordinates, and no bogus CHECK BAD / repot loop is scheduled.
-            Assert.Contains(log, line => line.Contains("Town teleport validated against the town destination"));
-            Assert.DoesNotContain(log, line => line.Contains("CHECK BAD"));
-            Assert.DoesNotContain(log, line => line.Contains("Protection failed — retry"));
-        }
-
-        [Fact]
-        public async Task TownTeleportIsNeverComparableWithCotStartCoordinates()
-        {
-            // Direct coverage of the post-teleport comparison: the expected route start
-            // belongs to map 36, the teleport lands on map 35 in the city.
-            var memory = new SyncMemory { Map = 36, X = 300, Y = 300, InCity = false };
-            int townTeleports = 0;
-            var service = CreateService(memory, FastOptions(), _ =>
-            {
-                memory.X = (short)(memory.X + 1);
-                return Task.CompletedTask;
-            }, out List<string> log);
-
-            var coordinator = CreateCoordinator(memory, service, log, _ =>
-            {
-                townTeleports++;
-                memory.Map = 35;
-                memory.InCity = true;
-                memory.X = 214;
-                memory.Y = 211;
-                return Task.FromResult(true);
-            });
-
-            // Genuine (already validated) mismatch path straight into recovery.
-            object outcome = await RunStartProtectionAttemptAsync(
-                coordinator, 128, 145, 36, 5, memory.Snapshot());
-
-            Assert.Equal("RecoveryTeleported", outcome.ToString());
-            Assert.Equal(1, townTeleports);
-            Assert.Contains(log, line => line.Contains("Town teleport validated against the town destination"));
-            Assert.Contains(log, line => line.Contains("InCity=True"));
-            Assert.DoesNotContain(log, line => line.Contains("CHECK BAD"));
         }
 
         [Fact]
@@ -1367,8 +1251,10 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, controller.ActiveWOwnerCount);
         }
 
-        [Fact]
-        public async Task FailedWUpDuringRefreshAbortsAndKeepsTheSessionBlocked()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task FailedWUpDuringRefreshBlocksTheSessionUntilCleanup(bool useRecovery)
         {
             var memory = new SyncMemory { VerticalLock = BotConstants.Camera.StationaryVerticalLock };
             var wEvents = new List<string>();
@@ -1400,6 +1286,18 @@ namespace DriverScanTester.Tests
                 Assert.False(controller.IsAcceptingOperations);
                 Assert.Equal(BotConstants.Camera.MovementVerticalLock, memory.VerticalLock);
                 Assert.Equal(new[] { "W-down" }, wEvents);
+
+                if (useRecovery)
+                {
+                    Assert.False(controller.TryReleaseUnresolvedW());
+                    Assert.True(controller.HasUnresolvedPhysicalWRelease);
+
+                    failWUp = false;
+                    Assert.True(controller.TryReleaseUnresolvedW());
+                    Assert.False(controller.HasUnresolvedPhysicalWRelease);
+                    Assert.True(controller.IsAcceptingOperations);
+                    Assert.Equal(new[] { "W-down", "W-up" }, wEvents);
+                }
             }
             finally
             {
@@ -1495,10 +1393,7 @@ namespace DriverScanTester.Tests
             memory.Map = 36;
 
             var coordinator = CreateCoordinator(memory, service, log);
-            object?[] arguments = { 128, 145, 36, 5, CancellationToken.None };
-            var task = (Task<bool>?)RunStartProtectionCoreMethod.Invoke(coordinator, arguments);
-            Assert.NotNull(task);
-            bool passed = await task!;
+            bool passed = await RunStartProtectionAsync(coordinator);
 
             Assert.False(passed);
             Assert.Equal(1, nudges);
@@ -1518,14 +1413,289 @@ namespace DriverScanTester.Tests
             }, out List<string> log);
 
             var coordinator = CreateCoordinator(memory, service, log);
-            object?[] arguments = { 128, 145, 36, 5, CancellationToken.None };
-            var task = (Task<bool>?)RunStartProtectionCoreMethod.Invoke(coordinator, arguments);
-            Assert.NotNull(task);
-            bool passed = await task!;
+            bool passed = await RunStartProtectionAsync(coordinator);
 
             Assert.True(passed);
             Assert.Equal(0, nudges);
             Assert.Contains(log, line => line.Contains("[StartProtection] PASS"));
+        }
+
+        [Theory]
+        [InlineData(BotFlowStepType.Path, 36, 6, false, 1)]
+        [InlineData(BotFlowStepType.Path, 36, 0, false, 1)]
+        [InlineData(BotFlowStepType.ExpLoop, 36, 0, false, 1)]
+        [InlineData(BotFlowStepType.Repot, 36, 0, false, 1)]
+        [InlineData(BotFlowStepType.Path, 37, 0, false, 1)]
+        [InlineData(BotFlowStepType.Path, 36, 0, true, 1)]
+        [InlineData(BotFlowStepType.Path, 36, 0, false, 3)]
+        public async Task ProtectedRouteRecoveryExecutesTheFirstOperationAgain(
+            BotFlowStepType routeType, int actualMap, int blockedWPresses,
+            bool blockFirstTownReturn, int restarts)
+        {
+            var memory = new SyncMemory { Map = 35, X = 214, Y = 211, InCity = true };
+            int firstStepCalls = 0;
+            int fieldWPresses = 0;
+            int townTeleports = 0;
+            int fieldWPressesBeforeFirstTeleport = 0;
+            var options = RestartOptions();
+            var service = CreateService(memory, options, _ =>
+            {
+                if (memory.Map != 35 && ++fieldWPresses > blockedWPresses)
+                    memory.X++;
+                return Task.CompletedTask;
+            }, out var log);
+
+            var coordinator = CreateCoordinator(memory, service, log, _ =>
+            {
+                if (++townTeleports == 1)
+                    fieldWPressesBeforeFirstTeleport = fieldWPresses;
+                if (blockFirstTownReturn && townTeleports == 1)
+                    return Task.FromResult(false);
+
+                memory.Map = 35;
+                memory.X = 214;
+                memory.Y = 211;
+                memory.InCity = true;
+                return Task.FromResult(true);
+            }, profile => ConfigureProtectedWorkflow(profile, routeType));
+
+            coordinator.StartProtectionRecoveryRetryDelayMs = 10;
+            var phases = new List<string>();
+            coordinator.OnPhaseChanged = phases.Add;
+            var entries = new List<(int Map, bool InCity, BotPhase Phase)>();
+            coordinator.OperationOverride = (_, _) =>
+            {
+                firstStepCalls++;
+                entries.Add((memory.Map, memory.InCity, coordinator.CurrentPhase));
+                if (firstStepCalls > restarts)
+                {
+                    coordinator.Stop();
+                    return Task.FromResult(true);
+                }
+
+                memory.Map = actualMap;
+                memory.X = 128;
+                memory.Y = 153;
+                memory.InCity = routeType == BotFlowStepType.Repot;
+                return Task.FromResult(true);
+            };
+
+            await RunToStopAsync(coordinator);
+
+            Assert.Equal(restarts + 1, firstStepCalls);
+            Assert.All(entries, entry => Assert.Equal((35, true, BotPhase.OperationStep), entry));
+            Assert.Equal(restarts + (blockFirstTownReturn ? 1 : 0), townTeleports);
+            Assert.Equal(restarts, log.Count(line => line.Contains("reset to its first step")));
+            Assert.DoesNotContain(nameof(BotPhase.Failed), phases);
+            Assert.DoesNotContain(log, line => line.Contains("Loading hunting path") || line.Contains("loading path"));
+            Assert.Equal(BotPhase.Stopping, coordinator.CurrentPhase);
+
+            if (blockedWPresses > 0)
+            {
+                Assert.Contains(log, line => line.Contains("Operation 'GoInsideCOT' position ready") &&
+                    line.Contains("Map=36 Position=(128,153)"));
+                Assert.Contains(log, line => line.Contains("PositionSync UNCONFIRMED") &&
+                    line.Contains("Map=36 Position=(128,153)"));
+                Assert.Contains(log, line => line.Contains("ExpectedPosition=(128,145)") && line.Contains("Tolerance=5"));
+                Assert.Contains(log, line => line.Contains("after 3 bounded W refresh attempt(s)"));
+                Assert.Contains(log, line => line.Contains("Town teleport BLOCKED"));
+                Assert.Contains(log, line => line.Contains("Position recovery result: Unconfirmed"));
+                Assert.Contains(log, line => line.Contains("Retrying recovery"));
+                Assert.Contains(log, line => line.Contains("Starting recovery attempt 2"));
+                Assert.Equal(8, fieldWPressesBeforeFirstTeleport);
+            }
+
+            if (actualMap != 36)
+                Assert.Contains(log, line => line.Contains("MapNotReached") && line.Contains("Automatic recovery requested"));
+
+            if (blockFirstTownReturn)
+                Assert.Contains(log, line => line.Contains("Town return result: unconfirmed"));
+
+            Assert.Contains(log, line => line.Contains("Town return result: validated"));
+            Assert.Contains(log, line => line.Contains("Town destination validated: Map=35 Position=(214,211)") &&
+                line.Contains("DestinationStatus=MatchedDestination"));
+        }
+
+        [Fact]
+        public async Task StopDuringPositionRecoveryCancelsThePressAndNeverRestarts()
+        {
+            var memory = new SyncMemory { Map = 35, X = 214, Y = 211, InCity = true };
+            var recoveryPressStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int wPresses = 0;
+            int firstStepCalls = 0;
+            int townTeleports = 0;
+            bool recoveryPressReleased = false;
+            var service = CreateService(memory, RestartOptions(), async token =>
+            {
+                if (++wPresses <= 3)
+                    return;
+
+                try
+                {
+                    recoveryPressStarted.SetResult();
+                    await Task.Delay(Timeout.Infinite, token);
+                }
+                finally
+                {
+                    recoveryPressReleased = true;
+                }
+            }, out var log);
+
+            var coordinator = CreateCoordinator(memory, service, log, _ =>
+            {
+                townTeleports++;
+                return Task.FromResult(false);
+            }, profile => ConfigureProtectedWorkflow(profile, BotFlowStepType.Path));
+            coordinator.OperationOverride = (_, _) =>
+            {
+                firstStepCalls++;
+                memory.Map = 36;
+                memory.X = 128;
+                memory.Y = 153;
+                memory.InCity = false;
+                return Task.FromResult(true);
+            };
+
+            Task workflow = coordinator.StartAsync();
+            try
+            {
+                await recoveryPressStarted.Task.WaitAsync(TimeSpan.FromSeconds(8));
+                Assert.Equal(BotPhase.StartProtectionRecovery, coordinator.CurrentPhase);
+            }
+            finally
+            {
+                coordinator.Stop();
+                await workflow.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            Assert.True(recoveryPressReleased);
+            Assert.Equal(1, firstStepCalls);
+            Assert.Equal(0, townTeleports);
+            Assert.Equal(BotPhase.Stopping, coordinator.CurrentPhase);
+            Assert.DoesNotContain(log, line => line.Contains("reset to its first step") || line.Contains("Phase changed to: Failed"));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ValidStartPassesAndMissingRequiredRouteStillFails(bool protectRoute)
+        {
+            var memory = new SyncMemory { Map = 35, X = 214, Y = 211, InCity = true };
+            int wPresses = 0;
+            int townTeleports = 0;
+            int firstStepCalls = 0;
+            var service = CreateService(memory, RestartOptions(), _ =>
+            {
+                wPresses++;
+                return Task.CompletedTask;
+            }, out var log);
+            var coordinator = CreateCoordinator(memory, service, log, _ =>
+            {
+                townTeleports++;
+                return Task.FromResult(false);
+            }, profile => ConfigureProtectedWorkflow(profile, BotFlowStepType.ExpLoop, protectRoute));
+            coordinator.OperationOverride = (_, _) =>
+            {
+                firstStepCalls++;
+                memory.Map = 36;
+                memory.X = 128;
+                memory.Y = 145;
+                memory.InCity = false;
+                return Task.FromResult(true);
+            };
+            var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            coordinator.OnPhaseChanged = phase =>
+            {
+                if (phase == nameof(BotPhase.Failed))
+                    failed.TrySetResult();
+            };
+
+            Task workflow = coordinator.StartAsync();
+            try
+            {
+                await failed.Task.WaitAsync(TimeSpan.FromSeconds(8));
+                Assert.Equal(BotPhase.Failed, coordinator.CurrentPhase);
+            }
+            finally
+            {
+                coordinator.Stop();
+                await workflow.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            Assert.Equal(1, firstStepCalls);
+            Assert.Equal(0, townTeleports);
+            Assert.Equal(0, wPresses);
+            Assert.Contains(log, line => line.Contains("Missing required segment"));
+            Assert.DoesNotContain(log, line => line.Contains("Automatic recovery requested"));
+            Assert.Equal(protectRoute, log.Any(line => line.Contains("[StartProtection] PASS")));
+        }
+
+        [Fact]
+        public async Task BlockedWBetweenTwoLiveResponsesDoesNotEraseTheFirstConfirmation()
+        {
+            var memory = new SyncMemory { Map = 36, X = 128, Y = 153 };
+            int wPresses = 0;
+            var service = CreateService(memory, RestartOptions(), _ =>
+            {
+                if (++wPresses != 2)
+                    memory.X++;
+                return Task.CompletedTask;
+            }, out var log);
+
+            var result = await service.EnsurePositionReadyAsync(
+                "protected start", 36, DestinationValidationContext.ForStartPosition(36, 128, 145, "COT"),
+                CancellationToken.None);
+
+            Assert.Equal(PositionSyncResultKind.DestinationMismatch, result.Kind);
+            Assert.Equal(3, wPresses);
+            Assert.Contains(log, line => line.Contains("W refresh completed: Attempt=2/3") &&
+                line.Contains("Changed=False") && line.Contains("LiveMismatchConfirmations=1/2"));
+            Assert.Contains(log, line => line.Contains("W refresh completed: Attempt=3/3") &&
+                line.Contains("LiveMismatchConfirmations=2/2"));
+        }
+
+        private static PositionSyncOptions RestartOptions()
+        {
+            var options = FastOptions();
+            options.MaxWRefreshAttempts = 3;
+            options.SettleTimeoutMs = 25;
+            options.WRefreshSettleTimeoutMs = 80;
+            return options;
+        }
+
+        private static void ConfigureProtectedWorkflow(BotProfile profile, BotFlowStepType type, bool protectRoute = true)
+        {
+            profile.EnableStartPositionCheck = true;
+            profile.ProtectionMapNumber = 35;
+            profile.StartPositionX = 214;
+            profile.StartPositionY = 211;
+            var route = CotRoute();
+            route.PathFile = "missing-start-protection-regression-segment.json";
+            route.StartCheckEnabled = protectRoute;
+            profile.FlowSteps = new()
+            {
+                new() { Type = BotFlowStepType.Operation, OperationName = "GoInsideCOT", StartMapNumber = 35 },
+                type == BotFlowStepType.Repot
+                    ? new() { Type = type, RepotPaths = new() { route } }
+                    : new() { Type = type, Routes = new() { route } }
+            };
+        }
+
+        private static async Task RunToStopAsync(BotWorkflowCoordinator coordinator)
+        {
+            Task workflow = coordinator.StartAsync();
+            try
+            {
+                await workflow.WaitAsync(TimeSpan.FromSeconds(12));
+            }
+            finally
+            {
+                if (!workflow.IsCompleted)
+                {
+                    coordinator.Stop();
+                    await workflow.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+            }
         }
 
         private static PositionSyncService CreateService(
@@ -1535,7 +1705,13 @@ namespace DriverScanTester.Tests
             out List<string> log)
         {
             log = new List<string>();
-            return new PositionSyncService(memory.CreateMemory(log.Add), log.Add, () => { }, nudge, options);
+            var messages = log;
+            void Log(string message)
+            {
+                lock (messages) messages.Add(message);
+            }
+
+            return new PositionSyncService(memory.CreateMemory(Log), Log, () => { }, nudge, options);
         }
 
         private static BotWorkflowCoordinator CreateCoordinator(
@@ -1545,10 +1721,15 @@ namespace DriverScanTester.Tests
             Func<CancellationToken, Task<bool>>? townTeleport = null,
             Action<BotProfile>? configureProfile = null)
         {
-            GameMemoryService memoryService = memory.CreateMemory(log.Add);
-            var pathLoader = new SavedPathLoader(log.Add);
-            var pathRunner = new PathRunnerService(memoryService, log.Add);
-            var itemSeller = new ItemSellerService(memoryService, log.Add);
+            void Log(string message)
+            {
+                lock (log) log.Add(message);
+            }
+
+            GameMemoryService memoryService = memory.CreateMemory(Log);
+            var pathLoader = new SavedPathLoader(Log);
+            var pathRunner = new PathRunnerService(memoryService, Log);
+            var itemSeller = new ItemSellerService(memoryService, Log);
             var profile = new BotProfile();
             configureProfile?.Invoke(profile);
             var context = new OperationContext(
@@ -1556,19 +1737,19 @@ namespace DriverScanTester.Tests
                 pathRunner,
                 itemSeller,
                 profile,
-                log.Add,
+                Log,
                 () => { },
                 positionSync);
-            var operationRunner = new OperationRunnerService(context, log.Add);
+            var operationRunner = new OperationRunnerService(context, Log);
             var coordinator = new BotWorkflowCoordinator(
                 memoryService,
-                new RepotSystem(memoryService, log.Add),
-                new RepotDetectorService(log.Add),
+                new RepotSystem(memoryService, Log),
+                new RepotDetectorService(Log),
                 pathLoader,
                 pathRunner,
                 operationRunner,
                 profile,
-                log.Add,
+                Log,
                 () => { },
                 positionSync);
             coordinator.TownTeleportOverride = townTeleport;
@@ -1611,24 +1792,6 @@ namespace DriverScanTester.Tests
 
             public GameMemoryService CreateMemory(Action<string> log)
                 => new(0, Read, Write, ModuleBase, 8, log);
-
-            /// <summary>Snapshot of the simulated player state, for direct attempt tests.</summary>
-            public PlayerStateSnapshot Snapshot()
-            {
-                (short x, short y) position = FreshAt.HasValue && DateTime.UtcNow >= FreshAt.Value
-                    ? (FreshX, FreshY)
-                    : (X, Y);
-
-                return new PlayerStateSnapshot(
-                    true,
-                    PlayerBase,
-                    !FailMap,
-                    Map,
-                    !FailPosition,
-                    position.x,
-                    position.y,
-                    DateTime.UtcNow);
-            }
 
             private bool Read(uint pid, ulong address, byte[] buffer, out uint bytesRead)
             {

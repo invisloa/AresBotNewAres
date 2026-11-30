@@ -711,11 +711,25 @@
                                                               AutomationProperties.Name="Enable buff"/>
                                                     <TextBox Grid.Column="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"
                                                              AutomationProperties.Name="Buff name"/>
-                                                    <ComboBox Grid.Column="2" Margin="0,0,8,0"
+                                                    <StackPanel Grid.Column="2" Margin="0,0,8,0">
+                                                        <ComboBox
                                                               ItemsSource="{Binding DataContext.AutoBuffKeyOptions, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                              DisplayMemberPath="Value" SelectedValuePath="Key" SelectedValue="{Binding VirtualKey}"
+                                                              DisplayMemberPath="Value" SelectedValuePath="Key" SelectedValue="{Binding SelectedKey}"
                                                               AutomationProperties.Name="Buff key"
-                                                              ToolTip="Assign the spell to this key in the game client, including when using F1–F12."/>
+                                                              ToolTip="Assign the spell to this number-row key in the game client."/>
+                                                        <TextBlock Text="{Binding UnavailableKey}" Foreground="Firebrick"
+                                                                   ToolTip="Choose an available key or remove this buff.">
+                                                            <TextBlock.Style>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding UnavailableKey}" Value="{x:Null}">
+                                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </TextBlock.Style>
+                                                        </TextBlock>
+                                                    </StackPanel>
                                                     <TextBlock Grid.Column="3" Text="{Binding CalibrationStatus}" ToolTip="{Binding CalibrationDetail}"
                                                                VerticalAlignment="Center"/>
                                                     <StackPanel Grid.Column="4" Orientation="Horizontal">
@@ -729,6 +743,10 @@
                                     </ItemsControl>
                                     <Button Content="Add Buff" Command="{Binding AddAutoBuffCommand}" Width="90"
                                             HorizontalAlignment="Left" Margin="2,6,2,2"/>
+                                    <TextBlock Text="{Binding AutoBuffCapacityStatus}" Margin="2,2"/>
+                                    <TextBlock Text="{Binding AutoBuffCapacityHint}" Margin="2,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="{Binding AutoBuffKeyConflicts}" Foreground="Firebrick"
+                                               Margin="2,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </GroupBox>
 

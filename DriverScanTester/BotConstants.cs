@@ -94,8 +94,8 @@ namespace DriverScanTester
             /// </summary>
             public const float StartAngleLockToleranceDeg = 1.0f;
 
-            /// <summary>Camera distance used only during SOD/SOP pink-pixel loot scans.</summary>
-            public const short SodSopLootScanDistance = 17050;
+            /// <summary>Compatibility alias for the shared loot camera distance.</summary>
+            public const short SodSopLootScanDistance = LootScanDistance;
 
             /// <summary>
             /// Legacy name kept for compatibility. It carries the tilted movement value
@@ -1595,17 +1595,11 @@ namespace DriverScanTester
             /// <summary>Delay after left-click up (wait for animation).</summary>
             public const int CollectAnimationMs = 500;
 
-            /// <summary>Interval between spacebar presses for area loot.</summary>
-            public const int LootSpacePressMs = 300;
-
             /// <summary>
             /// Loot-priority mode: wait after a mob dies (target lost) before the loot
             /// scan starts, so the corpse's drops have time to appear on the ground.
             /// </summary>
             public const int LootPostKillDelayMs = 200;
-
-            /// <summary>Wait after setting the SOD/SOP scan camera distance before capturing the frame.</summary>
-            public const int SodSopCameraSettleMs = 50;
 
             /// <summary>Mouseover settle time (ms) for pink SOD/SOP probes (unchanged behavior).</summary>
             public const int SodSopMouseOverSettleMs = 5;
@@ -1699,18 +1693,8 @@ namespace DriverScanTester
             /// </summary>
             public const int StartProtectionNudgeKeyDownMs = 150;
 
-            /// <summary>
-            /// How many times the whole start protection is retried after a full failure.
-            /// Each retry: wait (base wait x10 per retry), perform a repot, then start
-            /// the protection over from scratch.
-            /// </summary>
-            public const int StartProtectionMaxRetries = 3;
-
-            /// <summary>
-            /// Base wait in seconds before the FIRST start-protection retry. The wait
-            /// is multiplied by 10 after each retry: 15s → 150s → 1500s.
-            /// </summary>
-            public const double StartProtectionRetryBaseWaitSeconds = 15;
+            /// <summary>Delay between automatic recovery attempts after a protected route start fails.</summary>
+            public const int StartProtectionRecoveryRetryDelayMs = 15_000;
 
             // ── Exp loop ──
             /// <summary>Interval in ms between repot condition checks during exp loop.</summary>

@@ -46,11 +46,82 @@ namespace DriverScanTester.Services
         internal (uint ProcessId, ulong ModuleBase) GameSessionIdentity => (_pid, _moduleBase);
 
         // Normal, repot and auxiliary recovery runners share this game attachment.
+        private readonly object _buffInputGate = new();
+        private bool _autoBuffInputReserved;
+        private bool _weightDumpInputReserved;
+        private int _speedPotionInputsInProgress;
         private long _lastSpeedPotionInputTicks;
         internal DateTime LastSpeedPotionInputAt => new(Interlocked.Read(ref _lastSpeedPotionInputTicks), DateTimeKind.Utc);
 
-        internal void RecordSpeedPotionInput(DateTime now) =>
-            Interlocked.Exchange(ref _lastSpeedPotionInputTicks, now.Ticks);
+        internal bool TryReserveAutoBuffInput(out string? owner)
+        {
+            lock (_buffInputGate)
+            {
+                owner = (_weightDumpInputReserved, _autoBuffInputReserved, _speedPotionInputsInProgress) switch
+                {
+                    (true, _, _) => "Loot Priority Weight Dump",
+                    (_, true, _) => "Automatic Buffs",
+                    (_, _, > 0) => "a speed potion key press",
+                    _ => null
+                };
+                if (owner != null)
+                    return false;
+                _autoBuffInputReserved = true;
+                return true;
+            }
+        }
+
+        internal void ReleaseAutoBuffInput()
+        {
+            lock (_buffInputGate)
+                _autoBuffInputReserved = false;
+        }
+
+        internal bool TryReserveWeightDumpInput()
+        {
+            lock (_buffInputGate)
+            {
+                if (_autoBuffInputReserved || _weightDumpInputReserved)
+                    return false;
+                _weightDumpInputReserved = true;
+                return true;
+            }
+        }
+
+        internal void ReleaseWeightDumpInput()
+        {
+            lock (_buffInputGate)
+                _weightDumpInputReserved = false;
+        }
+
+        // A press holds a reservation for its full synchronous send. Movement and Weight
+        // Dump may both drink as before, while Automatic Buffs waits for all sends to finish.
+        internal bool TryExecuteSpeedPotionInput(Action send, Func<DateTime> utcNow)
+        {
+            lock (_buffInputGate)
+            {
+                if (_autoBuffInputReserved)
+                    return false;
+                _speedPotionInputsInProgress++;
+            }
+
+            DateTime? sentAt = null;
+            try
+            {
+                send();
+                sentAt = utcNow();
+                return true;
+            }
+            finally
+            {
+                lock (_buffInputGate)
+                {
+                    if (sentAt is { } time && time.Ticks > _lastSpeedPotionInputTicks)
+                        Interlocked.Exchange(ref _lastSpeedPotionInputTicks, time.Ticks);
+                    _speedPotionInputsInProgress--;
+                }
+            }
+        }
 
         // --- Offsets from MovementSystem ---
         private const ulong PlayerPtrOffset = BotConstants.MemoryOffsets.PlayerPtr;

@@ -52,6 +52,37 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void CombinedFrameRescanPrioritizesDistantSodSopUntilBothDropsAreGone()
+        {
+            using var frame = new Bitmap(480, 320);
+            using var graphics = Graphics.FromImage(frame);
+            using var normalColor = new SolidBrush(Color.FromArgb(0, 255, 170));
+            var normal = new Rectangle(234, 154, 12, 12);
+            var nearPink = new Rectangle(392, 225, 12, 12);
+            var farPink = new Rectangle(18, 18, 12, 12);
+            var normalRegion = new Rectangle(100, 100, 280, 160);
+            graphics.Clear(Color.Black);
+            graphics.FillRectangle(normalColor, normal);
+            graphics.FillRectangle(Brushes.DeepPink, farPink);
+            graphics.FillRectangle(Brushes.DeepPink, nearPink);
+
+            foreach (Rectangle expected in new[] { nearPink, farPink, normal })
+            {
+                var frameResult = LootSystem.AnalyzeNormalLootCandidates(frame, normalRegion, 10);
+                var candidates = Assert.IsAssignableFrom<IReadOnlyList<LootSystem.TypedLootCandidate>>(
+                    frameResult.Candidates);
+                var planner = LootSystem.LootProbePlanner.CreateForCombined(candidates, alreadyProbed: null);
+                Assert.True(planner.TryNext(out int firstIndex, out Point firstProbe));
+                Assert.Equal(expected == normal ? LootSystem.LootCandidateKind.NormalAquamarine
+                    : LootSystem.LootCandidateKind.SodSopPink, candidates[firstIndex].Kind);
+                Assert.True(expected.Contains(firstProbe));
+
+                // Simulate the selected drop disappearing before the next capture.
+                graphics.FillRectangle(Brushes.Black, expected);
+            }
+        }
+
+        [Fact]
         public void DistanceRanking_UsesBothAxesAndDeterministicTieBreaks()
         {
             var near = Component(494, 344);

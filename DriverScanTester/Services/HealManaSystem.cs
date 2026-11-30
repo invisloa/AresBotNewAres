@@ -301,7 +301,7 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task PressKey(byte vkCode, byte scanCode, CancellationToken token)
+        protected virtual async Task PressKey(byte vkCode, byte scanCode, CancellationToken token)
         {
             keybd_event(vkCode, scanCode, 0, 0);
             try

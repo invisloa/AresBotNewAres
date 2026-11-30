@@ -191,6 +191,7 @@ namespace DriverScanTester.Tests
             public FakeMemory Memory { get; init; } = new();
             public BotWorkflowCoordinator Coordinator { get; set; } = null!;
             public PathRunnerService PathRunner { get; set; } = null!;
+            public GameMemoryService MemoryService { get; set; } = null!;
             public int TownTeleports;
             public int Nudges;
         }
@@ -262,6 +263,7 @@ namespace DriverScanTester.Tests
 
             rig.Coordinator = coordinator;
             rig.PathRunner = pathRunner;
+            rig.MemoryService = memoryService;
             return rig;
         }
 
@@ -553,6 +555,125 @@ namespace DriverScanTester.Tests
         }
 
         // ─────────────────────── route entry gates / resumption ───────────────────────
+
+        [Theory]
+        [InlineData("mana")]
+        [InlineData("death")]
+        [InlineData("stop")]
+        [InlineData("map")]
+        public async Task DeferredWeightDumpKeepsExpRunningAndTheNextRepotCheckRetries(string ending)
+        {
+            string pathFile = CreateCsvPathFile();
+            using var workflow = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var death = new CancellationTokenSource();
+            try
+            {
+                var profile = CotProfile(pathFile);
+                profile.LootPriority = true;
+                profile.MinHpPotions = 2;
+                profile.MinManaPotions = 2;
+                var memory = new FakeMemory
+                {
+                    Map = 36, Weight = 200, MaxWeight = 200,
+                    HpPotions = 5, ManaPotions = 5, RedPotions = 3, WhitePotions = 3
+                };
+                var rig = CreateRig(profile, memory, (m, _) => m.X++);
+                Assert.Equal("Selected", await ApplyStartupSelectionAsync(rig.Coordinator));
+                var coordinator = rig.Coordinator;
+                DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                var dump = new LootPriorityWeightDumpTests.RecordingWeightDumpService(
+                    rig.MemoryService, rig.Log.Add, () => now, (_, _) => Task.CompletedTask, key =>
+                    {
+                        switch (key)
+                        {
+                            case "Red": memory.RedPotions--; break;
+                            case "White": memory.WhitePotions--; break;
+                            case "Mana": memory.ManaPotions--; break;
+                            case "Hp": memory.HpPotions--; break;
+                        }
+                        memory.Weight = 100;
+                    });
+                typeof(BotWorkflowCoordinator).GetField("_weightDumpService", PrivateInstance)!.SetValue(coordinator, dump);
+                typeof(BotWorkflowCoordinator).GetField("_deathCts", PrivateInstance)!.SetValue(coordinator, death);
+                typeof(BotWorkflowCoordinator).GetField("_isRunning", PrivateInstance)!.SetValue(coordinator, true);
+                CancellationToken pathToken = default;
+                var pathResult = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                coordinator.ExpPathOverride = token =>
+                {
+                    pathToken = token;
+                    token.Register(() => pathResult.TrySetCanceled(token));
+                    return pathResult.Task;
+                };
+                coordinator.ExpRepotUtcNow = () => now;
+
+                int polls = 0;
+                Assert.True(rig.MemoryService.TryReserveAutoBuffInput(out _));
+                coordinator.ExpPollDelayOverride = token =>
+                {
+                    now = now.AddMilliseconds(BotConstants.Delays.ExpLoopRepotCheckIntervalMs);
+                    switch (++polls)
+                    {
+                        case 1:
+                            break;
+                        case 2:
+                            Assert.Contains(rig.Log, line => line.StartsWith("[WeightDump] Deferred"));
+                            Assert.DoesNotContain(rig.Log, line => line.Contains("Repot condition detected"));
+                            Assert.Empty(dump.Presses);
+                            Assert.False(pathToken.IsCancellationRequested);
+                            Assert.Equal(0, rig.TownTeleports);
+                            rig.MemoryService.ReleaseAutoBuffInput();
+                            break;
+                        case 3:
+                            Assert.Contains("Red", dump.Presses);
+                            Assert.Contains(rig.Log, line => line.Contains("Weight limit relieved"));
+                            Assert.False(pathToken.IsCancellationRequested);
+                            Assert.Equal(0, rig.TownTeleports);
+                            Assert.True(rig.MemoryService.TryReserveAutoBuffInput(out _));
+                            if (ending == "mana")
+                            {
+                                memory.ManaPotions = 2;
+                                memory.Weight = 200;
+                            }
+                            else if (ending == "death")
+                                coordinator.NotifyPlayerDeathDetected();
+                            else if (ending == "map")
+                            {
+                                memory.Map = 37;
+                                memory.X++;
+                                typeof(PathRunnerService).GetProperty(nameof(PathRunnerService.LastStopReason))!
+                                    .SetValue(rig.PathRunner, PathRunStopReason.MapTransition);
+                                pathResult.SetResult(false);
+                            }
+                            else
+                                workflow.Cancel();
+                            break;
+                        default:
+                            throw new InvalidOperationException("EXP failed to process the expected ending.");
+                    }
+                    token.ThrowIfCancellationRequested();
+                    return Task.CompletedTask;
+                };
+
+                var task = (Task<bool>)ExecuteExpLoopStepMethod.Invoke(
+                    coordinator, [profile.FlowSteps[3], workflow.Token])!;
+                Assert.Equal(ending == "mana", await task);
+                Assert.Equal(3, polls);
+                Assert.True(pathToken.IsCancellationRequested);
+                Assert.Equal(0, rig.TownTeleports);
+                Assert.Single(rig.Log, line => line.StartsWith("[WeightDump] Deferred"));
+                if (ending == "mana")
+                    Assert.Contains(rig.Log, line => line.Contains("Low mana potions"));
+                if (ending == "death")
+                    Assert.Contains(rig.Log, line => line.Contains("Confirmed death") && line.Contains("EXP work stopped"));
+                if (ending == "map")
+                    Assert.Contains(rig.Log, line => line.Contains("Confirmed unexpected map change") &&
+                        line.Contains("terminating the obsolete EXP route"));
+            }
+            finally
+            {
+                File.Delete(Path.Combine(SaveDirectory, pathFile));
+            }
+        }
 
         [Fact]
         public async Task CotStartupEntryBypassesTheEntranceCoordinatesAndReusesRouteResync()
@@ -1106,6 +1227,12 @@ namespace DriverScanTester.Tests
             public bool FailPointer;
             public bool FailMap;
             public bool FailPosition;
+            public short HpPotions;
+            public short ManaPotions;
+            public short RedPotions;
+            public short WhitePotions;
+            public short Weight;
+            public short MaxWeight;
 
             /// <summary>
             /// When enabled, every position read advances the simulated player one tile towards
@@ -1174,6 +1301,18 @@ namespace DriverScanTester.Tests
                             Copy(buffer, BitConverter.GetBytes(ReadY()), out bytesRead),
                         BotConstants.MemoryOffsets.IsInCity =>
                             Copy(buffer, BitConverter.GetBytes(InCity ? 1 : 0), out bytesRead),
+                        BotConstants.MemoryOffsets.InventorySlotHPCount =>
+                            Copy(buffer, BitConverter.GetBytes(HpPotions), out bytesRead),
+                        BotConstants.MemoryOffsets.ManaPotionsCount =>
+                            Copy(buffer, BitConverter.GetBytes(ManaPotions), out bytesRead),
+                        BotConstants.MemoryOffsets.RedPotionsCount =>
+                            Copy(buffer, BitConverter.GetBytes(RedPotions), out bytesRead),
+                        BotConstants.MemoryOffsets.WhitePotionsCount =>
+                            Copy(buffer, BitConverter.GetBytes(WhitePotions), out bytesRead),
+                        BotConstants.MemoryOffsets.CurrentWeight =>
+                            Copy(buffer, BitConverter.GetBytes(Weight), out bytesRead),
+                        BotConstants.MemoryOffsets.MaxWeight =>
+                            Copy(buffer, BitConverter.GetBytes(MaxWeight), out bytesRead),
                         _ => false
                     };
                 }

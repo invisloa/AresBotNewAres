@@ -55,9 +55,9 @@ namespace DriverScanTester.Tests
             var log = new List<string>();
             var service = new RecordingWeightDumpService(simulation, log.Add) { SwapBuffKeys = swapBuffKeys };
 
-            bool dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
+            var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
-            Assert.True(dumped);
+            Assert.Equal(WeightDumpResult.Consumed, dumped);
             // Buff potions first (both keys, 3 → 1), then mana 20 → 4, then HP 20 → 4.
             Assert.Equal(1, simulation.WhitePotions);
             Assert.Equal(1, simulation.RedPotions);
@@ -87,9 +87,9 @@ namespace DriverScanTester.Tests
             var log = new List<string>();
             var service = new RecordingWeightDumpService(simulation, log.Add);
 
-            bool dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
+            var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
-            Assert.False(dumped);
+            Assert.Equal(WeightDumpResult.NoPotionConsumed, dumped);
             Assert.Empty(service.Presses);
             Assert.Equal(50, simulation.HpPotions);
             Assert.Equal(50, simulation.ManaPotions);
@@ -115,9 +115,9 @@ namespace DriverScanTester.Tests
                 RedKeyConsumes = false
             };
 
-            bool dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
+            var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
-            Assert.True(dumped);
+            Assert.Equal(WeightDumpResult.Consumed, dumped);
             // Both buff keys are abandoned after the bounded stall count (3 presses each).
             Assert.Equal(3, service.Presses.Count(key => key == "Red"));
             Assert.Equal(3, service.Presses.Count(key => key == "White"));
@@ -167,9 +167,9 @@ namespace DriverScanTester.Tests
             var log = new List<string>();
             var service = new RecordingWeightDumpService(simulation, log.Add);
 
-            bool dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
+            var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
-            Assert.False(dumped);
+            Assert.Equal(WeightDumpResult.NoPotionConsumed, dumped);
             Assert.Empty(service.Presses);
             Assert.Contains(log, line => line.Contains("Player is in the city during the potion dump"));
         }
@@ -203,9 +203,9 @@ namespace DriverScanTester.Tests
             var log = new List<string>();
             var service = new RecordingWeightDumpService(simulation, log.Add);
 
-            bool dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
+            var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
-            Assert.False(dumped);
+            Assert.Equal(WeightDumpResult.NoPotionConsumed, dumped);
             Assert.Empty(service.Presses);
             Assert.Contains(log, line => line.Contains("Player death detected during the buff potion dump"));
         }
@@ -251,11 +251,42 @@ namespace DriverScanTester.Tests
                 currentWeight: weight, maxWeight: 1631,
                 whitePotions: 4, redPotions: 4);
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WeightDumpReleasesInputAfterAnExceptionOrCancellation(bool cancel)
+        {
+            var simulation = new SimulatedPotions { HpPotions = 5, ManaPotions = 5, WhitePotions = 2, RedPotions = 2 };
+            GameMemoryService memory = simulation.CreateMemory(_ => { });
+            DateTime pressTime = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            using var cts = new CancellationTokenSource();
+            var service = new RecordingWeightDumpService(memory, _ => { }, () => pressTime, (_, token) =>
+            {
+                if (!cancel)
+                    throw new InvalidOperationException("Injected wait failure.");
+
+                cts.Cancel();
+                return Task.FromCanceled(token);
+            }, _ => simulation.RedPotions--);
+
+            if (cancel)
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.TryDumpSurplusAsync(cts.Token));
+            else
+                await Assert.ThrowsAsync<InvalidOperationException>(() => service.TryDumpSurplusAsync(cts.Token));
+
+            Assert.Equal("Red", Assert.Single(service.Presses));
+            Assert.Equal(pressTime, memory.LastSpeedPotionInputAt);
+            Assert.True(memory.TryReserveAutoBuffInput(out _));
+            memory.ReleaseAutoBuffInput();
+            Assert.True(memory.TryReserveWeightDumpInput());
+            memory.ReleaseWeightDumpInput();
+        }
+
         /// <summary>
         /// Potion-count simulation backed by a real <see cref="GameMemoryService"/> read
         /// delegate, so the service reads exactly what the game memory would report.
         /// </summary>
-        private sealed class SimulatedPotions
+        internal sealed class SimulatedPotions
         {
             private const ulong ModuleBase = 0x100000;
             private const ulong PlayerBase = 0x200000;
@@ -322,9 +353,10 @@ namespace DriverScanTester.Tests
         /// Records drink keys and applies their simulated potion consumption.
         /// Buff keys can be mapped to either potion stack.
         /// </summary>
-        private sealed class RecordingWeightDumpService : LootPriorityWeightDumpService
+        internal sealed class RecordingWeightDumpService : LootPriorityWeightDumpService
         {
-            private readonly SimulatedPotions _simulation;
+            private readonly Func<DateTime> _clock;
+            private readonly Action<string> _consume;
 
             public List<string> Presses { get; } = new();
 
@@ -335,46 +367,67 @@ namespace DriverScanTester.Tests
             public bool RedKeyConsumes { get; init; } = true;
             public bool SwapBuffKeys { get; init; }
 
-            public RecordingWeightDumpService(SimulatedPotions simulation, Action<string> log)
-                : base(simulation.CreateMemory(log), log, (_, _) => Task.CompletedTask)
+            private sealed class TestClock
             {
-                _simulation = simulation;
+                public DateTime Now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+                public Task Delay(int milliseconds, CancellationToken token)
+                {
+                    token.ThrowIfCancellationRequested();
+                    Now = Now.AddMilliseconds(milliseconds);
+                    return Task.CompletedTask;
+                }
             }
 
-            protected override void PressHpPotion()
+            internal RecordingWeightDumpService(SimulatedPotions simulation, Action<string> log)
+                : this(simulation, log, new TestClock())
             {
-                Presses.Add("Hp");
-                if (_simulation.HpPotions > 0)
-                    _simulation.HpPotions--;
             }
 
-            protected override void PressManaPotion()
+            private RecordingWeightDumpService(SimulatedPotions simulation, Action<string> log, TestClock clock)
+                : base(simulation.CreateMemory(log), log, clock.Delay)
             {
-                Presses.Add("Mana");
-                if (_simulation.ManaPotions > 0)
-                    _simulation.ManaPotions--;
+                _clock = () => clock.Now;
+                _consume = key =>
+                {
+                    switch (key)
+                    {
+                        case "Hp" when simulation.HpPotions > 0:
+                            simulation.HpPotions--;
+                            break;
+                        case "Mana" when simulation.ManaPotions > 0:
+                            simulation.ManaPotions--;
+                            break;
+                        case "Red" when RedKeyConsumes:
+                        case "White" when WhiteKeyConsumes:
+                            bool white = (key == "White") != SwapBuffKeys;
+                            if (white && simulation.WhitePotions > 0)
+                                simulation.WhitePotions--;
+                            if (!white && simulation.RedPotions > 0)
+                                simulation.RedPotions--;
+                            break;
+                    }
+                };
             }
 
-            protected override void PressRedPotion()
+            internal RecordingWeightDumpService(GameMemoryService memory, Action<string> log, Func<DateTime> clock,
+                Func<int, CancellationToken, Task> delay, Action<string> consume)
+                : base(memory, log, delay)
             {
-                Presses.Add("Red");
-                if (RedKeyConsumes)
-                    DrinkBuffPotion(white: SwapBuffKeys);
+                _clock = clock;
+                _consume = consume;
             }
 
-            protected override void PressWhitePotion()
-            {
-                Presses.Add("White");
-                if (WhiteKeyConsumes)
-                    DrinkBuffPotion(white: !SwapBuffKeys);
-            }
+            protected override DateTime UtcNow => _clock();
+            protected override void PressHpPotion() => Press("Hp");
+            protected override void PressManaPotion() => Press("Mana");
+            protected override void PressRedPotion() => Press("Red");
+            protected override void PressWhitePotion() => Press("White");
 
-            private void DrinkBuffPotion(bool white)
+            private void Press(string key)
             {
-                if (white && _simulation.WhitePotions > 0)
-                    _simulation.WhitePotions--;
-                if (!white && _simulation.RedPotions > 0)
-                    _simulation.RedPotions--;
+                Presses.Add(key);
+                _consume(key);
             }
         }
     }

@@ -482,18 +482,6 @@ namespace DriverScanTester.Tests
         private static void RunMandatoryService(LootSystem loot, bool mobSelected = false)
             => InvokePrivate(loot, "ServiceMandatoryLootRequest", mobSelected);
 
-        /// <summary>
-        /// Simulates the post-kill SOD/SOP pass finishing without a collected drop. The pink
-        /// request must be consumed before the close-mob TAB search (which decides whether
-        /// normal items may be looted) can start.
-        /// </summary>
-        private static void FinishPostKillSodSopPassWithNoDrop(LootSystem loot)
-        {
-            Assert.True(loot.IsPinkScanPendingOrActive);
-            InvokePrivate(loot, "CancelPinkScanWork", "test: SOD/SOP pass finished with no drop");
-            Assert.False(loot.IsPinkScanPendingOrActive);
-        }
-
         private static void CompleteMandatory(
             LootSystem loot, long requestId, LootScanPassOutcome outcome)
             => InvokePrivate(loot, "CompleteMandatoryLootRequest", requestId, outcome);
@@ -556,20 +544,26 @@ namespace DriverScanTester.Tests
             Assert.False(BotConstants.Loot.SpacebarLootEnabledDefault);
         }
 
-        [Fact]
-        public void DisabledSpacebarLootNeverStartsTheScanSpamTask()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void MandatoryLootStartsWithTheSharedScanEvenWhenSpacebarIsEnabled(bool spacebarEnabled)
         {
             bool original = LootRuntimeSettings.SpacebarLootEnabled;
             try
             {
-                LootRuntimeSettings.SpacebarLootEnabled = false;
+                LootRuntimeSettings.SpacebarLootEnabled = spacebarEnabled;
                 using var loot = CreateLoot(_ => { });
+                loot.MoveAndAttackAndLootMode = true;
+                long requestId = loot.BeginMandatoryLootRequest(LootBarrierReason.PostKill);
+                loot.NotifyNavigationHeld(requestId);
 
-                InvokePrivate(loot, "StartScanSpacebarSpam");
+                RunMandatoryService(loot);
 
-                var field = typeof(LootSystem).GetField("_scanSpacebarCts", PrivateInstance);
-                Assert.NotNull(field);
-                Assert.Null(field!.GetValue(loot));
+                Assert.True(loot.IsScanActive);
+                Assert.False(loot.IsPinkScanPendingOrActive);
+                Assert.True(loot.TryGetMandatoryLootRequestStatus(requestId, out var status));
+                Assert.Equal(LootRequestState.Running, status.State);
             }
             finally
             {
@@ -1004,7 +998,7 @@ namespace DriverScanTester.Tests
         // ── Test 11 — other movement modes ──────────────────────────────────────
 
         [Fact]
-        public void SeparatePinkScanRequestsAreIgnoredOutsidePinkOnlyMode()
+        public void SodSopOnlyPickupRequestsAreIgnoredOutsideMoveAndAttack()
         {
             using var loot = CreateLoot(_ => { });
 
@@ -1019,22 +1013,11 @@ namespace DriverScanTester.Tests
             loot.PinkLootOnlyMode = false;
             Assert.False(loot.IsPinkScanPendingOrActive);
 
-            // MoveAndAttackAndLoot runs the same SOD/SOP pass first after every kill: those
-            // drops are collected even when mobs are around.
             using var lootWithNormalLoot = CreateLoot(_ => { });
             lootWithNormalLoot.MoveAndAttackAndLootMode = true;
             lootWithNormalLoot.RequestPinkScan();
-            Assert.True(lootWithNormalLoot.IsPinkScanPendingOrActive);
-            Assert.False(lootWithNormalLoot.IsLootCycleActive);
-
-            // The host pushes the per-waypoint flags on every loot tick; that push must not
-            // cancel the MoveAndAttackAndLoot post-kill SOD/SOP request.
-            lootWithNormalLoot.PinkLootOnlyMode = false;
-            Assert.True(lootWithNormalLoot.IsPinkScanPendingOrActive);
-
-            // Leaving the waypoint mode cancels the outstanding pink work.
-            lootWithNormalLoot.MoveAndAttackAndLootMode = false;
             Assert.False(lootWithNormalLoot.IsPinkScanPendingOrActive);
+            Assert.False(lootWithNormalLoot.IsLootCycleActive);
         }
 
         [Fact]
@@ -1228,7 +1211,7 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task MonsterFoundAfterPinkScanCannotStartOldLootBeforeNextKillResetsRequest()
+        public async Task NearbyMonsterDefersCombinedLootUntilNextKillResetsRequest()
         {
             bool groupingWasEnabled = MobGroupingRuntimeSettings.Enabled;
             try
@@ -1242,7 +1225,6 @@ namespace DriverScanTester.Tests
                 await scenario.Movement.Update(CancellationToken.None);
                 long firstId = scenario.Movement.LootBarrier.RequestId;
                 RunMandatoryService(scenario.Loot);
-                FinishPostKillSodSopPassWithNoDrop(scenario.Loot);
                 await scenario.Movement.Update(CancellationToken.None);
                 scenario.Movement.OnTargetCycle = () => scenario.Memory.TargetId = 16386;
                 await InvokePrivateBoolAsync(scenario.Movement,
@@ -1265,7 +1247,7 @@ namespace DriverScanTester.Tests
                 Assert.True(scenario.Loot.TryGetMandatoryLootRequestStatus(firstId, out LootRequestStatus old));
                 Assert.Equal(LootRequestState.Cancelled, old.State);
                 Assert.True(scenario.Movement.IsPostKillCloseMobCheckPending);
-                Assert.True(scenario.Loot.IsPinkScanPendingOrActive);
+                Assert.False(scenario.Loot.IsPinkScanPendingOrActive);
             }
             finally
             {
@@ -1289,9 +1271,8 @@ namespace DriverScanTester.Tests
                 scenario.Memory.X = 0;
                 await scenario.Movement.Update(CancellationToken.None);
                 Assert.True(scenario.Movement.IsPostKillCloseMobCheckPending);
-                Assert.True(scenario.Loot.IsPinkScanPendingOrActive);
+                Assert.False(scenario.Loot.IsPinkScanPendingOrActive);
 
-                FinishPostKillSodSopPassWithNoDrop(scenario.Loot);
 
                 // 2. The player is now outside the waypoint's attack-disengage boundary (AtkDis 60),
                 // so the CombatGate disabled the attack until the waypoint is reached. A TAB target
@@ -1317,7 +1298,7 @@ namespace DriverScanTester.Tests
                 Assert.False(scenario.Movement.IsPostKillCloseMobCheckPending);
                 Assert.Equal(0, scenario.Movement.TargetCyclePresses);
                 Assert.Equal(0, scenario.Log.Count(line => line.Contains(
-                    "SOD/SOP pass finished — checking for nearby mobs", StringComparison.Ordinal)));
+                    "Post-kill target released — checking for nearby mobs", StringComparison.Ordinal)));
             }
             finally
             {
@@ -1326,7 +1307,7 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task PostKillNormalLootStartsOnlyAfterCloseMobSearchFindsNoMob()
+        public async Task PostKillCombinedLootStartsOnlyAfterCloseMobSearchFindsNoMob()
         {
             bool groupingWasEnabled = MobGroupingRuntimeSettings.Enabled;
             try
@@ -1340,7 +1321,7 @@ namespace DriverScanTester.Tests
                 await scenario.Movement.Update(CancellationToken.None);
 
                 Assert.True(scenario.Loot.TryGetActiveMandatoryLootRequest(out long requestId, out _));
-                Assert.True(scenario.Loot.IsPinkScanPendingOrActive);
+                Assert.False(scenario.Loot.IsPinkScanPendingOrActive);
                 Assert.True(scenario.Movement.IsPostKillCloseMobCheckPending);
 
                 // Normal items are never serviced while the mob check is outstanding.
@@ -1348,7 +1329,6 @@ namespace DriverScanTester.Tests
                 Assert.True(scenario.Loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus withheld));
                 Assert.Equal(LootRequestState.Deferred, withheld.State);
 
-                FinishPostKillSodSopPassWithNoDrop(scenario.Loot);
                 await scenario.Movement.Update(CancellationToken.None);
                 Assert.Equal("VeryLowSearch", typeof(MovementSystem)
                     .GetField("_combatRetargetCameraStage", PrivateInstance)!.GetValue(scenario.Movement)!.ToString());
@@ -1681,7 +1661,7 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task FullPostKillFlowIsTargetReleaseSodSop16880TabThenAuthorizedAttack()
+        public async Task FullPostKillFlowReleasesTargetBeforeTabAndDefersCombinedLootForNearbyMob()
         {
             bool groupingWasEnabled = MobGroupingRuntimeSettings.Enabled;
             try
@@ -1702,24 +1682,13 @@ namespace DriverScanTester.Tests
                 Assert.Equal(0, scenario.Movement.SkillThreeDowns);
                 Assert.Contains(scenario.Log, line => line.Contains("[PostKillTarget] Request=", StringComparison.Ordinal));
 
-                // Post-kill order: the SOD/SOP pink scan is requested first — it is
-                // collected even while mobs are around.
-                Assert.True(scenario.Loot.IsPinkScanPendingOrActive);
+                Assert.False(scenario.Loot.IsPinkScanPendingOrActive);
 
-                await scenario.Movement.Update(CancellationToken.None);
-                Assert.Equal(0, scenario.Movement.TargetCyclePresses);
-                Assert.Equal(0, scenario.Movement.SkillThreeDowns);
-
-                // The normal item cycle is withheld while the SOD/SOP pass is outstanding:
-                // servicing the mandatory request may not start area loot or a normal scan.
+                // The existing close-mob gate defers the single prioritized scan.
                 RunMandatoryService(scenario.Loot);
                 Assert.True(scenario.Loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus withheld));
                 Assert.Equal(LootRequestState.Deferred, withheld.State);
                 Assert.True(scenario.Movement.IsLootNavigationBlocked);
-
-                // No SOD/SOP dropped → the close-mob TAB search runs next, before any
-                // normal item loot.
-                FinishPostKillSodSopPassWithNoDrop(scenario.Loot);
 
                 await scenario.Movement.Update(CancellationToken.None);
                 Assert.Equal(0, scenario.Memory.TargetId);
@@ -1752,12 +1721,8 @@ namespace DriverScanTester.Tests
                 int tab = scenario.Movement.InputOrder.IndexOf("TAB");
                 int attack = scenario.Movement.InputOrder.IndexOf("Skill3Down");
                 Assert.True(clickUp < tab && tab < attack);
-                Assert.True(scenario.Log.FindIndex(line => line.Contains("SOD/SOP scan requested", StringComparison.Ordinal)) <
-                            scenario.Log.FindIndex(line => line.Contains("TAB sent stage=VeryLow", StringComparison.Ordinal)),
-                    "the SOD/SOP pass must be requested before the close-mob TAB check");
+                Assert.DoesNotContain(scenario.Log, line => line.Contains("SOD/SOP scan requested", StringComparison.Ordinal));
 
-                // The normal-loot obligation survived the whole sequence: the nearby mob is
-                // fought first instead of looting the normal items.
                 Assert.True(scenario.Loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus afterMob));
                 Assert.Equal(LootRequestState.Deferred, afterMob.State);
                 Assert.True(scenario.Movement.IsLootNavigationBlocked);
@@ -1804,14 +1769,10 @@ namespace DriverScanTester.Tests
                 Assert.Equal(0, scenario.Movement.TargetCyclePresses);
                 Assert.Equal(0, scenario.Movement.ForwardKeyDowns);
 
-                // SOD/SOP found nothing → the close-mob TAB check runs while the normal
-                // items stay withheld, so standby still must not walk back.
-                // The loot task services the obligation every tick in production; do the same
-                // here so the gate can keep it Deferred instead of Pending.
+                // Service the request so the close-mob gate can hold it Deferred.
                 RunMandatoryService(scenario.Loot);
                 Assert.True(scenario.Loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus withheld));
                 Assert.Equal(LootRequestState.Deferred, withheld.State);
-                FinishPostKillSodSopPassWithNoDrop(scenario.Loot);
 
                 await scenario.Movement.Update(CancellationToken.None);
                 Assert.True(scenario.Movement.IsLootNavigationBlocked);
