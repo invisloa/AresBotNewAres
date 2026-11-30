@@ -278,7 +278,7 @@ namespace DriverScanTester.Services
                         return false;
                     }
 
-                    controller.ConfirmLearning(playerClass, buff, value, confirmation);
+                    controller.ConfirmLearning(buff, value, confirmation);
                     return true;
                 }
             }

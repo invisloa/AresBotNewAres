@@ -8,24 +8,20 @@ namespace DriverScanTester.Services
     /// <summary>Owns calibration and retry state for the lifetime of one profile workflow.</summary>
     public sealed class AutoBuffController
     {
-        private readonly string _profilePath;
-        private readonly BuffCalibrationStore _store;
         private readonly Action<string> _log;
         private readonly Dictionary<PlayerClass, ClassState> _classes = new();
 
-        internal static AutoBuffController? Create(BotProfile profile, Action<string> log, BuffCalibrationStore? store = null)
+        internal static AutoBuffController? Create(BotProfile profile, Action<string> log)
         {
             if (profile.SavedProfilePath == null || profile.AutoBuffByClass == null)
                 return null;
 
-            var controller = new AutoBuffController(profile, store ?? new BuffCalibrationStore(), log);
+            var controller = new AutoBuffController(profile, log);
             return controller._classes.Count != 0 ? controller : null;
         }
 
-        private AutoBuffController(BotProfile profile, BuffCalibrationStore store, Action<string> log)
+        private AutoBuffController(BotProfile profile, Action<string> log)
         {
-            _profilePath = profile.SavedProfilePath!;
-            _store = store;
             _log = log;
 
             foreach (var (playerClass, settings) in profile.AutoBuffByClass)
@@ -50,12 +46,13 @@ namespace DriverScanTester.Services
                 }
 
                 var buffs = settings.Buffs.Select(buff => new BuffState(
-                    buff.Id, buff.Name, buff.Enabled, buff.VirtualKey,
-                    _store.Load(_profilePath, playerClass, buff.Id, buff.VirtualKey))).ToArray();
+                    buff.Id, buff.Name, buff.Enabled, buff.VirtualKey)).ToArray();
                 _classes.Add(playerClass, new ClassState(buffs));
-                _log($"[AutoBuff] Profile={profile.Name} Class={playerClass} Configured={active.Length} Learned={buffs.Count(buff => buff.Enabled && buff.Value.HasValue)}");
+                _log($"[AutoBuff] Profile={profile.Name} Class={playerClass} Configured={active.Length}");
             }
         }
+
+        internal IReadOnlyList<BuffState> GetBuffs(PlayerClass playerClass) => _classes[playerClass].Buffs;
 
         internal bool IsConfigured(PlayerClass playerClass) => _classes.ContainsKey(playerClass);
 
@@ -134,17 +131,17 @@ namespace DriverScanTester.Services
             value = 0;
             short[] added = after.Values.Except(before.Values).ToArray();
             if (added.Length == 0)
-                return FailLearning(buff, "no new value detected. Start first calibration while this buff is inactive");
+                return FailLearning(buff, "no new value detected. Start the bot while this buff is inactive");
             if (added.Length > 1)
                 return FailLearning(buff, $"multiple new values detected [{string.Join(",", added)}]");
-            if (_classes[playerClass].Buffs.Any(other => other != buff && other.Value == added[0]))
+            if (GetBuffs(playerClass).Any(other => other != buff && other.Value == added[0]))
                 return FailLearning(buff, $"value {added[0]} is already assigned to another buff");
 
             value = added[0];
             return true;
         }
 
-        internal void ConfirmLearning(PlayerClass playerClass, BuffState buff, short value, Snapshot confirmation)
+        internal void ConfirmLearning(BuffState buff, short value, Snapshot confirmation)
         {
             if (!confirmation.Values.Contains(value))
             {
@@ -152,14 +149,8 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            if (!_store.TrySave(_profilePath, playerClass, buff.Id, buff.Key, value, out string? error))
-            {
-                FailLearning(buff, $"calibration could not be saved ({error})");
-                return;
-            }
-
             buff.Value = value;
-            _log($"[AutoBuff] Learned {buff.Description} value={value}. Calibration saved.");
+            _log($"[AutoBuff] Learned {buff.Description} value={value}. Learned for this run.");
         }
 
         internal void VerifyRebuff(BuffState buff, Snapshot after, DateTime now)
@@ -215,12 +206,12 @@ namespace DriverScanTester.Services
                 memory.TryGetBuffSlotValues(out var slots) ? new Snapshot(slots) : null;
         }
 
-        internal sealed class BuffState(Guid id, string name, bool enabled, int key, short? value)
+        internal sealed class BuffState(Guid id, string name, bool enabled, int key)
         {
             internal Guid Id { get; } = id;
             internal bool Enabled { get; } = enabled;
             internal int Key { get; } = key;
-            internal short? Value { get; set; } = value;
+            internal short? Value { get; set; }
             internal string Description { get; } = $"'{name}' key={GameInput.FormatVirtualKey(key)}";
             internal bool LearningAttempted { get; set; }
             internal bool MissingReported { get; set; }

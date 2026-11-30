@@ -39,6 +39,21 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void FineFallbackCoversGapsBetweenCoarseScanPoints()
+        {
+            var betweenCoarsePoints = (ClientWidth / 2 + Step / 2, ClientHeight / 2);
+            var coarse = ItemSellerService.EnumerateSellerScanPoints(ClientWidth, ClientHeight);
+            var fine = ItemSellerService.EnumerateSellerScanPoints(
+                ClientWidth, ClientHeight, ItemSellerService.FineNpcScanStepPx).ToArray();
+
+            Assert.DoesNotContain(betweenCoarsePoints, coarse);
+            Assert.Contains(betweenCoarsePoints, fine);
+            Assert.All(fine, point =>
+                Assert.True(ItemSellerService.IsSellerScanPointWithinSafeArea(
+                    point.Item1, point.Item2, ClientWidth, ClientHeight)));
+        }
+
+        [Fact]
         public void ScanPatternStartsAtTheClientCenterAndExpandsOutwards()
         {
             var points = ItemSellerService

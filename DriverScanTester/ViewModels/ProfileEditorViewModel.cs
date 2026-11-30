@@ -26,7 +26,6 @@ namespace DriverScanTester.ViewModels
 
         private readonly Action<string> _log;
         private readonly BotProfileLoader _profileLoader;
-        private readonly BuffCalibrationStore _buffCalibrations;
 
         /// <summary>
         /// Reads the current in-game player state for the "capture start position"
@@ -46,16 +45,7 @@ namespace DriverScanTester.ViewModels
             Action<string>? log = null,
             Func<(float X, float Y, int Map, bool Success)>? capturePosition = null,
             Func<bool>? isGameAttached = null)
-            : this(new BuffCalibrationStore(), log, capturePosition, isGameAttached)
         {
-        }
-
-        internal ProfileEditorViewModel(BuffCalibrationStore buffCalibrations,
-            Action<string>? log = null,
-            Func<(float X, float Y, int Map, bool Success)>? capturePosition = null,
-            Func<bool>? isGameAttached = null)
-        {
-            _buffCalibrations = buffCalibrations;
             _log = log ?? (_ => { });
             _capturePosition = capturePosition;
             _isGameAttached = isGameAttached;
@@ -208,7 +198,6 @@ namespace DriverScanTester.ViewModels
 
                 CurrentProfile.Name = value;
                 OnPropertyChanged();
-                RefreshAutoBuffStatuses();
             }
         }
 
@@ -338,7 +327,7 @@ namespace DriverScanTester.ViewModels
             var playerClass = SelectedAutoBuffClass;
             var profile = CurrentProfile!;
             var settings = profile.GetAutoBuffSettings(playerClass);
-            var row = new AutoBuffEntryViewModel(buff, () => ReadBuffCalibration(playerClass, buff),
+            var row = new AutoBuffEntryViewModel(buff,
                 key => BotProfileLoader.IsAutoBuffKeyAvailable(profile, playerClass, key), removed =>
             {
                 settings.Buffs.Remove(buff);
@@ -352,28 +341,6 @@ namespace DriverScanTester.ViewModels
                     RefreshAutoBuffKeyStatus();
             };
             AutoBuffs.Add(row);
-        }
-
-        private short? ReadBuffCalibration(PlayerClass playerClass, AutoBuffEntry buff)
-        {
-            string? savedPath = CurrentProfile?.SavedProfilePath;
-            if (savedPath == null || string.IsNullOrWhiteSpace(ProfileName))
-                return null;
-
-            try
-            {
-                if (string.Equals(savedPath, BotProfileLoader.GetProfilePath(ProfileName.Trim()), StringComparison.OrdinalIgnoreCase))
-                    return _buffCalibrations.Load(savedPath, playerClass, buff.Id, buff.VirtualKey);
-            }
-            catch (ArgumentException) { }
-
-            return null;
-        }
-
-        internal void RefreshAutoBuffStatuses()
-        {
-            foreach (var buff in AutoBuffs)
-                buff.RefreshCalibration();
         }
 
         public IReadOnlyList<KeyValuePair<PlayerClass, string>> RepotClassOptions { get; } =
@@ -967,7 +934,6 @@ namespace DriverScanTester.ViewModels
             // 7. Success: refresh the profile list (preserves editor state) and report success
             // using the captured name.
             RefreshProfiles();
-            RefreshAutoBuffStatuses();
             StatusText = $"Saved profile '{savedName}'.";
         }
 
@@ -1384,18 +1350,14 @@ namespace DriverScanTester.ViewModels
     public sealed class AutoBuffEntryViewModel : BaseViewModel
     {
         private readonly AutoBuffEntry _entry;
-        private readonly Func<short?> _readCalibration;
         private readonly Func<int, bool> _isKeyAvailable;
 
-        internal AutoBuffEntryViewModel(AutoBuffEntry entry, Func<short?> readCalibration,
+        internal AutoBuffEntryViewModel(AutoBuffEntry entry,
             Func<int, bool> isKeyAvailable, Action<AutoBuffEntryViewModel> remove)
         {
             _entry = entry;
-            _readCalibration = readCalibration;
             _isKeyAvailable = isKeyAvailable;
-            ResetLearningCommand = new RelayCommand(_ => ResetLearning());
             RemoveCommand = new RelayCommand(_ => remove(this));
-            RefreshCalibration();
         }
 
         public string Name
@@ -1419,14 +1381,13 @@ namespace DriverScanTester.ViewModels
                     return;
 
                 _entry.VirtualKey = value;
-                ResetLearning();
                 OnPropertyChanged();
                 RefreshKeySelection();
             }
         }
 
         // WPF clears its selection when a refreshed list no longer contains the saved key.
-        // Keep the saved key and its calibration until the user chooses an available one.
+        // Keep the saved key until the user chooses an available one.
         public int? SelectedKey
         {
             get => _isKeyAvailable(VirtualKey) ? VirtualKey : null;
@@ -1445,25 +1406,7 @@ namespace DriverScanTester.ViewModels
             OnPropertyChanged(nameof(UnavailableKey));
         }
 
-        private short? _learnedValue;
-        public string CalibrationStatus => _learnedValue.HasValue ? "Learned" : "Not learned";
-        public string CalibrationDetail => _learnedValue is short value ? $"Memory value {value}" : "Use the buff while inactive to learn its value.";
-
-        public ICommand ResetLearningCommand { get; }
         public ICommand RemoveCommand { get; }
-
-        private void ResetLearning()
-        {
-            _entry.Id = Guid.NewGuid();
-            RefreshCalibration();
-        }
-
-        internal void RefreshCalibration()
-        {
-            _learnedValue = _readCalibration();
-            OnPropertyChanged(nameof(CalibrationStatus));
-            OnPropertyChanged(nameof(CalibrationDetail));
-        }
     }
 
     /// <summary>

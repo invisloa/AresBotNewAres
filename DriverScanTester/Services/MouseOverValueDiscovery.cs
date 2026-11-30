@@ -164,7 +164,8 @@ namespace DriverScanTester.Services
         /// away and back, which costs time). Return true when a hover change was observed or
         /// cannot be checked, false only when it was contradicted.
         /// </param>
-        public MouseOverCandidateDecision Evaluate(in MouseOverValueSample sample, Func<bool> hoverChangeProbe)
+        public MouseOverCandidateDecision Evaluate(in MouseOverValueSample sample, Func<bool> hoverChangeProbe,
+            bool allowActiveValue = false)
         {
             if (!sample.ReadSucceeded)
                 return MouseOverCandidateDecision.ReadFailed;
@@ -177,7 +178,7 @@ namespace DriverScanTester.Services
 
             _observationCounts[sample.Value] = ObservationCount(sample.Value) + 1;
 
-            if (sample.Value == ActiveValue)
+            if (!allowActiveValue && sample.Value == ActiveValue)
                 return MouseOverCandidateDecision.MatchesActiveValue;
 
             if (_rejectedValues.Contains(sample.Value))

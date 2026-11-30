@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using DriverScanTester.Models;
@@ -286,6 +287,7 @@ namespace DriverScanTester.Services
         private void SellInventoryPasses()
         {
             int noProgressPasses = 0;
+            var progress = new InventorySellProgress();
 
             while (_memory.IsShopOpen())
             {
@@ -304,6 +306,8 @@ namespace DriverScanTester.Services
                 LogAllItemsForSale(itemsToOperate, "INVENTORY");
 
                 int currentOpenedTab = -1;
+                bool canLearn = _memory.TryGetInventorySnapshot(out var before);
+                var confirmedSlots = new List<int>(countBefore);
 
                 foreach (int item in itemsToOperate)
                 {
@@ -328,13 +332,19 @@ namespace DriverScanTester.Services
                         Thread.Sleep(180);
                     }
 
-                    SellInventorySlotByMouse(item, target);
+                    canLearn &= IsGameWindowForeground();
+                    if (SellInventorySlotByMouse(item, target))
+                        confirmedSlots.Add(target.MemorySlot);
                     Thread.Sleep(80);
                 }
 
                 Thread.Sleep(200);
 
-                int countAfter = ItemsForSaleListGenerate().Count;
+                if (!_memory.IsShopOpen())
+                    break;
+
+                var remaining = ItemsForSaleListGenerate();
+                int countAfter = remaining.Count;
 
                 if (countAfter == 0)
                 {
@@ -342,7 +352,12 @@ namespace DriverScanTester.Services
                     break;
                 }
 
-                if (countAfter < countBefore)
+                bool validPass = _memory.TryGetInventorySnapshot(out var afterSnapshot) &&
+                    canLearn && IsGameWindowForeground();
+                bool sold = progress.RecordPass(validPass ? before : null,
+                    validPass ? afterSnapshot : null, confirmedSlots, countBefore);
+
+                if (countAfter < countBefore || sold)
                 {
                     _log($"ItemSeller: Sell pass made progress. Before={countBefore}, After={countAfter}. Starting next pass.");
                     noProgressPasses = 0;
@@ -350,10 +365,19 @@ namespace DriverScanTester.Services
                 }
 
                 noProgressPasses++;
-                _log($"ItemSeller: No sell progress in full pass. Before={countBefore}, After={countAfter}, PassTries={noProgressPasses}/5");
+                _log($"ItemSeller: No sell progress in full pass. Before={countBefore}, After={countAfter}, PassTries={noProgressPasses}/{InventorySellProgress.PassLimit}");
 
-                if (noProgressPasses >= 5)
+                if (noProgressPasses >= InventorySellProgress.PassLimit)
                 {
+                    int[] stalledTypes = progress.GetStalledTypes(remaining.Select(RealInventorySlotToMemorySlot));
+                    if (stalledTypes.Length > 0)
+                    {
+                        SellIgnoreList.Shared.Add(stalledTypes, _log);
+                        _log($"ItemSeller: Added item type(s) {string.Join(", ", stalledTypes)} to the sell ignore list after repeated failed sales.");
+                        noProgressPasses = 0;
+                        continue;
+                    }
+
                     _log("ItemSeller: Too many full sell passes with no progress. Throwing.");
                     throw new InvalidOperationException("Sell routine stuck — no items sold after 5 full passes.");
                 }
@@ -493,7 +517,7 @@ namespace DriverScanTester.Services
             return MapRealInventorySlotToTarget(realSlot).MemorySlot;
         }
 
-        private void SellInventorySlotByMouse(int realSlot, InventorySlotTarget target)
+        private bool SellInventorySlotByMouse(int realSlot, InventorySlotTarget target)
         {
             // GATE: never click a predefined shop position on a closed shop — the click
             // would land in the game world and move the character instead of selling.
@@ -502,7 +526,7 @@ namespace DriverScanTester.Services
             if (target.MousePositionIndex < 0 || target.MousePositionIndex >= RepotMousePositions.itemSellPositions.Length)
             {
                 _log($"ItemSeller: Invalid mousePositionIndex {target.MousePositionIndex} for realSlot {realSlot}. Skipping.");
-                return;
+                return false;
             }
 
             var pos = RepotMousePositions.itemSellPositions[target.MousePositionIndex];
@@ -519,7 +543,7 @@ namespace DriverScanTester.Services
             EnsureShopOpenForClick($"sell click for inventory slot {realSlot}");
 
             MouseOperations.MoveAndRightClickAbsolute(screenX, screenY);
-            MouseConfirmSelling();
+            return ConfirmSelling();
         }
 
         /// <summary>
@@ -668,7 +692,7 @@ namespace DriverScanTester.Services
                 if (itemType == safeItem)
                     return true;
             }
-            return false;
+            return SellIgnoreList.Shared.Contains(itemType);
         }
 
         private bool IsEventSnowmanItem(int itemType)
@@ -1193,12 +1217,15 @@ namespace DriverScanTester.Services
         //  MOUSE OPERATIONS
         // ════════════════════════════════════════════════════════════════
 
-        public void MouseConfirmSelling()
+        public void MouseConfirmSelling() => ConfirmSelling();
+
+        private bool ConfirmSelling()
         {
             _log("ItemSeller: Checking if sell window is open.");
             Thread.Sleep(50);
 
-            if (_memory.IsSellConfirmWindowOpen())
+            bool confirmed = _memory.IsSellConfirmWindowOpen();
+            if (confirmed)
             {
                 LeftClickOnConfirmSell("normal item sell");
             }
@@ -1211,7 +1238,10 @@ namespace DriverScanTester.Services
                 Thread.Sleep(10);
                 LeftClickOnConfirmSell("high value item click once more");
                 Thread.Sleep(50);
+                confirmed = true;
             }
+
+            return confirmed;
         }
 
         private void LeftClickOnConfirmSell(string debugMessage)
@@ -1337,20 +1367,16 @@ namespace DriverScanTester.Services
         /// 1 / step², so this grid visits about 1/10 of the former points per sweep
         /// (~2451 → ~247 on a 1024x768 client) and both scan stages finish roughly 10x faster.
         ///
-        /// TRADE-OFF (requested): a 54 px grid can step OVER a small NPC hover zone. The
-        /// previous 17 px grid was chosen so the hover zone could not slip between points;
-        /// if the seller/NPC stops being detected, restore a smaller step here (17 px was
-        /// the dense value). This single constant drives the fast scan AND the slow
-        /// discovery scan, so both stages always use the same grid.
+        /// The fast and slow scans start with the same coarse grid.
+        /// The fine fallback samples the points between them.
         /// </summary>
         internal const int SellerScanStepPx = 54;
+        internal const int FineNpcScanStepPx = SellerScanStepPx / 2;
 
         /// <summary>Number of full game-window scans attempted before giving up.</summary>
         private const int SellerMaxFullScans = 5;
 
-        /// <summary>Per-point wait after moving the mouse (ms). 4 ms per point — a
-        /// slightly longer tick for the game to update the mouseover read while the
-        /// scan stays fast. If the NPC is ever missed, raise this value.</summary>
+        /// <summary>Initial per-point wait. Each unsuccessful fast sweep adds another interval.</summary>
         private const int SellerScanPointDelayMs = 4;
 
         /// <summary>
@@ -1381,10 +1407,13 @@ namespace DriverScanTester.Services
         // validates each one with a real right-click + NPC-dialogue check.
 
         /// <summary>Settle time after the cursor arrives at a slow-scan point (ms). At least one game frame.</summary>
-        private const int NpcDiscoveryPointSettleMs = 16;
+        private const int NpcDiscoveryPointSettleMs = 35;
 
         /// <summary>Gap between the two reads that must agree before a sample counts (ms).</summary>
-        private const int NpcDiscoveryConfirmSampleMs = 8;
+        private const int NpcDiscoveryConfirmSampleMs = 12;
+        private const int FineNpcScanPointSettleMs = 70;
+        private const int FineNpcScanConfirmSampleMs = 16;
+        private const int FineNpcScanTimeoutMs = 150_000;
 
         /// <summary>
         /// Hard upper bound for one slow discovery run (ms). The center-outward spiral reaches
@@ -1502,15 +1531,15 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Takes one STABLE mouseover sample: two reads of S_IsSellerPointed separated by
-        /// <see cref="NpcDiscoveryConfirmSampleMs"/> must both succeed and agree. A failed read
+        /// the confirmation interval must both succeed and agree. A failed read
         /// is never treated as "nothing under the cursor" (0), and a value that is still
         /// settling after the cursor move is never treated as a candidate.
         /// The NPC-highlight flag is captured for diagnostics only.
         /// </summary>
-        private MouseOverValueSample ReadStableMouseOverSample()
+        private MouseOverValueSample ReadStableMouseOverSample(int confirmSampleMs)
         {
             bool firstReadSucceeded = _memory.TryReadIsSellerPointed(out int firstValue);
-            Thread.Sleep(NpcDiscoveryConfirmSampleMs);
+            Thread.Sleep(confirmSampleMs);
             bool confirmReadSucceeded = _memory.TryReadIsSellerPointed(out int confirmValue);
             bool npcHighlighted = _memory.TryReadIsNpcMousePointed(out bool highlighted) && highlighted;
 
@@ -1521,14 +1550,14 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// STAGE 1 (fast) + optional STAGE 2 (slow discovery / automatic calibration).
+        /// Fast scan with optional slow and fine discovery fallbacks.
         ///
         /// Stage 1 sweeps the mouse from the center of the game window outward in a square
         /// spiral looking for exactly <see cref="SellerPointedValue"/>, right-clicks the match
         /// and verifies the shop window. When it fails and calibration is allowed,
-        /// <see cref="TryDiscoverNpcMouseOverValue"/> sweeps the SAME points slowly, looking
-        /// for a stable NEW value that follows the cursor, and validates it with a real
-        /// right-click + NPC-dialogue check before saving it.
+        /// <see cref="TryDiscoverNpcMouseOverValue"/> first sweeps the same points slowly.
+        /// A miss triggers a finer grid with a longer settle interval. Both discovery scans
+        /// verify the NPC dialogue before accepting a stable hover value.
         ///
         /// Before each full fast scan starts, the foreground window is checked: when the game
         /// window is no longer the selected window (the user switched away, e.g. to read the
@@ -1591,17 +1620,18 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Stage 2 entry point: logs why the slow scan starts, runs it and reports the result.
+        /// Runs the slow scan and retries with a finer grid after a miss or timeout.
         /// A confirmed calibration returns true so the caller continues the original NPC
         /// workflow — the validating right-click already opened the dialog/shop it needs, so
         /// the NPC is never clicked a second time.
         /// </summary>
         private bool TryRunNpcCalibration(bool clickShopOption, int? stableCameraAngleBits)
         {
-            _log($"[NPC Scan] Normal scan finished without a match — the active MouseOver NPC value {MouseOverValueDiscovery.Describe(SellerPointedValue)} may be stale for this game session.");
+            _log($"[NPC Scan] Normal scan finished without a match for {MouseOverValueDiscovery.Describe(SellerPointedValue)}.");
             _log("[NPC Calibration] Starting slow discovery.");
 
-            if (TryDiscoverNpcMouseOverValue(clickShopOption, stableCameraAngleBits, out string failureReason))
+            if (TryDiscoverNpcMouseOverValue(clickShopOption, stableCameraAngleBits, fineScan: false,
+                out string failureReason, out bool canRetry))
             {
                 _log("[NPC Scan] Continuing original NPC workflow.");
                 return true;
@@ -1615,7 +1645,22 @@ namespace DriverScanTester.Services
                 return true;
             }
 
-            _log($"[NPC Calibration] Slow discovery did not confirm a new value: {failureReason}");
+            _log($"[NPC Calibration] Slow scan did not confirm an NPC: {failureReason}");
+            if (canRetry)
+            {
+                _log("[NPC Calibration] Starting fine scan with longer hover waits.");
+                if (TryDiscoverNpcMouseOverValue(clickShopOption, stableCameraAngleBits, fineScan: true,
+                    out failureReason, out _))
+                {
+                    _log("[NPC Scan] Continuing original NPC workflow.");
+                    return true;
+                }
+
+                if (clickShopOption && _memory.IsShopOpen())
+                    return true;
+
+                _log($"[NPC Calibration] Fine scan did not confirm an NPC: {failureReason}");
+            }
             return false;
         }
 
@@ -1676,7 +1721,9 @@ namespace DriverScanTester.Services
             Found,
 
             /// <summary>The sweep must stop without success (timeout, exhausted budget, unusable UI).</summary>
-            Aborted
+            Aborted,
+
+            TimedOut
         }
 
         /// <summary>Handles one scan point. Returns how the sweep has to continue.</summary>
@@ -1691,7 +1738,7 @@ namespace DriverScanTester.Services
         /// </summary>
         private NpcScanSweepState SweepNpcScanPoints(
             int clientOriginX, int clientOriginY, int clientWidth, int clientHeight,
-            int maxFullScans, string scanLabel, NpcScanPointHandler handlePoint)
+            int maxFullScans, string scanLabel, NpcScanPointHandler handlePoint, int stepPx = SellerScanStepPx)
         {
             for (int scanIndex = 0; scanIndex < maxFullScans; scanIndex++)
             {
@@ -1714,7 +1761,7 @@ namespace DriverScanTester.Services
                 _log($"ItemSeller: {scanLabel} scan #{scanIndex + 1}/{maxFullScans} — center-outward spiral.");
 
                 int pointsThisScan = 0;
-                foreach ((int clientX, int clientY) in EnumerateSellerScanPoints(clientWidth, clientHeight))
+                foreach ((int clientX, int clientY) in EnumerateSellerScanPoints(clientWidth, clientHeight, stepPx))
                 {
                     NpcScanSweepState pointState = handlePoint(clientX, clientY, scanIndex, pointsThisScan);
                     pointsThisScan++;
@@ -1852,7 +1899,7 @@ namespace DriverScanTester.Services
 
             // Move and wait for the mouseover to update.
             MouseOperations.SetCursorPositionAbsolute(screenX, screenY);
-            Thread.Sleep(SellerScanPointDelayMs);
+            Thread.Sleep(SellerScanPointDelayMs * (scanIndex + 1));
 
             int pointed = ReadIsSellerPointed();
             if (pointed != SellerPointedValue)
@@ -1883,7 +1930,7 @@ namespace DriverScanTester.Services
                 // Caller only wanted the NPC found and right-clicked (e.g. a custom
                 // operation that will handle the dialog itself).
                 _log($"ItemSeller: NPC found and right-clicked (no dialog option clicked). IsDialogOpen={dialogOpened} after {dialogWaitedMs}ms.");
-                return true;
+                return dialogOpened;
             }
 
             // GATE: only click the "Shop" option when the dialog is confirmed open.
@@ -1943,14 +1990,21 @@ namespace DriverScanTester.Services
                 MouseOverValueDiscovery discovery,
                 Stopwatch stopwatch,
                 bool clickShopOption,
-                int? stableCameraAngleBits)
+                int? stableCameraAngleBits,
+                bool fineScan)
             {
+                PointSettleMs = fineScan ? FineNpcScanPointSettleMs : NpcDiscoveryPointSettleMs;
+                ConfirmSampleMs = fineScan ? FineNpcScanConfirmSampleMs : NpcDiscoveryConfirmSampleMs;
+                TimeoutMs = fineScan ? FineNpcScanTimeoutMs : NpcDiscoveryTimeoutMs;
                 Discovery = discovery;
                 Stopwatch = stopwatch;
                 ClickShopOption = clickShopOption;
                 StableCameraAngleBits = stableCameraAngleBits;
             }
 
+            public int PointSettleMs { get; }
+            public int ConfirmSampleMs { get; }
+            public int TimeoutMs { get; }
             public MouseOverValueDiscovery Discovery { get; }
             public Stopwatch Stopwatch { get; }
             public bool ClickShopOption { get; }
@@ -1989,9 +2043,12 @@ namespace DriverScanTester.Services
         private bool TryDiscoverNpcMouseOverValue(
             bool clickShopOption,
             int? stableCameraAngleBits,
-            out string failureReason)
+            bool fineScan,
+            out string failureReason,
+            out bool canRetry)
         {
             failureReason = string.Empty;
+            canRetry = false;
 
             if (_memory.IsShopOpen())
             {
@@ -2033,9 +2090,12 @@ namespace DriverScanTester.Services
                 discovery,
                 Stopwatch.StartNew(),
                 clickShopOption,
-                stableCameraAngleBits);
+                stableCameraAngleBits,
+                fineScan);
+            int stepPx = fineScan ? FineNpcScanStepPx : SellerScanStepPx;
+            string scanLabel = fineScan ? "Fine NPC discovery" : "Slow NPC discovery";
 
-            _log($"[NPC Calibration] Slow scan: client=({clientOriginX},{clientOriginY}) size=({clientWidth}x{clientHeight}), step={SellerScanStepPx}px, settle={NpcDiscoveryPointSettleMs}ms, confirmSample={NpcDiscoveryConfirmSampleMs}ms, timeout={NpcDiscoveryTimeoutMs}ms, maxCandidateTests={NpcDiscoveryMaxCandidateTests}.");
+            _log($"[NPC Calibration] {scanLabel}: client=({clientOriginX},{clientOriginY}) size=({clientWidth}x{clientHeight}), step={stepPx}px, settle={context.PointSettleMs}ms, confirmSample={context.ConfirmSampleMs}ms, timeout={context.TimeoutMs}ms, maxCandidateTests={NpcDiscoveryMaxCandidateTests}.");
 
             NpcScanSweepState state;
             try
@@ -2043,11 +2103,12 @@ namespace DriverScanTester.Services
                 state = SweepNpcScanPoints(
                     clientOriginX, clientOriginY, clientWidth, clientHeight,
                     1,
-                    "Slow NPC discovery",
+                    scanLabel,
                     (clientX, clientY, scanIndex, pointIndex) => HandleNpcDiscoveryPoint(
                         clientX, clientY, pointIndex,
                         clientOriginX, clientOriginY, clientWidth, clientHeight,
-                        context));
+                        context),
+                    stepPx);
             }
             catch (BotStopRequestedException)
             {
@@ -2063,7 +2124,8 @@ namespace DriverScanTester.Services
                 return true;
             }
 
-            if (state == NpcScanSweepState.Aborted && !string.IsNullOrEmpty(context.AbortReason))
+            canRetry = state is NpcScanSweepState.Continue or NpcScanSweepState.TimedOut;
+            if (!string.IsNullOrEmpty(context.AbortReason))
                 failureReason = context.AbortReason;
 
             string detail =
@@ -2071,7 +2133,7 @@ namespace DriverScanTester.Services
                 $"{discovery.CandidateTestCount} candidate(s) tested, {discovery.RejectedValueCount} rejected";
 
             failureReason = string.IsNullOrEmpty(failureReason)
-                ? $"no NPC value could be validated ({detail})"
+                ? $"no NPC could be confirmed ({detail})"
                 : $"{failureReason} ({detail})";
 
             _log($"[NPC Calibration] Discovery ended after {elapsedMs}ms without a confirmed value.");
@@ -2098,10 +2160,10 @@ namespace DriverScanTester.Services
                     "Game window is not the selected window — stopping the bot (slow NPC discovery aborted).");
             }
 
-            if (context.Stopwatch.ElapsedMilliseconds >= NpcDiscoveryTimeoutMs)
+            if (context.Stopwatch.ElapsedMilliseconds >= context.TimeoutMs)
             {
-                context.AbortReason = $"slow scan timed out after {NpcDiscoveryTimeoutMs}ms ({context.PointsScanned} points searched from the screen center outwards)";
-                return NpcScanSweepState.Aborted;
+                context.AbortReason = $"scan timed out after {context.TimeoutMs}ms ({context.PointsScanned} points searched from the screen center outwards)";
+                return NpcScanSweepState.TimedOut;
             }
 
             RestoreScanYawIfDrifted(pointIndex, context.StableCameraAngleBits);
@@ -2115,14 +2177,16 @@ namespace DriverScanTester.Services
             int screenY = clientOriginY + clientY;
 
             MouseOperations.SetCursorPositionAbsolute(screenX, screenY);
-            Thread.Sleep(NpcDiscoveryPointSettleMs);
+            Thread.Sleep(context.PointSettleMs);
 
-            MouseOverValueSample sample = ReadStableMouseOverSample();
+            MouseOverValueSample sample = ReadStableMouseOverSample(context.ConfirmSampleMs);
+            if (!sample.Stable)
+                sample = ReadStableMouseOverSample(context.ConfirmSampleMs);
             context.PointsScanned++;
 
-            if (!sample.ReadSucceeded)
+            if (!sample.ReadSucceeded || !sample.Stable)
             {
-                // A failed read is "unknown", never "nothing hovered". Drop the hover
+                // A failed or unstable read is "unknown", never "nothing hovered". Drop the hover
                 // baseline so the next point is not compared against a stale value.
                 context.PreviousSample = null;
                 return NpcScanSweepState.Continue;
@@ -2137,8 +2201,7 @@ namespace DriverScanTester.Services
                 return NpcScanSweepState.Continue;
             }
 
-            if (sample.Stable)
-                context.StableObjectSamples++;
+            context.StableObjectSamples++;
 
             // Transition evidence: the previous point published a different (stable) value, so
             // the cursor ARRIVING here changed the value. When it did not (e.g. the value lags
@@ -2158,18 +2221,18 @@ namespace DriverScanTester.Services
                     return true; // no reference point yet — cannot contradict the sample
 
                 probeUsed = true;
-                return ProbeHoverChange(sample.Value, screenX, screenY, emptyPoint);
+                return ProbeHoverChange(sample.Value, screenX, screenY, emptyPoint, context);
             };
 
-            MouseOverCandidateDecision decision = context.Discovery.Evaluate(sample, hoverChangeProbe);
+            MouseOverCandidateDecision decision = context.Discovery.Evaluate(sample, hoverChangeProbe, allowActiveValue: true);
             if (decision != MouseOverCandidateDecision.Candidate)
                 return NpcScanSweepState.Continue;
 
             // Never start a candidate validation that could outlive the run's time budget.
-            if (context.Stopwatch.ElapsedMilliseconds >= NpcDiscoveryTimeoutMs)
+            if (context.Stopwatch.ElapsedMilliseconds >= context.TimeoutMs)
             {
-                context.AbortReason = $"slow scan timed out after {NpcDiscoveryTimeoutMs}ms ({context.PointsScanned} points searched from the screen center outwards)";
-                return NpcScanSweepState.Aborted;
+                context.AbortReason = $"scan timed out after {context.TimeoutMs}ms ({context.PointsScanned} points searched from the screen center outwards)";
+                return NpcScanSweepState.TimedOut;
             }
 
             int attempt = context.Discovery.StartCandidateTest(sample.Value);
@@ -2201,15 +2264,16 @@ namespace DriverScanTester.Services
         /// An inconclusive probe (a failed/unstable read at either location) returns true: it
         /// must never block a candidate that the right-click + dialogue check can still verify.
         /// </summary>
-        private bool ProbeHoverChange(int candidateValue, int screenX, int screenY, (int ScreenX, int ScreenY) emptyPoint)
+        private bool ProbeHoverChange(int candidateValue, int screenX, int screenY,
+            (int ScreenX, int ScreenY) emptyPoint, NpcDiscoveryContext context)
         {
             MouseOperations.SetCursorPositionAbsolute(emptyPoint.ScreenX, emptyPoint.ScreenY);
-            Thread.Sleep(NpcDiscoveryPointSettleMs);
-            MouseOverValueSample away = ReadStableMouseOverSample();
+            Thread.Sleep(context.PointSettleMs);
+            MouseOverValueSample away = ReadStableMouseOverSample(context.ConfirmSampleMs);
 
             MouseOperations.SetCursorPositionAbsolute(screenX, screenY);
-            Thread.Sleep(NpcDiscoveryPointSettleMs);
-            MouseOverValueSample back = ReadStableMouseOverSample();
+            Thread.Sleep(context.PointSettleMs);
+            MouseOverValueSample back = ReadStableMouseOverSample(context.ConfirmSampleMs);
 
             if (!away.ReadSucceeded || !away.Stable || !back.ReadSucceeded || !back.Stable)
                 return true;
@@ -2246,8 +2310,8 @@ namespace DriverScanTester.Services
             }
 
             // The candidate must still be under the cursor right before the click.
-            Thread.Sleep(NpcDiscoveryPointSettleMs);
-            MouseOverValueSample current = ReadStableMouseOverSample();
+            Thread.Sleep(context.PointSettleMs);
+            MouseOverValueSample current = ReadStableMouseOverSample(context.ConfirmSampleMs);
             if (!current.ReadSucceeded || !current.Stable || current.Value != candidateValue)
             {
                 _log($"[NPC Calibration] Candidate {MouseOverValueDiscovery.Describe(candidateValue)} is no longer under the cursor — skipping the click.");
@@ -2290,9 +2354,7 @@ namespace DriverScanTester.Services
 
             if (!context.ClickShopOption)
             {
-                int previousValue = discovery.Confirm(candidateValue);
-                NoteNpcMouseOverValueAutoCalibrated();
-                _log($"[NPC Calibration] Calibration complete: {MouseOverValueDiscovery.Describe(previousValue)} -> {MouseOverValueDiscovery.Describe(candidateValue)}. The dialogue stays open for the caller.");
+                ApplyConfirmedNpcValue(discovery, candidateValue);
                 return NpcCandidateTestOutcome.Confirmed;
             }
 
@@ -2316,9 +2378,7 @@ namespace DriverScanTester.Services
             {
                 // Same populate delay the fast path uses, then apply the value in memory.
                 Thread.Sleep(NpcDiscoveryShopPopulateDelayMs);
-                int previousValue = discovery.Confirm(candidateValue);
-                NoteNpcMouseOverValueAutoCalibrated();
-                _log($"[NPC Calibration] Calibration complete: shop window opened through the candidate's dialogue, {MouseOverValueDiscovery.Describe(previousValue)} -> {MouseOverValueDiscovery.Describe(candidateValue)}.");
+                ApplyConfirmedNpcValue(discovery, candidateValue);
                 return NpcCandidateTestOutcome.Confirmed;
             }
 
@@ -2333,6 +2393,18 @@ namespace DriverScanTester.Services
             }
 
             return NpcCandidateTestOutcome.NotConfirmed;
+        }
+
+        private void ApplyConfirmedNpcValue(MouseOverValueDiscovery discovery, int value)
+        {
+            if (value == discovery.ActiveValue)
+            {
+                _log($"[NPC Scan] Confirmed the existing NPC value {MouseOverValueDiscovery.Describe(value)}.");
+                return;
+            }
+
+            discovery.Confirm(value);
+            NoteNpcMouseOverValueAutoCalibrated();
         }
 
         /// <summary>

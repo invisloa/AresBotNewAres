@@ -683,18 +683,18 @@
                                         <CheckBox Content="Enable Automatic Buffs" IsChecked="{Binding AutoBuffEnabled}"
                                                   Margin="12,2,2,2" VerticalAlignment="Center"/>
                                     </StackPanel>
+                                    <TextBlock Text="Start with buffs inactive so the bot can learn their values during each run."
+                                               Margin="2,2" TextWrapping="Wrap"/>
                                     <Grid Margin="2,4,2,2">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="70"/>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="70"/>
-                                            <ColumnDefinition Width="100"/>
-                                            <ColumnDefinition Width="178"/>
+                                            <ColumnDefinition Width="74"/>
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="Enabled" FontWeight="Bold"/>
                                         <TextBlock Grid.Column="1" Text="Buff name" FontWeight="Bold"/>
                                         <TextBlock Grid.Column="2" Text="Key" FontWeight="Bold"/>
-                                        <TextBlock Grid.Column="3" Text="Calibration" FontWeight="Bold"/>
                                     </Grid>
                                     <ItemsControl ItemsSource="{Binding AutoBuffs}">
                                         <ItemsControl.ItemTemplate>
@@ -704,8 +704,7 @@
                                                         <ColumnDefinition Width="70"/>
                                                         <ColumnDefinition Width="*"/>
                                                         <ColumnDefinition Width="70"/>
-                                                        <ColumnDefinition Width="100"/>
-                                                        <ColumnDefinition Width="178"/>
+                                                        <ColumnDefinition Width="74"/>
                                                     </Grid.ColumnDefinitions>
                                                     <CheckBox IsChecked="{Binding Enabled}" VerticalAlignment="Center"
                                                               AutomationProperties.Name="Enable buff"/>
@@ -730,13 +729,8 @@
                                                             </TextBlock.Style>
                                                         </TextBlock>
                                                     </StackPanel>
-                                                    <TextBlock Grid.Column="3" Text="{Binding CalibrationStatus}" ToolTip="{Binding CalibrationDetail}"
-                                                               VerticalAlignment="Center"/>
-                                                    <StackPanel Grid.Column="4" Orientation="Horizontal">
-                                                        <Button Content="Reset Learning" Command="{Binding ResetLearningCommand}" Width="98" Margin="0,0,6,0"
-                                                                ToolTip="Save the profile and start a new workflow to learn the buff again."/>
-                                                        <Button Content="Remove" Command="{Binding RemoveCommand}" Width="74"/>
-                                                    </StackPanel>
+
+                                                    <Button Grid.Column="3" Content="Remove" Command="{Binding RemoveCommand}" Width="74"/>
                                                 </Grid>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>

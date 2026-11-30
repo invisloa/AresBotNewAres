@@ -90,11 +90,11 @@
     {
       "Type": 3,
       "StartMapNumber": 0,
-      "PathFile": "4KharonEXPWolvesRight.json",
+      "PathFile": "4KharonEXP__Right.json",
       "StartDelayMs": 0,
       "Routes": [
         {
-          "PathFile": "4KharonEXPWolvesRight.json",
+          "PathFile": "4KharonEXP__Right.json",
           "StartDelayMs": 0,
           "StartMapNumber": 0,
           "StartCheckEnabled": false,
@@ -110,16 +110,30 @@
       "RepotPaths": []
     }
   ],
-  "MinHpPotions": 10,
-  "MinManaPotions": 10,
-  "MaxWeightRatio": 0.85,
+  "MinHpPotions": 2,
+  "MinManaPotions": 2,
+  "MaxWeightRatio": 1,
   "MinHp": 500,
   "MinMana": 100,
-  "HpBuyTarget": 120,
+  "HpBuyTarget": 999,
   "ManaBuyTarget": 99,
   "RedBuyTarget": 3,
   "WhiteBuyTarget": 3,
   "RepotSettingsByClass": {},
+  "DotOpeningByClass": {},
+  "AutoBuffByClass": {
+    "Archer": {
+      "Enabled": false,
+      "Buffs": [
+        {
+          "Id": "668cee54-41f5-45cc-af0c-6c3d6cb82c24",
+          "Name": "Move_SPeed",
+          "Enabled": true,
+          "VirtualKey": 53
+        }
+      ]
+    }
+  },
   "DryRunRepot": false,
   "EnableStartPositionCheck": true,
   "StartPositionX": 127,

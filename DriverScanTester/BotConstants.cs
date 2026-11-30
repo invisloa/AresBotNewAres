@@ -1193,7 +1193,7 @@ namespace DriverScanTester
 
             /// <summary>Item types that should NOT be sold. (0 = empty slot)</summary>
             /// <remarks>9049 = Kharon Crystal, 9050 = Kharon Vial (event type items — not meant to be sold).</remarks>
-            public static readonly int[] ItemsNotForSale = { 0, 246, 247, 1092, 1093, 1094, 1095, 3093, 9049, 9050 };
+            public static readonly int[] ItemsNotForSale = { 0, 246, 247, 1092, 1093, 1094, 1095, 3093, 9049, 9050, 9324 };
 
             /// <summary>
             /// Full 32-bit value of L_LootSelectedItem1 at [Ares.exe+0x4883E8]+0xC when a loot item is

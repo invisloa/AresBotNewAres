@@ -116,6 +116,17 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void FallbackCanVerifyTheActiveNpcValueWithHoverEvidence()
+        {
+            MouseOverValueDiscovery discovery = CreateDiscovery(activeValue: ActiveValue);
+
+            Assert.Equal(MouseOverCandidateDecision.HoverChangeNotObserved,
+                discovery.Evaluate(Stable(ActiveValue), () => false, allowActiveValue: true));
+            Assert.Equal(MouseOverCandidateDecision.Candidate,
+                discovery.Evaluate(Stable(ActiveValue), () => true, allowActiveValue: true));
+        }
+
+        [Fact]
         public void HoverProbeOnlyRunsForValuesThatPassedEveryOtherCheck()
         {
             MouseOverValueDiscovery discovery = CreateDiscovery();

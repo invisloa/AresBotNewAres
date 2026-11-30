@@ -18,12 +18,12 @@ namespace DriverScanTester.Tests
         private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("AutoBuffTests-");
         private readonly MemoryFixture _memory = new();
         private readonly List<string> _log = new();
-        private readonly BuffCalibrationStore _store;
+        private readonly Dictionary<Guid, short> _initialValues = new();
+        private AutoBuffController? _controller;
         private readonly BotProfile _profile;
 
         public AutoBuffTests()
         {
-            _store = new BuffCalibrationStore(Path.Combine(_directory.FullName, "BuffCalibrations"));
             _profile = new BotProfile
             {
                 Name = Path.Combine(_directory.FullName, "TestProfile"),
@@ -71,11 +71,11 @@ namespace DriverScanTester.Tests
             var profile = Assert.IsType<BotProfile>(new BotProfileLoader(_log.Add).LoadProfile(path));
             Assert.False(profile.GetAutoBuffSettings(Class).Enabled);
             Assert.Empty(profile.AutoBuffByClass);
-            Assert.Null(AutoBuffController.Create(profile, _log.Add, _store));
+            Assert.Null(AutoBuffController.Create(profile, _log.Add));
 
             Add('4');
             _profile.GetAutoBuffSettings(Class).Enabled = false;
-            var rig = new Rig(_memory.CreateService(), AutoBuffController.Create(_profile, _log.Add, _store), _log.Add);
+            var rig = new Rig(_memory.CreateService(), AutoBuffController.Create(_profile, _log.Add), _log.Add);
             _memory.ReadRequests.Clear();
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             Assert.Empty(_memory.ReadRequests);
@@ -147,7 +147,7 @@ namespace DriverScanTester.Tests
                 var entry = Add(key);
                 string keyName = GameInput.FormatVirtualKey(key);
                 Assert.Contains(ValidationErrors(), error => error.Contains($"key {keyName} is unavailable"));
-                Assert.Null(AutoBuffController.Create(_profile, _log.Add, _store));
+                Assert.Null(AutoBuffController.Create(_profile, _log.Add));
                 Assert.Contains(_log, line => line.Contains($"Invalid configuration for {Class}: key {keyName} is unavailable"));
                 Assert.False(GameInput.PressVirtualKey(key));
                 _profile.GetAutoBuffSettings(Class).Buffs.Remove(entry);
@@ -212,15 +212,14 @@ namespace DriverScanTester.Tests
         [InlineData(0x39)]
         [InlineData(0x70)]
         [InlineData(0x7B)]
-        public void EditorPreservesUnavailableKeysAndCalibrationUntilTheUserChangesTheKey(int key)
+        public void EditorPreservesUnavailableKeysUntilTheUserChangesTheKey(int key)
         {
             var entry = Add(key);
-            Learn(entry, 1717);
             Guid originalId = entry.Id;
             _profile.FlowSteps = [new() { Type = BotFlowStepType.Operation, OperationName = "Enter_COT" }];
             var loader = new BotProfileLoader(_log.Add);
             Assert.True(loader.SaveProfile(_profile));
-            var editor = new ProfileEditorViewModel(_store)
+            var editor = new ProfileEditorViewModel()
                 { SelectedProfileName = _profile.Name, SelectedAutoBuffClass = Class, SelectedDotOpeningClass = Class };
             var loaded = Assert.IsType<BotProfile>(editor.CurrentProfile);
             var loadedEntry = Assert.Single(loaded.GetAutoBuffSettings(Class).Buffs);
@@ -242,8 +241,6 @@ namespace DriverScanTester.Tests
             Assert.Equal(savedJson, File.ReadAllText(_profile.SavedProfilePath!));
             Assert.Equal(originalId, loadedEntry.Id);
             Assert.Equal(key, loadedEntry.VirtualKey);
-            Assert.Equal("Learned", row.CalibrationStatus);
-            Assert.Equal((short)1717, Load(entry));
 
             editor.DotOpeningEnabled = false;
             editor.TeleportKey = '8';
@@ -254,10 +251,7 @@ namespace DriverScanTester.Tests
             }
             row.SelectedKey = '0';
             Assert.Equal((int)'0', loadedEntry.VirtualKey);
-            Assert.NotEqual(originalId, loadedEntry.Id);
-            Assert.Equal("Not learned", row.CalibrationStatus);
-            Assert.Null(_store.Load(_profile.SavedProfilePath!, Class, loadedEntry.Id, loadedEntry.VirtualKey));
-            Assert.Equal((short)1717, Load(entry));
+            Assert.Equal(originalId, loadedEntry.Id);
             editor.SaveProfileCommand.Execute(null);
             Assert.StartsWith("Saved profile", editor.StatusText);
             var corrected = Assert.IsType<BotProfile>(loader.LoadProfile(_profile.Name));
@@ -289,8 +283,9 @@ namespace DriverScanTester.Tests
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             Assert.Equal(originalKey, Assert.Single(rig.Keys));
-            Assert.Equal((short)1224, _store.Load(_profile.SavedProfilePath!, playerClass, originalId, originalKey));
-            Assert.Null(_store.Load(_profile.SavedProfilePath!, playerClass, entry.Id, entry.VirtualKey));
+            var state = Assert.Single(controller.GetBuffs(playerClass));
+            Assert.Equal(originalId, state.Id);
+            Assert.Equal((short)1224, state.Value);
         }
 
         [Theory]
@@ -404,32 +399,6 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task PersistedValuesAreIndependentPerProfileClassEntryAndKey()
-        {
-            var entry = Add('4');
-            var loader = new BotProfileLoader(_log.Add);
-            Assert.True(loader.SaveProfile(_profile));
-            Learn(entry, -520);
-            Assert.Null(_store.Load(_profile.SavedProfilePath!, PlayerClass.Archer, entry.Id, entry.VirtualKey));
-            Assert.Null(_store.Load(_profile.SavedProfilePath!, Class, Guid.NewGuid(), entry.VirtualKey));
-            Assert.Null(_store.Load(_profile.SavedProfilePath!, Class, entry.Id, '5'));
-
-            _profile.Name = Path.Combine(_directory.FullName, "SaveAs");
-            Assert.True(loader.SaveProfile(_profile));
-            Assert.Null(Load(entry));
-            var rig = CreateRig();
-            rig.OnCast = _ => SetSlots(1402);
-            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal((short)1402, Load(entry));
-
-            var original = Assert.IsType<BotProfile>(loader.LoadProfile(Path.Combine(_directory.FullName, "TestProfile")));
-            Assert.Equal(entry.Id, Assert.Single(original.GetAutoBuffSettings(Class).Buffs).Id);
-            Assert.Equal((short)-520, _store.Load(original.SavedProfilePath!, Class, entry.Id, entry.VirtualKey));
-            Assert.All(Directory.EnumerateFiles(Path.Combine(_directory.FullName, "BuffCalibrations")),
-                path => Assert.EndsWith(".json", path));
-        }
-
-        [Fact]
         public async Task ReorderedSlotsAndUntrackedPotionsUseOneSharedMonitorRead()
         {
             Learn(Add('4'), 1452);
@@ -510,11 +479,20 @@ namespace DriverScanTester.Tests
             Assert.Contains(_log, line => line.Contains("Rebuff successful"));
 
             var restart = CreateRig();
-            restart.OnCast = _ => SetSlots(125, 321);
+            Assert.Null(Load(successful));
+            Assert.Null(Load(failed));
+            SetSlots();
+            restart.OnCast = key =>
+            {
+                if (key == '4')
+                    SetSlots(225);
+                else
+                    SetSlots(225, 321);
+            };
             Assert.True(await restart.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(new[] { (int)'5' }, restart.Keys);
+            Assert.Equal(new[] { (int)'4', '5' }, restart.Keys);
             Assert.Equal((short)321, Load(failed));
-            Assert.Equal((short)125, Load(successful));
+            Assert.Equal((short)225, Load(successful));
         }
 
         [Fact]
@@ -558,7 +536,7 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task ActiveCalibrationDefersTheRealWeightDumpUntilTheValueIsPersisted()
+        public async Task ActiveCalibrationDefersTheRealWeightDumpUntilTheValueIsConfirmed()
         {
             var buff = Add('4');
             var memory = _memory.CreateService();
@@ -819,33 +797,6 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public void RenamingOrDisablingKeepsLearningAndResetOrKeyEditInvalidatesIt()
-        {
-            var buff = Add('4');
-            Learn(buff, 1234);
-            var row = new AutoBuffEntryViewModel(buff, () => Load(buff),
-                key => BotProfileLoader.IsAutoBuffKeyAvailable(_profile, Class, key), _ => { });
-            Guid original = buff.Id;
-            Assert.Equal("Learned", row.CalibrationStatus);
-            Assert.Contains("1234", row.CalibrationDetail);
-            row.Name = "Updated";
-            row.Enabled = false;
-            row.Enabled = true;
-            Assert.Equal(original, buff.Id);
-            Assert.Equal("Learned", row.CalibrationStatus);
-
-            row.ResetLearningCommand.Execute(null);
-            Assert.NotEqual(original, buff.Id);
-            Assert.Equal("Not learned", row.CalibrationStatus);
-            Learn(buff, 3456);
-            Guid reset = buff.Id;
-            row.VirtualKey = '5';
-            Assert.NotEqual(reset, buff.Id);
-            row.VirtualKey = '4';
-            Assert.Equal("Not learned", row.CalibrationStatus);
-        }
-
-        [Fact]
         public async Task StopsRetryingAfterTwoFailuresUntilLearnedValueReappears()
         {
             var buff = Add('4');
@@ -888,7 +839,7 @@ namespace DriverScanTester.Tests
         [InlineData("map")]
         [InlineData("cancel")]
         [InlineData("focus")]
-        public async Task ActiveCastInterruptionsReleaseOwnershipAndDoNotSave(string cause)
+        public async Task ActiveCastInterruptionsReleaseOwnershipWithoutLearning(string cause)
         {
             var first = Add('4');
             var second = Add('5');
@@ -1061,22 +1012,6 @@ namespace DriverScanTester.Tests
             }
         }
 
-        [Fact]
-        public async Task CalibrationSaveFailureReleasesBuffInput()
-        {
-            var buff = Add('4');
-            string fileInsteadOfDirectory = Path.Combine(_directory.FullName, "existing-file");
-            File.WriteAllText(fileInsteadOfDirectory, "calibration directory is unavailable");
-            var controller = AutoBuffController.Create(_profile, _log.Add, new BuffCalibrationStore(fileInsteadOfDirectory));
-            var rig = CreateRig(Assert.IsType<AutoBuffController>(controller));
-            rig.OnCast = _ => SetSlots(111);
-
-            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Null(Load(buff));
-            Assert.Contains(_log, line => line.Contains("calibration could not be saved"));
-            AssertBuffInputReleased(rig.Memory);
-        }
-
         private RecordingWeightDumpService CreateWeightDump(GameMemoryService memory, Rig rig,
             Func<int, CancellationToken, Task>? delay = null)
         {
@@ -1149,13 +1084,20 @@ namespace DriverScanTester.Tests
             return buff;
         }
 
-        private void Learn(AutoBuffEntry buff, short value) =>
-            Assert.True(_store.TrySave(_profile.SavedProfilePath!, Class, buff.Id, buff.VirtualKey, value, out _));
+        private void Learn(AutoBuffEntry buff, short value) => _initialValues.Add(buff.Id, value);
 
-        private short? Load(AutoBuffEntry buff) => _store.Load(_profile.SavedProfilePath!, Class, buff.Id, buff.VirtualKey);
+        private short? Load(AutoBuffEntry buff) =>
+            _controller!.GetBuffs(Class).Single(state => state.Id == buff.Id).Value;
 
-        private AutoBuffController CreateController() =>
-            Assert.IsType<AutoBuffController>(AutoBuffController.Create(_profile, _log.Add, _store));
+        private AutoBuffController CreateController()
+        {
+            var controller = Assert.IsType<AutoBuffController>(AutoBuffController.Create(_profile, _log.Add));
+            foreach (var (id, value) in _initialValues)
+                controller.GetBuffs(Class).Single(state => state.Id == id).Value = value;
+            _initialValues.Clear();
+            _controller = controller;
+            return controller;
+        }
 
         private Rig CreateRig(AutoBuffController? controller = null) =>
             new(_memory.CreateService(), controller ?? CreateController(), _log.Add);
