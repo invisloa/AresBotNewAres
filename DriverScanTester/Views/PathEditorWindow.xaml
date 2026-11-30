@@ -666,7 +666,7 @@
                                         <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding DotOpeningAttackDurationMs, UpdateSourceTrigger=PropertyChanged}"
                                                  Width="80" Margin="2" HorizontalAlignment="Left"
                                                  IsEnabled="{Binding DotOpeningInputsEnabled}"
-                                                 ToolTip="How long to keep holding skill 4 after the attack animation starts (500?3000 ms)."/>
+                                                 ToolTip="How long to hold skill 4 after the first observed mana drop (500 to 3000 ms)."/>
 
                                         <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" TextWrapping="Wrap" Foreground="Gray" Margin="2,4,2,0"
                                                    Text="Enabled only during the profile's EXP loop on MoveAndAttack / MoveAndAttackAndLoot waypoints. Knight, Spearman and unknown classes keep skill 3 only. Values here are stored per class even when the checkbox is off."/>

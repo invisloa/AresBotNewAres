@@ -10390,11 +10390,11 @@ namespace DriverScanTester.Services
                 }
 
                 DateTime now = DotOpeningNowProvider();
-                bool? attacking = _memoryService.TryGetCurrentAction(out byte action)
-                    ? IsDotAttackAnimation(action)
-                    : null;
-                if (_isSkillFourHeld && attacking.HasValue)
-                    _dotOpeningController.ObserveAnimation(now, attacking.Value);
+                if (_isSkillFourHeld && _dotOpeningController.IsWaitingForManaDrop)
+                {
+                    short? mana = _memoryService.TryGetMana(out short value) ? value : null;
+                    _dotOpeningController.ObserveCastProgress(now, mana, ReadDotOpeningPosition());
+                }
 
                 if (_dotOpeningController.CanSwitchToMainAttack(now))
                 {
@@ -10403,9 +10403,9 @@ namespace DriverScanTester.Services
                     _resumeCombatSkillAfterGrouping = false;
                     HoldSkillThreeForTarget(targetId);
                 }
-                else if (_dotOpeningController.AnimationStartTimedOut(now))
+                else if (_dotOpeningController.CastStalled(now))
                 {
-                    string timeoutReason = $"skill 4 attack animation did not start within {DotOpeningController.AnimationStartTimeoutMs} ms";
+                    string timeoutReason = $"no skill 4 mana drop or movement progress for {DotOpeningController.CastStallTimeoutMs} ms";
                     CancelDotOpeningForRemainderOfEncounter(timeoutReason);
                     LogDotOpeningFallback(targetId, timeoutReason);
                     HoldSkillThreeForTarget(targetId);
@@ -10413,12 +10413,14 @@ namespace DriverScanTester.Services
                 else if (!_isSkillFourHeld)
                 {
                     ReleaseSkillThree();
+                    var position = ReadDotOpeningPosition();
+                    short? manaBeforePress = _memoryService.TryGetMana(out short mana) ? mana : null;
                     _log("[Key] 4 down (DoT opening)");
                     _isSkillFourHeld = true;
                     try
                     {
                         SendSkillFourKeyEvent(keyUp: false);
-                        _dotOpeningController.StartHold(DotOpeningNowProvider(), attacking);
+                        _dotOpeningController.StartHold(DotOpeningNowProvider(), manaBeforePress, position);
                     }
                     catch
                     {
@@ -10429,13 +10431,10 @@ namespace DriverScanTester.Services
             }
         }
 
-        private static bool IsDotAttackAnimation(byte action)
+        private (float X, float Y)? ReadDotOpeningPosition()
         {
-            // The client also reports the action family offset by 100 (for example, idle 125 and run 127).
-            const int alternateActionOffset = 100;
-            return action is BotConstants.ActionValues.Attacking or BotConstants.ActionValues.AttackingNoWeapon
-                or (alternateActionOffset + BotConstants.ActionValues.Attacking)
-                or (alternateActionOffset + BotConstants.ActionValues.AttackingNoWeapon);
+            var (x, y, success) = _memoryService.GetPlayerPosition();
+            return success ? (x, y) : null;
         }
 
         private void CancelOrSuspendDotOpeningOnFailedSafety(BotMode currentMode, int targetId)
