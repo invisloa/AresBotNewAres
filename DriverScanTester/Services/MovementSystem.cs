@@ -1740,20 +1740,6 @@ namespace DriverScanTester.Services
         private bool _speedPotReserveLogged = false;
 
         /// <summary>
-        /// One-shot flag for the sorcerer run-speed diagnostic: logs (once) when the read
-        /// value matches neither the no-potion nor the white-pot fingerprint, so a patched
-        /// client or an unexpected speed bonus cannot silently disable the white-pot buff.
-        /// </summary>
-        private bool _speedPotUnknownRunSpeedLogged = false;
-
-        /// <summary>
-        /// One-shot flag for the mage white-potion verification: logs once when pressing the
-        /// white-potion key does not decrease the white-potion count, so a wrong hotkey or an
-        /// empty slot becomes visible instead of being silently retried every cycle.
-        /// </summary>
-        private bool _speedPotWhiteCountWarningLogged = false;
-
-        /// <summary>
         /// Hotkey currently used for the mage white potion. Starts at key 7 (legacy
         /// SkillSelectorMageAlliance mapping) and is corrected at runtime when key 7 is
         /// observed to consume a red potion instead of a white one.
@@ -2367,70 +2353,50 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task UseMageWhitePotionAsync(string speedDetail, int redPots, int whitePots, CancellationToken token)
+        private async Task UseMageWhitePotionAsync(int redPots, int whitePots, CancellationToken token)
         {
-            if (!PressSpeedPotion(_mageWhitePotionVk, _mageWhitePotionScan))
+            token.ThrowIfCancellationRequested();
+            int runSpeedBefore = _memoryService.GetRunSpeed();
+            if (!PressSpeedPotion(_mageWhitePotionVk, _mageWhitePotionScan, mageRunSpeedBeforeUse: runSpeedBefore))
                 return;
 
             int potionKey = _mageWhitePotionVk == GameInput.VK_6 ? 6 : 7;
-            _log($"[Tick {_tickCount}] Speed pot buff missing ({speedDetail}, red={redPots}, white={whitePots}). Mage/sorcerer pressed key {potionKey} for the white potion.");
-            _log($"[Key] {potionKey} (white pot, mage class)");
-
+            _log($"[SpeedPot] Mage white pot key {potionKey} pressed at run speed {runSpeedBefore} (red={redPots}, white={whitePots}).");
             await DelaySpeedPotionAsync(token);
 
-            int whiteAfter = _memoryService.GetWhitePotionCount();
-            int redAfter = _memoryService.GetRedPotionCount();
+            var after = _memoryService.ReadSpeedPotionCounts();
             int runSpeedAfter = _memoryService.GetRunSpeed();
-            _log($"[SpeedPot] Mage white pot press result: key {potionKey}, white {whitePots}->{whiteAfter}, red {redPots}->{redAfter}, runSpeed={runSpeedAfter}.");
+            _log($"[SpeedPot] Mage white pot press result: key {potionKey}, white {whitePots}->{after?.White.ToString() ?? "unreadable"}, red {redPots}->{after?.Red.ToString() ?? "unreadable"}, runSpeed={runSpeedAfter}.");
 
-            if (whiteAfter < whitePots)
+            // A confirmed red-potion press cannot establish the white-potion speed.
+            // Only probe the other key when the counts actually show this mix-up.
+            if (after is { } counts && counts.White == whitePots && counts.Red < redPots)
             {
-                // The configured key really is the white-potion key.
-                _speedPotWhiteCountWarningLogged = false;
-            }
-            else if (_memoryService.GetWhitePotionCount() <= BotConstants.Repot.PotionSlotReserve)
-            {
-                // Do not probe the alternate key after the first press brought the
-                // white stack to its reserve. The key mapping can be ambiguous, so
-                // that probe could otherwise drink the last white potion.
-                _log($"[SpeedPot] Skipping alternate key test: white potions are at the slot reserve ({_memoryService.GetWhitePotionCount()}); keeping the last potion.");
-            }
-            else
-            {
-                // Key 7 may be the RED potion on this client/build. Prove it by
-                // pressing the other key (6/7) and watching which potion count moves.
-                byte otherVk = _mageWhitePotionVk == GameInput.VK_6
-                    ? GameInput.VK_7
-                    : GameInput.VK_6;
-                byte otherScan = otherVk == GameInput.VK_6
-                    ? GameInput.SCAN_6
-                    : GameInput.SCAN_7;
+                _memoryService.DiscardMageWhitePotionObservation();
+                byte otherVk = _mageWhitePotionVk == GameInput.VK_6 ? GameInput.VK_7 : GameInput.VK_6;
+                byte otherScan = otherVk == GameInput.VK_6 ? GameInput.SCAN_6 : GameInput.SCAN_7;
                 int otherKey = otherVk == GameInput.VK_6 ? 6 : 7;
 
-                if (!PressSpeedPotion(otherVk, otherScan))
+                token.ThrowIfCancellationRequested();
+                if (_memoryService.GetWhitePotionCount() <= BotConstants.Repot.PotionSlotReserve ||
+                    !PressSpeedPotion(otherVk, otherScan, mageRunSpeedBeforeUse: runSpeedAfter))
                     return;
 
-                _log($"[SpeedPot] Key {potionKey} did not consume a white potion (white {whitePots}->{whiteAfter}, red {redPots}->{redAfter}). Tested key {otherKey}.");
                 await DelaySpeedPotionAsync(token);
+                var afterProbe = _memoryService.ReadSpeedPotionCounts();
+                runSpeedAfter = _memoryService.GetRunSpeed();
+                _log($"[SpeedPot] Mage white pot check key {otherKey}: white {counts.White}->{afterProbe?.White.ToString() ?? "unreadable"}, red {counts.Red}->{afterProbe?.Red.ToString() ?? "unreadable"}, runSpeed={runSpeedAfter}.");
 
-                int whiteAfterOther = _memoryService.GetWhitePotionCount();
-                int redAfterOther = _memoryService.GetRedPotionCount();
-                int runSpeedAfterOther = _memoryService.GetRunSpeed();
-                _log($"[SpeedPot] Mage white pot check key {otherKey}: white {whiteAfter}->{whiteAfterOther}, red {redAfter}->{redAfterOther}, runSpeed={runSpeedAfterOther}.");
-
-                if (whiteAfterOther < whiteAfter)
+                if (afterProbe is { } probeCounts && probeCounts.White < counts.White)
                 {
                     _mageWhitePotionVk = otherVk;
                     _mageWhitePotionScan = otherScan;
-                    _speedPotWhiteCountWarningLogged = false;
                     _log($"[SpeedPot] White potion is on key {otherKey} for this client — the mage white-pot key has been switched to {otherKey}.");
                 }
-                else if (!_speedPotWhiteCountWarningLogged)
-                {
-                    _log($"[SpeedPot] WARNING: neither key {potionKey} nor key {otherKey} consumed a white potion (white {whitePots}->{whiteAfterOther}) — check the white-potion hotkey/slot; runSpeed={runSpeedAfterOther}.");
-                    _speedPotWhiteCountWarningLogged = true;
-                }
             }
+
+            if (!_memoryService.TryObserveMageWhitePotionSpeed(runSpeedAfter, AutoBuffNow))
+                _log("[SpeedPot] Waiting for a valid post-use run-speed reading before another white-potion press.");
         }
 
         /// <summary>
@@ -4855,14 +4821,14 @@ namespace DriverScanTester.Services
             //
             // Trigger by class: every other class reads ATTACK speed (unchanged), but the
             // Sorcerer/Mage white potion raises RUN speed instead, so that class reads run
-            // speed and drinks while it still equals the no-potion value. Both checks
-            // throttle themselves to once per CheckIntervalSeconds.
+            // speed and compares before and after each use. Both checks run at the
+            // speed-potion interval.
             PlayerClass playerClass = AllowSpeedPotionBuff
                 ? ResolvePlayerClassForPotions()
                 : PlayerClass.Unknown;
             bool speedPotionDue = AllowSpeedPotionBuff &&
                 (playerClass == PlayerClass.Mage
-                    ? _combatHandler.CheckRunSpeed(_memoryService)
+                    ? _combatHandler.CheckRunSpeed(_memoryService, AutoBuffNow)
                     : _combatHandler.CheckAttackSpeed(_memoryService));
 
             if (speedPotionDue)
@@ -4882,10 +4848,6 @@ namespace DriverScanTester.Services
                 int whitePots = _memoryService.GetWhitePotionCount();
                 SpeedPotionPlan plan = PlanSpeedPotions(playerClass, redPots, whitePots);
 
-                string speedDetail = playerClass == PlayerClass.Mage
-                    ? $"runSpeed={_combatHandler.LastRunSpeed}, no-potion={BotConstants.SpeedPotion.RunSpeedNoPotionValue}"
-                    : $"atkSpd={_combatHandler.LastAttackSpeed}, need!={BotConstants.SpeedPotion.AttackSpeedThreshold}";
-
                 if (plan.BlockedByReserve)
                 {
                     if (!_speedPotReserveLogged)
@@ -4898,31 +4860,13 @@ namespace DriverScanTester.Services
                 else if (plan.PressRed && plan.PressWhite)
                 {
                     _speedPotReserveLogged = false;
+                    string speedDetail = $"atkSpd={_combatHandler.LastAttackSpeed}, need!={BotConstants.SpeedPotion.AttackSpeedThreshold}";
                     await UseRedAndWhitePotionsAsync(speedDetail, token);
                 }
                 else if (plan.PressWhite)
                 {
                     _speedPotReserveLogged = false;
-                    await UseMageWhitePotionAsync(speedDetail, redPots, whitePots, token);
-                }
-            }
-            else if (playerClass == PlayerClass.Mage)
-            {
-                // One-shot diagnostic: with the sorcerer trigger now bound to run speed, an
-                // unexpected value (client patch, speed gear, wrong offset) must be visible in
-                // the log instead of silently disabling the buff forever.
-                int runSpeed = _combatHandler.LastRunSpeed;
-                bool unknownRunSpeed = runSpeed != 0 &&
-                    runSpeed != BotConstants.SpeedPotion.RunSpeedNoPotionValue;
-
-                if (unknownRunSpeed && !_speedPotUnknownRunSpeedLogged)
-                {
-                    _log($"[SpeedPot] Mage run speed {runSpeed} (0x{runSpeed:X2}) differs from the trigger value ({BotConstants.SpeedPotion.RunSpeedNoPotionValue} = 0x{BotConstants.SpeedPotion.RunSpeedNoPotionValue:X2}) — buff treated as active, key 7 not pressed.");
-                    _speedPotUnknownRunSpeedLogged = true;
-                }
-                else if (!unknownRunSpeed)
-                {
-                    _speedPotUnknownRunSpeedLogged = false;
+                    await UseMageWhitePotionAsync(redPots, whitePots, token);
                 }
             }
 

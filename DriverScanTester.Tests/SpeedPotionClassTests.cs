@@ -113,25 +113,17 @@ namespace DriverScanTester.Tests
 
         // ── sorcerer trigger: run speed instead of attack speed ──
 
-        [Fact]
-        public void MageTrigger_DrinksWhileRunSpeedIsTheNoPotionValue()
+        [Theory]
+        [InlineData(128)]
+        [InlineData(179)]
+        [InlineData(205)]
+        public void MageTrigger_UsesAnyReadableSpeedForTheFirstComparison(byte speed)
         {
-            var memory = new SpeedMemory { RunSpeed = BotConstants.SpeedPotion.RunSpeedNoPotionValue };
+            var memory = new SpeedMemory { RunSpeed = speed };
             var combat = new CombatHandler(_ => { });
 
             Assert.True(combat.CheckRunSpeed(memory.Create()));
-            Assert.Equal(BotConstants.SpeedPotion.RunSpeedNoPotionValue, combat.LastRunSpeed);
-        }
-
-        [Fact]
-        public void MageTrigger_DoesNotDrinkWhenRunSpeedDiffersFrom179()
-        {
-            // The post-potion value is irrelevant: ONLY 179 asks for the white potion.
-            var memory = new SpeedMemory { RunSpeed = 0xCD };
-            var combat = new CombatHandler(_ => { });
-
-            Assert.False(combat.CheckRunSpeed(memory.Create()));
-            Assert.Equal(0xCD, combat.LastRunSpeed);
+            Assert.Equal(speed, combat.LastRunSpeed);
         }
 
         [Fact]
@@ -147,34 +139,36 @@ namespace DriverScanTester.Tests
         [Fact]
         public void MageTrigger_IsThrottledToTheSpeedPotionInterval()
         {
-            var memory = new SpeedMemory { RunSpeed = BotConstants.SpeedPotion.RunSpeedNoPotionValue };
+            GameMemoryService memory = new SpeedMemory().Create();
             var combat = new CombatHandler(_ => { });
 
-            Assert.True(combat.CheckRunSpeed(memory.Create()));
+            Assert.True(combat.CheckRunSpeed(memory));
 
-            // Immediately after a check the trigger must stay silent even though the next
-            // sample (179, if it were read) would ask for another potion.
-            Assert.False(combat.CheckRunSpeed(memory.Create()));
-            Assert.False(combat.CheckRunSpeed(memory.Create()));
+            // The check is throttled even while waiting to make the first comparison.
+            Assert.False(combat.CheckRunSpeed(memory));
+            Assert.False(combat.CheckRunSpeed(memory));
         }
 
         [Fact]
-        public void MageTrigger_UnknownRunSpeedValueIsTreatedAsBuffActive()
+        public void MageTrigger_WaitsThroughThePostUseSettleInterval()
         {
-            // Only 179 means "drink". Anything else — including the legacy 128/153 values
-            // or a value produced by run-speed gear — must not fire the key.
-            var memory = new SpeedMemory { RunSpeed = 128 };
-            var combat = new CombatHandler(_ => { });
+            GameMemoryService memory = new SpeedMemory { RunSpeed = 203 }.Create();
+            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            Assert.True(memory.TryExecuteSpeedPotionInput(() => { }, () => now, mageRunSpeedBeforeUse: 162));
 
-            Assert.False(combat.CheckRunSpeed(memory.Create()));
-            Assert.Equal(128, combat.LastRunSpeed);
+            var combat = new CombatHandler(_ => { });
+            Assert.False(combat.CheckRunSpeed(memory, now.AddMilliseconds(499)));
+            Assert.False(memory.ShouldUseMageWhitePotion(162));
+
+            var nextRoute = new CombatHandler(_ => { });
+            Assert.False(nextRoute.CheckRunSpeed(memory, now.AddMilliseconds(500)));
+            Assert.True(memory.ShouldUseMageWhitePotion(162));
         }
 
         [Fact]
-        public void RunSpeedConstants_MatchTheVerifiedLiveAddressAndValues()
+        public void RunSpeedOffset_MatchesTheVerifiedLiveAddress()
         {
             Assert.Equal(0xEFAUL, BotConstants.MemoryOffsets.RunSpeed);
-            Assert.Equal(0xB3, BotConstants.SpeedPotion.RunSpeedNoPotionValue); // 179 = +0 run speed
         }
 
         [Fact]
@@ -310,7 +304,7 @@ namespace DriverScanTester.Tests
         /// </summary>
         private sealed class SpeedMemory
         {
-            public byte RunSpeed = BotConstants.SpeedPotion.RunSpeedNoPotionValue;
+            public byte RunSpeed = 179;
             public bool RunSpeedUnreadable;
 
             public List<(ulong address, int length)> ReadRequests { get; } = new();

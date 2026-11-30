@@ -113,7 +113,6 @@
   "MinHpPotions": 2,
   "MinManaPotions": 2,
   "MaxWeightRatio": 1,
-  "MinHp": 500,
   "MinMana": 100,
   "HpBuyTarget": 999,
   "ManaBuyTarget": 99,

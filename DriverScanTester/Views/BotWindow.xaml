@@ -412,8 +412,8 @@
                                             <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
                                         <TextBlock Grid.Row="0" Grid.Column="0" Text="HP threshold" VerticalAlignment="Center" Margin="3"/>
-                                        <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding HpThresholdText, UpdateSourceTrigger=PropertyChanged}"
-                                                 Width="68" VerticalAlignment="Center" Margin="3"/>
+                                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding HpThresholdText}"
+                                                   VerticalAlignment="Center" Margin="3"/>
                                         <TextBlock Grid.Row="0" Grid.Column="2" Text="key 1" VerticalAlignment="Center" Foreground="Gray" Margin="5,3"/>
                                         <TextBlock Grid.Row="1" Grid.Column="0" Text="Mana threshold" VerticalAlignment="Center" Margin="3"/>
                                         <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding ManaThresholdText, UpdateSourceTrigger=PropertyChanged}"

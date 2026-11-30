@@ -105,7 +105,7 @@ namespace DriverScanTester.Tests
                 BuffHolder + (ulong)BotConstants.MemoryOffsets.FirstBuffSlot +
                 (ulong)(index * BotConstants.MemoryOffsets.BuffSlotSize);
 
-            public GameMemoryService CreateService()
+            public GameMemoryService CreateService(Action<string>? log = null)
             {
                 GameMemoryService.ReadMemoryDelegate read =
                     (uint pid, ulong address, byte[] buffer, out uint bytesRead) =>
@@ -129,7 +129,7 @@ namespace DriverScanTester.Tests
                         return false;
                     };
 
-                return new GameMemoryService(Pid, read, write, ModuleBase, PointerSize, _ => { });
+                return new GameMemoryService(Pid, read, write, ModuleBase, PointerSize, log ?? (_ => { }));
             }
         }
     }

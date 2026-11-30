@@ -57,6 +57,7 @@ namespace DriverScanTester.Services
         #endregion
 
         private readonly GameMemoryService _memoryService;
+        private readonly Func<short>? _getAttachedHpThreshold;
         private readonly RepotSystem _repotSystem;
         private readonly RepotDetectorService _repotDetector;
         private readonly SavedPathLoader _pathLoader;
@@ -452,9 +453,11 @@ namespace DriverScanTester.Services
             BotProfile profile,
             Action<string> log,
             Action focusGameWindow,
-            PositionSyncService? positionSync = null)
+            PositionSyncService? positionSync = null,
+            Func<short>? getAttachedHpThreshold = null)
         {
             _memoryService = memoryService;
+            _getAttachedHpThreshold = getAttachedHpThreshold;
             _repotSystem = repotSystem;
             _repotDetector = repotDetector;
             _pathLoader = pathLoader;
@@ -485,7 +488,6 @@ namespace DriverScanTester.Services
             _repotDetector.MinManaPotions = settings.MinManaPotions;
             _repotDetector.MaxWeightRatio = settings.MaxWeightRatio;
             _repotDetector.MaxWeightValue = settings.MaxWeightValue;
-            _repotDetector.MinHp = settings.MinHp;
             _repotDetector.MinMana = settings.MinMana;
             _repotSystem.HpBuyTarget = settings.HpBuyTarget;
             _repotSystem.ManaBuyTarget = settings.ManaBuyTarget;
@@ -548,17 +550,14 @@ namespace DriverScanTester.Services
                 LogFlowPlan();
 
                 // ── Auto potion drinking ──
-                // The workflow uses the profile's explicit thresholds, so the player-based
-                // auto detection (60% max HP / 20% max mana) is disabled for this instance.
-                var healSystem = new HealManaSystem(_memoryService, _log, usePlayerBasedThresholds: false)
+                var healSystem = new HealManaSystem(_memoryService, _log, _getAttachedHpThreshold)
                 {
                     // A confirmed death is handed to the coordinator's death recovery, never to a
                     // global shutdown. The heal monitor latches one notification per death episode.
                     PlayerDeathDetected = NotifyPlayerDeathDetected
                 };
-                HealManaSystem.Threshold1 = (short)Math.Clamp(_profile.MinHp, 0, short.MaxValue);
                 HealManaSystem.Threshold2 = (short)Math.Clamp(_profile.MinMana, 0, short.MaxValue);
-                _log($"[HealMana] Auto-drink enabled: HP < {HealManaSystem.Threshold1} → key 1, Mana < {HealManaSystem.Threshold2} → key 2.");
+                _log($"[HealMana] Auto-drink enabled: HP < {healSystem.HpThreshold} → key 1, Mana < {HealManaSystem.Threshold2} → key 2.");
 
                 _autoBuffController = AutoBuffController.Create(_profile, _log);
                 // ── Map-based startup action detection (exactly once per explicit start) ──

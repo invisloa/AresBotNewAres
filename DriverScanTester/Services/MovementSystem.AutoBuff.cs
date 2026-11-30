@@ -42,15 +42,18 @@ namespace DriverScanTester.Services
 
         protected virtual void SendSpeedPotionInput(byte key, byte scan) => GameInput.PressKey(key, scan);
 
-        internal bool PressSpeedPotion(byte key, byte scan)
+        internal bool PressSpeedPotion(byte key, byte scan, int? mageRunSpeedBeforeUse = null)
         {
             bool sent;
             lock (_inputLock)
-                sent = _memoryService.TryExecuteSpeedPotionInput(() => SendSpeedPotionInput(key, scan), () => AutoBuffNow);
+                sent = _memoryService.TryExecuteSpeedPotionInput(
+                    () => SendSpeedPotionInput(key, scan), () => AutoBuffNow, mageRunSpeedBeforeUse);
 
-            if (!sent && !_speedPotionDeferralReported)
+            bool blockedByAutoBuff = !sent &&
+                (mageRunSpeedBeforeUse is not int before || _memoryService.ShouldUseMageWhitePotion(before));
+            if (blockedByAutoBuff && !_speedPotionDeferralReported)
                 _log("[SpeedPot] Deferred: Automatic Buffs owns buff input.");
-            _speedPotionDeferralReported = !sent;
+            _speedPotionDeferralReported = blockedByAutoBuff;
             return sent;
         }
 
@@ -275,7 +278,7 @@ namespace DriverScanTester.Services
                     controller.VerifyRebuff(buff, after, AutoBuffNow);
                     return true;
                 }
-                if (!controller.TryGetCandidate(playerClass, buff, before, after, out short value))
+                if (!controller.TryGetCandidate(playerClass, buff, before, after, AutoBuffNow, out short value))
                     return true;
 
                 interruption = await ObserveAutoBuffCastAsync(

@@ -149,7 +149,6 @@ namespace DriverScanTester.ViewModels
                     OnPropertyChanged(nameof(MaxWeightPercent));
                     OnPropertyChanged(nameof(MaxWeightValue));
                     OnPropertyChanged(nameof(MaxWeightValueEditable));
-                    OnPropertyChanged(nameof(MinHp));
                     OnPropertyChanged(nameof(MinMana));
                     OnPropertyChanged(nameof(HpBuyTarget));
                     OnPropertyChanged(nameof(ManaBuyTarget));
@@ -361,7 +360,7 @@ namespace DriverScanTester.ViewModels
                 if (!SetProperty(ref _selectedRepotClass, value)) return;
                 foreach (string property in new[] { nameof(MinHpPotions), nameof(MinManaPotions),
                     nameof(MaxWeightPercent), nameof(MaxWeightValue), nameof(MaxWeightValueEditable),
-                    nameof(MinHp), nameof(MinMana), nameof(HpBuyTarget),
+                    nameof(MinMana), nameof(HpBuyTarget),
                     nameof(ManaBuyTarget), nameof(RedBuyTarget), nameof(WhiteBuyTarget), nameof(RepotSettingsScope) })
                     OnPropertyChanged(property);
             }
@@ -436,12 +435,6 @@ namespace DriverScanTester.ViewModels
         /// <summary>False for the shared defaults — the exact weight option is class-only.</summary>
         public bool MaxWeightValueEditable =>
             CurrentProfile != null && SelectedRepotClass != PlayerClass.Unknown;
-
-        public int MinHp
-        {
-            get => DisplayedRepotSettings.MinHp;
-            set { SetRepotValue(p => p.MinHp = value, s => s.MinHp = value); OnPropertyChanged(); }
-        }
 
         public int MinMana
         {
@@ -840,7 +833,6 @@ namespace DriverScanTester.ViewModels
                 MinHpPotions = BotConstants.Repot.DefaultMinHpPotions,
                 MinManaPotions = BotConstants.Repot.DefaultMinManaPotions,
                 MaxWeightRatio = BotConstants.Repot.DefaultMaxWeightRatio,
-                MinHp = BotConstants.Repot.DefaultMinHp,
                 MinMana = BotConstants.Repot.DefaultMinMana,
                 HpBuyTarget = BotConstants.Repot.HpBuyTarget,
                 ManaBuyTarget = BotConstants.Repot.ManaBuyTarget,

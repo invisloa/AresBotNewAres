@@ -21,9 +21,6 @@ namespace DriverScanTester.Services
         /// <summary>The bag reached the weight limit (LOOT PRIORITY only).</summary>
         Weight,
 
-        /// <summary>HP is low and no HP potions are left.</summary>
-        LowHp,
-
         /// <summary>Mana is low and no mana potions are left.</summary>
         LowMana
     }
@@ -60,13 +57,6 @@ namespace DriverScanTester.Services
         /// the bot just exp's as the profile states and weight never forces a repot.
         /// </summary>
         public bool WeightRepotEnabled { get; set; } = true;
-
-        /// <summary>
-        /// HP floor. While HP potions are available the heal/mana bot drinks them to
-        /// stay above this value; repot is only triggered at/below this value once the
-        /// HP potion stock is exhausted (the potion-count check above already fires then).
-        /// </summary>
-        public int MinHp { get; set; } = BotConstants.Repot.DefaultMinHp;
 
         /// <summary>
         /// Mana floor. While mana potions are available the heal/mana bot drinks them to
@@ -164,16 +154,6 @@ namespace DriverScanTester.Services
                     _log($"[RepotDetector] Weight high: {snapshot.CurrentWeight}/{snapshot.MaxWeight} ({ratio:P0} >= {MaxWeightRatio:P0})");
                 }
                 return RepotReason.Weight;
-            }
-
-            // Low current HP/Mana triggers a repot only when the corresponding potion
-            // stock is exhausted. While potions are available the heal/mana bot restores
-            // them automatically — teleporting home on a low-mana sample with 35 potions
-            // in the inventory is exactly the false trigger we want to avoid.
-            if (snapshot.HpPotions <= MinHpPotions && snapshot.Hp <= MinHp)
-            {
-                _log($"[RepotDetector] HP is {snapshot.Hp} <= {MinHp} and HP potions are low ({snapshot.HpPotions} <= {MinHpPotions})");
-                return RepotReason.LowHp;
             }
 
             if (snapshot.ManaPotions <= MinManaPotions && snapshot.Mana <= MinMana)

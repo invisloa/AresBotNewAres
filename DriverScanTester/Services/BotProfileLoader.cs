@@ -296,8 +296,6 @@ namespace DriverScanTester.Services
                 errors.Add("MinHpPotions is negative.");
             if (profile.MinManaPotions < 0)
                 errors.Add("MinManaPotions is negative.");
-            if (profile.MinHp < 0)
-                errors.Add("MinHp is negative.");
             if (profile.MinMana < 0)
                 errors.Add("MinMana is negative.");
             if (!float.IsFinite(profile.MaxWeightRatio) || profile.MaxWeightRatio <= 0 || profile.MaxWeightRatio > 1f)
@@ -387,7 +385,7 @@ namespace DriverScanTester.Services
 
         private static void ValidateRepotSettings(List<string> errors, ClassRepotSettings settings, string label)
         {
-            if (settings.MinHpPotions < 0 || settings.MinManaPotions < 0 || settings.MinHp < 0 || settings.MinMana < 0)
+            if (settings.MinHpPotions < 0 || settings.MinManaPotions < 0 || settings.MinMana < 0)
                 errors.Add($"{label}: repot thresholds cannot be negative.");
             if (!float.IsFinite(settings.MaxWeightRatio) || settings.MaxWeightRatio <= 0 || settings.MaxWeightRatio > 1f)
                 errors.Add($"{label}: MaxWeightRatio should be between 0 and 1.");

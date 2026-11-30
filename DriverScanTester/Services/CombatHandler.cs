@@ -189,30 +189,23 @@ namespace DriverScanTester.Services
         public int LastRunSpeed { get; private set; }
 
         /// <summary>
-        /// Sorcerer/Mage speed-potion check. The white potion raises RUN speed, not attack
-        /// speed, so the attack-speed check used by every other class never sees this buff.
-        /// Run speed is the byte at <c>[Ares.exe + 0x489BC8] + 0xEFA</c>: 0xB3 (179) = no
-        /// white pot (normal run). Returns true (drink the white potion) exactly while the
-        /// read equals 179; any other value means the buff is active — the value the read
-        /// shows after drinking the potion is irrelevant.
-        ///
-        /// A failed/zero read never triggers drinking (the bot must not spam potions on an
-        /// unreadable address). Throttled to the same interval as the attack-speed check.
+        /// Mage white-potion check. The first valid post-use speed is treated as active.
+        /// A later different speed can trigger a fresh comparison. Zero or failed reads
+        /// leave the comparison pending. Checks run at the speed-potion interval.
         /// </summary>
-        public bool CheckRunSpeed(GameMemoryService memoryService)
+        public bool CheckRunSpeed(GameMemoryService memoryService, DateTime? utcNow = null)
         {
             if (_externallySuspended)
                 return false;
 
-            if ((DateTime.Now - _lastRunSpeedCheck).TotalSeconds >= BotConstants.SpeedPotion.CheckIntervalSeconds)
-            {
-                int runSpeed = memoryService.GetRunSpeed();
-                LastRunSpeed = runSpeed;
-                _lastRunSpeedCheck = DateTime.Now;
-                return runSpeed != 0 &&
-                       runSpeed == BotConstants.SpeedPotion.RunSpeedNoPotionValue;
-            }
-            return false;
+            DateTime now = utcNow ?? DateTime.UtcNow;
+            if ((now - _lastRunSpeedCheck).TotalSeconds < BotConstants.SpeedPotion.CheckIntervalSeconds)
+                return false;
+
+            _lastRunSpeedCheck = now;
+            LastRunSpeed = memoryService.GetRunSpeed();
+            memoryService.TryObserveMageWhitePotionSpeed(LastRunSpeed, now);
+            return memoryService.ShouldUseMageWhitePotion(LastRunSpeed);
         }
 
         /// <summary>

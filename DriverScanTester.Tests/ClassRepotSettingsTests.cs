@@ -27,7 +27,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(8, settings.WhiteBuyTarget);
             Assert.Equal(9, settings.MinHpPotions);
             Assert.Equal(6, settings.MinManaPotions);
-            Assert.Equal(500, settings.MinHp);
+            Assert.DoesNotContain("\"MinHp\":", JsonSerializer.Serialize(profile));
             Assert.Equal(300, settings.MinMana);
             Assert.Equal(0.8f, settings.MaxWeightRatio);
             Assert.Empty(profile.RepotSettingsByClass);
@@ -145,7 +145,6 @@ namespace DriverScanTester.Tests
             archer.WhiteBuyTarget = 5;
             archer.MinHpPotions = 3;
             archer.MinManaPotions = 2;
-            archer.MinHp = 400;
             archer.MinMana = 200;
             archer.MaxWeightRatio = 0.8f;
             archer.MaxWeightValue = 3200;
@@ -163,7 +162,6 @@ namespace DriverScanTester.Tests
             Assert.Equal(5, repot.WhiteBuyTarget);
             Assert.Equal(3, detector.MinHpPotions);
             Assert.Equal(2, detector.MinManaPotions);
-            Assert.Equal(400, detector.MinHp);
             Assert.Equal(200, detector.MinMana);
             Assert.Equal(0.8f, detector.MaxWeightRatio);
             Assert.Equal(3200, detector.MaxWeightValue);
@@ -183,7 +181,6 @@ namespace DriverScanTester.Tests
             {
                 MinHpPotions = 0,
                 MinManaPotions = 0,
-                MinHp = 0,
                 MinMana = 0,
                 MaxWeightRatio = 0.9f,
                 MaxWeightValue = 3200

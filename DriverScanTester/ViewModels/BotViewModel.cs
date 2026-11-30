@@ -16,7 +16,6 @@ namespace DriverScanTester.ViewModels
     {
         private readonly MainViewModel _main;
 
-        private string _hpThresholdText = HealMana.HpThreshold.ToString();
         private string _manaThresholdText = HealMana.MpThreshold.ToString();
         private string _currentHp = "--";
         private string _currentMana = "--";
@@ -85,7 +84,6 @@ namespace DriverScanTester.ViewModels
         public BotViewModel(MainViewModel main)
         {
             _main = main;
-            _hpThresholdText = _main.HealManaThreshold1.ToString();
             _manaThresholdText = _main.HealManaThreshold2.ToString();
 
             // Game-dependent commands stay gated by attachment; everything that is just
@@ -174,18 +172,7 @@ namespace DriverScanTester.ViewModels
             _statsTimer = new System.Threading.Timer(_ => RefreshStats(), null, 0, 1000);
         }
 
-        public string HpThresholdText
-        {
-            get => _hpThresholdText;
-            set
-            {
-                if (SetProperty(ref _hpThresholdText, value))
-                {
-                    if (short.TryParse(value, out short val))
-                        _main.HealManaThreshold1 = val;
-                }
-            }
-        }
+        public string HpThresholdText => _main.HpPotionUseThresholdText;
 
         public string ManaThresholdText
         {
@@ -464,6 +451,8 @@ namespace DriverScanTester.ViewModels
         {
             if (e.PropertyName == nameof(MainViewModel.PidText))
                 OnPropertyChanged(nameof(PidText));
+            else if (e.PropertyName == nameof(MainViewModel.HpPotionUseThresholdText))
+                OnPropertyChanged(nameof(HpThresholdText));
         }
 
         public ICommand RunBotCommand { get; }

@@ -205,7 +205,8 @@ namespace DriverScanTester.Tests
             BotProfile profile,
             FakeMemory memory,
             Action<FakeMemory, Rig>? onNudge = null,
-            bool recoverRuntimeFailures = false)
+            bool recoverRuntimeFailures = false,
+            Func<short>? getAttachedHpThreshold = null)
         {
             var rig = new Rig { Memory = memory };
             // The workflow logs from several tasks; keep the shared log list consistent so
@@ -253,7 +254,8 @@ namespace DriverScanTester.Tests
                 profile,
                 log,
                 () => { },
-                positionSync)
+                positionSync,
+                getAttachedHpThreshold)
             {
                 RecoverRuntimeFailures = recoverRuntimeFailures,
                 TownTeleportOverride = _ =>
@@ -906,10 +908,11 @@ namespace DriverScanTester.Tests
             // The stale post-portal coordinates never refresh, so the startup resolution must
             // fail and the workflow must never enter the loop, navigate or teleport.
             var memory = new FakeMemory { Map = 36, X = 335, Y = 146, InCity = false };
-            var rig = CreateRig(CotProfile("startup-unused-exp.json"), memory);
+            var rig = CreateRig(CotProfile("startup-unused-exp.json"), memory, getAttachedHpThreshold: static () => 1297);
 
             await WaitForTaskAsync(rig.Coordinator.StartAsync(), TimeSpan.FromSeconds(20));
 
+            Assert.Contains(rig.Log, line => line.Contains("Auto-drink enabled: HP < 1297"));
             Assert.False(rig.Coordinator.IsRunning);
             Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
             Assert.Equal(string.Empty, rig.Coordinator.StartupSelectionText);

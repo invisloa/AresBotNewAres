@@ -13,6 +13,7 @@ namespace DriverScanTester.Services
     {
         private readonly GameMemoryService _memoryService;
         private readonly Action<string> _log;
+        private readonly Func<short> _getAttachedHpThreshold;
         private bool _wasDead;
         private bool _unconfirmedZeroHpLogged;
 
@@ -38,18 +39,8 @@ namespace DriverScanTester.Services
         private const byte SCAN_CODE_2 = BotConstants.HealMana.ScanCode2; // Scan code for '2'
         private const int KEYEVENTF_KEYUP = BotConstants.Keyboard.KeyEventKeyUp;
 
-        // Shared fallback/manual thresholds. MainViewModel initializes the manual
-        // values from player max HP/mana on attach; workflow instances set profile values.
-        public static short Threshold2 = BotConstants.HealMana.MpThreshold;        // Threshold for key '2' (MP?)
-        public static short Threshold1 = BotConstants.HealMana.HpThreshold;       // Threshold for key '1' (HP?)
-
-        /// <summary>True when this instance should derive thresholds from player max
-        /// HP/mana. Manual Bot Window and workflow instances disable this behavior.</summary>
-        private readonly bool _usePlayerBasedThresholds;
-
-        /// <summary>Set once player max HP/mana have been read successfully for an
-        /// instance with player-based threshold initialization enabled.</summary>
-        private bool _playerThresholdsLoaded;
+        public static short Threshold2 = BotConstants.HealMana.MpThreshold;
+        internal short HpThreshold => _getAttachedHpThreshold();
 
         [DllImport("user32.dll")]
         static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
@@ -69,55 +60,17 @@ namespace DriverScanTester.Services
         [StructLayout(LayoutKind.Sequential)]
         private struct POINT { public int X; public int Y; }
 
-        public HealManaSystem(GameMemoryService memoryService, Action<string> log, bool usePlayerBasedThresholds = true)
+        public HealManaSystem(GameMemoryService memoryService, Action<string> log, Func<short>? getAttachedHpThreshold = null)
         {
             _memoryService = memoryService;
             _log = log;
-            _usePlayerBasedThresholds = usePlayerBasedThresholds;
-
-            // Player-based initialization remains available to callers that opt in.
-            // MainViewModel initializes the manual thresholds on attach and creates this
-            // system with player-based initialization disabled.
-            if (_usePlayerBasedThresholds && !TryLoadPlayerThresholds())
-            {
-                _log("[HealMana] Player max HP/mana not readable yet — will retry while the bot runs.");
-            }
-        }
-
-        /// <summary>
-        /// Reads the player's max HP/mana once and derives the drink thresholds:
-        /// 60% of max HP for key '1' and 20% of max mana for key '2'.
-        /// Returns false while the player object or max HP is not readable (e.g. not in game).
-        /// </summary>
-        private bool TryLoadPlayerThresholds()
-        {
-            var read = _memoryService.GetMaxHpMana();
-            if (!read.Success || read.MaxHp <= 0 || read.MaxMana <= 0)
-                return false;
-
-            int maxHp = read.MaxHp;
-            int maxMana = read.MaxMana;
-            Threshold1 = (short)Math.Clamp((int)Math.Round(maxHp * BotConstants.HealMana.HpThresholdFraction), 0, short.MaxValue);
-            Threshold2 = (short)Math.Clamp((int)Math.Round(maxMana * BotConstants.HealMana.MpThresholdFraction), 0, short.MaxValue);
-            _playerThresholdsLoaded = true;
-
-            int hpPercent = (int)(BotConstants.HealMana.HpThresholdFraction * 100);
-            int mpPercent = (int)(BotConstants.HealMana.MpThresholdFraction * 100);
-            _log($"[HealMana] Player max HP {maxHp} / max Mana {maxMana} loaded once — thresholds: HP < {Threshold1} ({hpPercent}% max HP), Mana < {Threshold2} ({mpPercent}% max mana).");
-            return true;
+            _getAttachedHpThreshold = getAttachedHpThreshold ?? (static () => BotConstants.HealMana.HpThreshold);
         }
 
         public async Task Update(CancellationToken token)
         {
             try
             {
-                // For callers that opted into player-based initialization, retry the
-                // one-time max HP/mana load until it succeeds.
-                if (_usePlayerBasedThresholds && !_playerThresholdsLoaded)
-                {
-                    TryLoadPlayerThresholds();
-                }
-
                 var (val1, val2) = _memoryService.GetHealManaValues();
 
                 // --- Death detection: HP == 0 ---
@@ -205,7 +158,8 @@ namespace DriverScanTester.Services
                 // --- Logic for '1' ---
                 // Slot reserve: the last HP potion is never drunk — one must stay
                 // so the inventory slot keeps its place.
-                if (val1.HasValue && val1.Value < Threshold1)
+                short hpThreshold = HpThreshold;
+                if (val1.HasValue && val1.Value < hpThreshold)
                 {
                     if (_memoryService.GetHpPotionCount() <= BotConstants.Repot.PotionSlotReserve)
                     {
@@ -239,7 +193,7 @@ namespace DriverScanTester.Services
                 else
                 {
                     _hpReserveLogged = false;
-                    if (val1.HasValue && val1.Value >= Threshold1)
+                    if (val1.HasValue && val1.Value >= hpThreshold)
                         _hpLastHandledLowValue = null;
                 }
             }

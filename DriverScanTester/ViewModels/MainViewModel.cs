@@ -284,6 +284,7 @@ namespace DriverScanTester.ViewModels
         private AresProcessIdentity? _attachedGameClient;
         private bool _isAttached;
         public bool IsAttached => _isAttached;
+        private volatile short _attachedHpThreshold = BotConstants.HealMana.HpThreshold;
 
         /// <summary>
         /// Raised after every attach/detach transition with the new state. Lets windows
@@ -307,7 +308,7 @@ namespace DriverScanTester.ViewModels
         /// </summary>
         public MovementSynchronizationDiagnosticService MovementDiagnostic { get; }
 
-        public string HpPotionUseThresholdText => IsAttached ? HealManaThreshold1.ToString() : "--";
+        public string HpPotionUseThresholdText => IsAttached ? _attachedHpThreshold.ToString() : "--";
         public string ManaPotionUseThresholdText => IsAttached ? HealManaThreshold2.ToString() : "--";
         private int _cachedPointerSize; // 0 => unknown (lazy init)
 
@@ -554,12 +555,13 @@ namespace DriverScanTester.ViewModels
                     (int)Math.Round(maxHp.Value * BotConstants.HealMana.HpThresholdFraction),
                     0,
                     short.MaxValue);
-                HealManaThreshold1 = hpThreshold;
+                _attachedHpThreshold = hpThreshold;
+                OnPropertyChanged(nameof(HpPotionUseThresholdText));
                 result.LogLines.Add($"[HealMana] Max HP read: {maxHp.Value} -> threshold {hpThreshold}.");
             }
             else
             {
-                result.LogLines.Add($"[HealMana] HP automatic initialization FAILED — retaining fallback/current value {HealManaThreshold1}.");
+                result.LogLines.Add($"[HealMana] HP automatic initialization FAILED — using fallback threshold {_attachedHpThreshold}.");
             }
 
             if (maxMana.HasValue)
@@ -792,8 +794,8 @@ namespace DriverScanTester.ViewModels
             _movementBotTask = Task.Run(() => MovementBotLoop(token, movementForTask, cameraControllerForTask), token);
             AppendBotLog($"Bot started with Custom Route ({path.Count} points). Loop: {loop}");
 
-            // 4. Start Heal/Mana using the values initialized for the Bot Window.
-            _healManaSystem = new HealManaSystem(memoryService, AppendBotLog, usePlayerBasedThresholds: false)
+            // 4. Start Heal/Mana using the thresholds initialized on attach.
+            _healManaSystem = new HealManaSystem(memoryService, AppendBotLog, () => _attachedHpThreshold)
             {
                 PlayerDeathDetected = HandleStandalonePlayerDeath
             };
@@ -1513,6 +1515,7 @@ namespace DriverScanTester.ViewModels
             _isAttached = false;
             _attachedPid = 0;
             _attachedGameClient = null;
+            _attachedHpThreshold = BotConstants.HealMana.HpThreshold;
             OnPropertyChanged(nameof(IsAttached));
             OnPropertyChanged(nameof(HpPotionUseThresholdText));
             OnPropertyChanged(nameof(ManaPotionUseThresholdText));
@@ -3743,7 +3746,7 @@ namespace DriverScanTester.ViewModels
             AresProcessIdentity? workflowClient = _attachedGameClient;
             _workflowCoordinator = new BotWorkflowCoordinator(
                 memoryService, repotSystem, repotDetector, pathLoader, pathRunner, operationRunner,
-                profile, AppendBotLog, FocusGameWindow, positionSync)
+                profile, AppendBotLog, FocusGameWindow, positionSync, () => _attachedHpThreshold)
             {
                 PauseController = PauseController,
                 RecoverRuntimeFailures = workflowClient != null,
@@ -3765,9 +3768,7 @@ namespace DriverScanTester.ViewModels
                 {
                     OnPropertyChanged(nameof(IsWorkflowRunning));
                     OnPropertyChanged(nameof(WorkflowPhaseText));
-                    OnPropertyChanged(nameof(HealManaThreshold1));
                     OnPropertyChanged(nameof(HealManaThreshold2));
-                    OnPropertyChanged(nameof(HpPotionUseThresholdText));
                     OnPropertyChanged(nameof(ManaPotionUseThresholdText));
                 });
             };
@@ -4949,18 +4950,6 @@ namespace DriverScanTester.ViewModels
             return _profileLoader.ValidateProfile(profile);
         }
 
-        public short HealManaThreshold1
-        {
-            get => HealManaSystem.Threshold1;
-            set
-            {
-                if (HealManaSystem.Threshold1 == value) return;
-                HealManaSystem.Threshold1 = value;
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(HpPotionUseThresholdText));
-            }
-        }
-
         public short HealManaThreshold2
         {
             get => HealManaSystem.Threshold2;
@@ -5414,7 +5403,7 @@ namespace DriverScanTester.ViewModels
                             _workflowCoordinator?.IsRunning != true)
                             Interlocked.Exchange(ref _gameFailureStopHandled, 0);
                         Interlocked.Exchange(ref _standalonePlayerDeathHandled, 0);
-                        _healManaSystem = new HealManaSystem(memoryService, AppendBotLog, usePlayerBasedThresholds: false)
+                        _healManaSystem = new HealManaSystem(memoryService, AppendBotLog, () => _attachedHpThreshold)
                         {
                             PlayerDeathDetected = HandleStandalonePlayerDeath
                         };

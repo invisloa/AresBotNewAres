@@ -16,7 +16,6 @@ namespace DriverScanTester.Models
         /// </summary>
         public int MaxWeightValue { get; set; } = 0;
 
-        public int MinHp { get; set; } = BotConstants.Repot.DefaultMinHp;
         public int MinMana { get; set; } = BotConstants.Repot.DefaultMinMana;
         public int HpBuyTarget { get; set; } = BotConstants.Repot.HpBuyTarget;
         public int ManaBuyTarget { get; set; } = BotConstants.Repot.ManaBuyTarget;

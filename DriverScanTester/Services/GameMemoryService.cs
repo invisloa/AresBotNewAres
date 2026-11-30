@@ -53,6 +53,44 @@ namespace DriverScanTester.Services
         private long _lastSpeedPotionInputTicks;
         internal DateTime LastSpeedPotionInputAt => new(Interlocked.Read(ref _lastSpeedPotionInputTicks), DateTimeKind.Utc);
 
+        // Keep the before/after comparison across routes on the same game attachment.
+        private int _mageWhitePotionSpeedBeforeUse;
+        private int _mageWhitePotionActiveSpeed;
+
+        internal bool ShouldUseMageWhitePotion(int runSpeed)
+        {
+            lock (_buffInputGate)
+                return runSpeed > 0 && _mageWhitePotionSpeedBeforeUse == 0 &&
+                       runSpeed != _mageWhitePotionActiveSpeed;
+        }
+
+        internal bool TryObserveMageWhitePotionSpeed(int runSpeed, DateTime utcNow)
+        {
+            int before;
+            lock (_buffInputGate)
+            {
+                before = _mageWhitePotionSpeedBeforeUse;
+                if (before == 0 || runSpeed <= 0 || _speedPotionInputsInProgress != 0 ||
+                    (utcNow - LastSpeedPotionInputAt).TotalMilliseconds < BotConstants.SpeedPotion.PostPotionDelayMs)
+                    return false;
+
+                _mageWhitePotionActiveSpeed = runSpeed;
+                _mageWhitePotionSpeedBeforeUse = 0;
+            }
+
+            string outcome = runSpeed == before
+                ? "Speed stayed the same. Treating the white potion as already active."
+                : "Speed changed. Treating the white potion as newly applied.";
+            _log($"[SpeedPot] Mage white potion run speed {before}->{runSpeed}. {outcome}");
+            return true;
+        }
+
+        internal void DiscardMageWhitePotionObservation()
+        {
+            lock (_buffInputGate)
+                _mageWhitePotionSpeedBeforeUse = 0;
+        }
+
         internal bool TryReserveAutoBuffInput(out string? owner)
         {
             lock (_buffInputGate)
@@ -96,12 +134,20 @@ namespace DriverScanTester.Services
 
         // A press holds a reservation for its full synchronous send. Movement and Weight
         // Dump may both drink as before, while Automatic Buffs waits for all sends to finish.
-        internal bool TryExecuteSpeedPotionInput(Action send, Func<DateTime> utcNow)
+        internal bool TryExecuteSpeedPotionInput(Action send, Func<DateTime> utcNow, int? mageRunSpeedBeforeUse = null)
         {
             lock (_buffInputGate)
             {
                 if (_autoBuffInputReserved)
                     return false;
+
+                if (mageRunSpeedBeforeUse is int before)
+                {
+                    if (!ShouldUseMageWhitePotion(before))
+                        return false;
+                    _mageWhitePotionSpeedBeforeUse = before;
+                }
+
                 _speedPotionInputsInProgress++;
             }
 

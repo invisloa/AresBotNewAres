@@ -36,9 +36,6 @@ namespace DriverScanTester.Models
         public int MinManaPotions { get; set; } = BotConstants.Repot.DefaultMinManaPotions;
         /// <summary>Weight ratio (current/max) above which repot is triggered.</summary>
         public float MaxWeightRatio { get; set; } = BotConstants.Repot.DefaultMaxWeightRatio;
-        /// <summary>HP floor: the heal bot drinks an HP potion when HP drops below this.
-        /// Repot is only triggered at/below this value when HP potions are exhausted.</summary>
-        public int MinHp { get; set; } = BotConstants.Repot.DefaultMinHp;
         /// <summary>Mana floor: the heal bot drinks a mana potion when mana drops below this.
         /// Repot is only triggered at/below this value when mana potions are exhausted.</summary>
         public int MinMana { get; set; } = BotConstants.Repot.DefaultMinMana;
@@ -70,7 +67,6 @@ namespace DriverScanTester.Models
                 MinHpPotions = MinHpPotions,
                 MinManaPotions = MinManaPotions,
                 MaxWeightRatio = MaxWeightRatio,
-                MinHp = MinHp,
                 MinMana = MinMana,
                 HpBuyTarget = HpBuyTarget,
                 ManaBuyTarget = ManaBuyTarget,

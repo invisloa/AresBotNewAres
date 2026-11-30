@@ -215,16 +215,6 @@ namespace DriverScanTester
             /// <summary>Attack speed value at which bot drinks speed potions (key 6 + key 7).</summary>
             public const short AttackSpeedThreshold = 16384; //16341 +2 speed //16384 +3 speed (archer bos+giko)
 
-            /// <summary>
-            /// Sorcerer/Mage buff detection by RUN speed (the white potion raises run speed,
-            /// not attack speed). BYTE at <see cref="MemoryOffsets.RunSpeed"/>
-            /// (<c>[Ares.exe + 0x489BC8] + 0xEFA</c>).
-            /// The bot drinks the white potion ONLY when the read equals this value
-            /// (0xB3 = 179 = +0 run speed). Any other value means the buff is active and the
-            /// potion is not pressed again — the value after drinking is irrelevant.
-            /// </summary>
-            public const byte RunSpeedNoPotionValue = 0xB3; // 179 = +0 run speed (normal)
-
             /// <summary>Interval in seconds between attack-speed checks.</summary>
             public const double CheckIntervalSeconds = 5.0;
 
@@ -1019,8 +1009,6 @@ namespace DriverScanTester
             public const ulong MaxWeight = 0xC74;
             // Run speed is a single BYTE (lock-tool name: A_RunSpeed, ValueType = Byte):
             //   [Ares.exe + 0x489BC8] + 0xEFA
-            // Verified live: 0xB3 (179) = +0 run speed. SpeedPotion.RunSpeedNoPotionValue is
-            // the only trigger value (the post-potion value is irrelevant).
             public const ulong RunSpeed = 0xEFA;
             public const ulong SkillSpeed = 0xACA;
             public const ulong Animation1 = 0x3ba;
@@ -1301,15 +1289,14 @@ namespace DriverScanTester
             /// <summary>Scan code for key '2'.</summary>
             public const byte ScanCode2 = 0x03;
 
-            /// <summary>Fallback HP threshold below which key '1' is pressed. Retained
-            /// when player max HP cannot be read while opening the manual Bot Window.</summary>
+            /// <summary>Fallback HP potion threshold when max HP cannot be read on attach.</summary>
             public const short HpThreshold = 666;
 
             /// <summary>Fallback MP threshold below which key '2' is pressed. Retained
             /// when player max mana cannot be read while opening the manual Bot Window.</summary>
             public const short MpThreshold = 150;
 
-            /// <summary>Fraction of the player's max HP used to initialize the manual Bot Window HP threshold.</summary>
+            /// <summary>Fraction of the player's max HP used to set the HP potion threshold on attach.</summary>
             public const double HpThresholdFraction = 0.6;
 
             /// <summary>Fraction of the player's max mana used to initialize the manual Bot Window mana threshold.</summary>
@@ -1918,9 +1905,6 @@ namespace DriverScanTester
 
             /// <summary>Default weight ratio threshold (current/max).</summary>
             public const float DefaultMaxWeightRatio = 0.85f;
-
-            /// <summary>Default HP threshold for repot trigger.</summary>
-            public const int DefaultMinHp = 500;
 
             /// <summary>Default Mana threshold for repot trigger.</summary>
             public const int DefaultMinMana = 100;

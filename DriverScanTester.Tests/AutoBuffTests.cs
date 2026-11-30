@@ -361,13 +361,13 @@ namespace DriverScanTester.Tests
             var rig = CreateRig();
             rig.AllowSpeedPotionBuff = true;
             var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
-            _memory.Set(runSpeed, [BotConstants.SpeedPotion.RunSpeedNoPotionValue]);
+            _memory.Set(runSpeed, [170]);
             rig.OnPotion = key =>
             {
                 if (key == GameInput.VK_6)
                 {
                     SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 8);
-                    _memory.Set(runSpeed, [(byte)(BotConstants.SpeedPotion.RunSpeedNoPotionValue + 1)]);
+                    _memory.Set(runSpeed, [201]);
                 }
                 else
                     SetPlayerShort(BotConstants.MemoryOffsets.RedPotionsCount, 6);
@@ -388,13 +388,79 @@ namespace DriverScanTester.Tests
             Assert.Equal((short)1901, Load(buff));
         }
 
+        [Theory]
+        [InlineData(179, 179, true)]
+        [InlineData(198, 198, false)]
+        [InlineData(172, 201, true)]
+        [InlineData(162, 179, true)]
+        public async Task WhitePotionStoresPostUseSpeedAcrossRoutes(byte speedBefore, byte speedAfter, bool consumed)
+        {
+            var memory = _memory.CreateService(_log.Add);
+            var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
+            SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 4);
+            _memory.Set(runSpeed, [speedBefore]);
+            var firstRoute = new Rig(memory, null, _log.Add);
+            firstRoute.OnPotion = _ =>
+            {
+                if (consumed)
+                    SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 3);
+                _memory.Set(runSpeed, [speedAfter]);
+            };
+
+            await firstRoute.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, firstRoute.PotionKeys);
+            string expected = speedBefore == speedAfter ? "already active" : "newly applied";
+            Assert.Contains(_log, line => line.Contains($"{speedBefore}->{speedAfter}") && line.Contains(expected));
+
+            // A route change must keep remembering the same active speed.
+            var nextRoute = new Rig(memory, null, _log.Add) { Now = Start.AddSeconds(5) };
+            await nextRoute.Update(CancellationToken.None);
+            Assert.Empty(nextRoute.PotionKeys);
+            Assert.Equal(consumed ? 3 : 4, memory.GetWhitePotionCount());
+
+            byte changedSpeed = speedBefore != speedAfter ? speedBefore : (byte)(speedAfter - 1);
+            _memory.Set(runSpeed, [changedSpeed]);
+            var laterRoute = new Rig(memory, null, _log.Add) { Now = Start.AddMinutes(3) };
+            laterRoute.OnPotion = _ => _memory.Set(runSpeed, [speedAfter]);
+            await laterRoute.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, laterRoute.PotionKeys);
+        }
+
+        [Theory]
+        [InlineData(173)]
+        [InlineData(205)]
+        public async Task WhitePotionWaitsForReadablePostUseSpeed(byte validSpeedAfter)
+        {
+            const byte speedBefore = 173;
+            var memory = _memory.CreateService(_log.Add);
+            var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
+            _memory.Set(runSpeed, [speedBefore]);
+            var firstRoute = new Rig(memory, null, _log.Add);
+            firstRoute.OnPotion = _ => _memory.FailRead(runSpeed);
+
+            await firstRoute.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, firstRoute.PotionKeys);
+            Assert.Contains(_log, line => line.Contains("Waiting for a valid post-use run-speed reading"));
+
+            var unreadableRoute = new Rig(memory, null, _log.Add) { Now = Start.AddSeconds(5) };
+            await unreadableRoute.Update(CancellationToken.None);
+            Assert.Empty(unreadableRoute.PotionKeys);
+
+            _memory.RestoreRead(runSpeed);
+            _memory.Set(runSpeed, [validSpeedAfter]);
+            var nextRoute = new Rig(memory, null, _log.Add) { Now = Start.AddSeconds(10) };
+            await nextRoute.Update(CancellationToken.None);
+            Assert.Empty(nextRoute.PotionKeys);
+            Assert.Contains(_log, line => line.Contains($"Mage white potion run speed {speedBefore}->{validSpeedAfter}"));
+        }
+
         [Fact]
         public async Task HealAndManaInputsStillRunDuringAnAutomaticBuffCast()
         {
             Add('4');
             var rig = CreateRig();
-            var heal = new RecordingHealMana(rig.Memory);
-            SetPlayerShort(BotConstants.MemoryOffsets.Hp, 1);
+            var heal = new RecordingHealMana(rig.Memory, static () => 1297);
+            SetPlayerShort(BotConstants.MemoryOffsets.Hp, 999);
             SetPlayerShort(BotConstants.MemoryOffsets.Mana, 1);
             SetPlayerShort(BotConstants.MemoryOffsets.InventorySlotHPCount, 5);
             SetPlayerShort(BotConstants.MemoryOffsets.ManaPotionsCount, 5);
@@ -747,7 +813,7 @@ namespace DriverScanTester.Tests
             AssertBuffInputReleased(rig.Memory);
             Assert.Contains(_log, line => line.Contains(reason));
             if (newValues == 0)
-                Assert.Contains(_log, line => line.Contains("while this buff is inactive"));
+                Assert.Contains(_log, line => line.Contains("Waiting for an active buff to expire"));
             rig.Now = rig.Now.AddSeconds(5);
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             Assert.Equal(Enumerable.Repeat((int)'4', newValues == 0 ? 8 : 3)
@@ -861,6 +927,62 @@ namespace DriverScanTester.Tests
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             Assert.Equal(Enumerable.Repeat((int)'4', 19), rig.Keys);
             Assert.Contains(_log, line => line.Contains("Rebuff successful"));
+        }
+
+        [Fact]
+        public async Task LearningInterruptedByTargetAcquisitionRetriesWhenCombatClears()
+        {
+            var buff = Add('4');
+            var rig = CreateRig();
+            rig.OnCast = _ => SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 78);
+
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Single(rig.Keys);
+            Assert.Null(Load(buff));
+            Assert.Contains(_log, line => line.Contains("Will retry in 30 seconds"));
+            AssertBuffInputReleased(rig.Memory);
+            DateTime failure = rig.Now;
+
+            SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 0);
+            rig.Now = failure.AddSeconds(25);
+            Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+
+            SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 78);
+            rig.Now = failure.AddSeconds(30);
+            Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+
+            SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 0);
+            rig.Now = failure.AddSeconds(35);
+            rig.OnCast = _ => SetSlots(1144);
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Equal((short)1144, Load(buff));
+
+            SetSlots();
+            rig.Now = rig.Now.AddSeconds(5);
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Contains(_log, line => line.Contains("Rebuff successful"));
+        }
+
+        [Fact]
+        public async Task LearningWaitsForAnUnidentifiedActiveBuffToExpire()
+        {
+            var buff = Add('4');
+            SetSlots(1144);
+            var rig = CreateRig();
+
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Null(Load(buff));
+            Assert.Equal(8, rig.Keys.Count);
+
+            rig.Now = rig.Now.AddSeconds(30);
+            Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Equal(8, rig.Keys.Count);
+
+            SetSlots();
+            rig.Now = rig.Now.AddSeconds(5);
+            rig.OnCast = _ => SetSlots(1144);
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Equal((short)1144, Load(buff));
         }
 
         [Theory]
@@ -1149,7 +1271,8 @@ namespace DriverScanTester.Tests
 
         public void Dispose() => _directory.Delete(recursive: true);
 
-        private sealed class RecordingHealMana(GameMemoryService memory) : HealManaSystem(memory, _ => { }, false)
+        private sealed class RecordingHealMana(GameMemoryService memory, Func<short> getAttachedHpThreshold)
+            : HealManaSystem(memory, _ => { }, getAttachedHpThreshold)
         {
             public List<byte> Keys { get; } = new();
 

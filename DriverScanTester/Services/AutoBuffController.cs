@@ -77,7 +77,8 @@ namespace DriverScanTester.Services
         internal bool NeedsCast(BuffState buff, Snapshot snapshot, DateTime now)
         {
             if (buff.Value is not short expected)
-                return !buff.LearningAttempted;
+                return !buff.LearningAttempted && now >= buff.RetryAfter &&
+                       !(buff.LearningWaitForExpiration?.IsSubsetOf(snapshot.Values) ?? false);
 
             if (snapshot.Values.Contains(expected))
             {
@@ -123,15 +124,27 @@ namespace DriverScanTester.Services
             }
 
             buff.LearningAttempted = true;
+            buff.LearningWaitForExpiration = null;
             _log($"[AutoBuff] Learning {buff.Description}. Before=[{string.Join(",", before.Slots)}]");
         }
 
-        internal bool TryGetCandidate(PlayerClass playerClass, BuffState buff, Snapshot before, Snapshot after, out short value)
+        internal bool TryGetCandidate(PlayerClass playerClass, BuffState buff, Snapshot before, Snapshot after,
+            DateTime now, out short value)
         {
             value = 0;
             short[] added = after.Values.Except(before.Values).ToArray();
             if (added.Length == 0)
-                return FailLearning(buff, "no new value detected. Start the bot while this buff is inactive");
+            {
+                const string reason = "no new value detected";
+                if (after.Values.Count == 0)
+                    return FailLearning(buff, reason);
+
+                // A cast can refresh an already active buff without changing its slot value.
+                // Wait for an existing value to disappear before risking another refresh.
+                buff.LearningWaitForExpiration = after.Values;
+                DeferLearning(buff, reason, now, "Waiting for an active buff to expire before trying again.");
+                return false;
+            }
             if (added.Length > 1)
                 return FailLearning(buff, $"multiple new values detected [{string.Join(",", added)}]");
             if (GetBuffs(playerClass).Any(other => other != buff && other.Value == added[0]))
@@ -171,7 +184,7 @@ namespace DriverScanTester.Services
         {
             if (!buff.Value.HasValue)
             {
-                FailLearning(buff, reason);
+                DeferLearning(buff, reason, now, "Will retry in 30 seconds when casting is safe.");
                 return;
             }
 
@@ -181,6 +194,13 @@ namespace DriverScanTester.Services
                 ? "Retry in 30 seconds."
                 : "Renewal suspended until the buff reappears or the workflow restarts.";
             _log($"[AutoBuff] Rebuff failed for {buff.Description}: {reason}. {retry}");
+        }
+
+        private void DeferLearning(BuffState buff, string reason, DateTime now, string retry)
+        {
+            buff.LearningAttempted = false;
+            buff.RetryAfter = now + BotConstants.AutoBuff.RetryDelay;
+            _log($"[AutoBuff] Learning failed for {buff.Description}: {reason}. {retry}");
         }
 
         private bool FailLearning(BuffState buff, string reason)
@@ -214,6 +234,7 @@ namespace DriverScanTester.Services
             internal short? Value { get; set; }
             internal string Description { get; } = $"'{name}' key={GameInput.FormatVirtualKey(key)}";
             internal bool LearningAttempted { get; set; }
+            internal HashSet<short>? LearningWaitForExpiration { get; set; }
             internal bool MissingReported { get; set; }
             internal int RebuffFailures { get; set; }
             internal DateTime RetryAfter { get; set; }
