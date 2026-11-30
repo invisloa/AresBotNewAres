@@ -282,7 +282,7 @@ namespace DriverScanTester.Tests
             rig.OnCast = _ => SetSlots(1224);
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(originalKey, Assert.Single(rig.Keys));
+            AssertInitialBursts(rig, originalKey);
             var state = Assert.Single(controller.GetBuffs(playerClass));
             Assert.Equal(originalId, state.Id);
             Assert.Equal((short)1224, state.Value);
@@ -291,20 +291,49 @@ namespace DriverScanTester.Tests
         [Theory]
         [InlineData((short)1452)]
         [InlineData(short.MinValue)]
-        public async Task LearnsExactlyOneNewInt16ValueWithOnePress(short value)
+        public async Task LearnsExactlyOneNewInt16ValueAfterThreeTaps(short value)
         {
             var buff = Add('4');
             SetSlots(720, 810);
             var rig = CreateRig();
-            rig.OnCast = _ => SetSlots(810, 720, value);
+            rig.OnCast = _ =>
+            {
+                SetSlots(810, 720, value);
+                rig.Now = rig.Now.AddMilliseconds(20);
+            };
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(new[] { (int)'4' }, rig.Keys);
+            AssertInitialBursts(rig, '4');
             Assert.Equal(value, Load(buff));
-            Assert.Equal(Start.AddMilliseconds(200), Assert.Single(rig.CastTimes));
-            Assert.Equal(Start.AddMilliseconds(2300), rig.Now);
+            Assert.Equal(new[] { 200, 300, 400 }.Select(ms => Start.AddMilliseconds(ms)), rig.CastTimes);
+            Assert.Equal(Start.AddMilliseconds(2520), rig.Now);
             Assert.Equal(1, rig.Delays.Count(ms => ms == 200));
             Assert.False(rig.IsAutoBuffCastActive);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task MissingBuffAfterThreeTapsTriggersFiveFasterTaps(bool learned)
+        {
+            const short value = 1452;
+            var buff = Add('4');
+            if (learned)
+                Learn(buff, value);
+            var rig = CreateRig();
+            rig.OnCast = _ =>
+            {
+                if (rig.Keys.Count == 4)
+                    SetSlots(value);
+                rig.Now = rig.Now.AddMilliseconds(20);
+            };
+
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Equal(Enumerable.Repeat((int)'4', 8), rig.Keys);
+            Assert.Equal(new[] { 200, 300, 400, 2420, 2470, 2520, 2570, 2620 }
+                .Select(ms => Start.AddMilliseconds(ms)), rig.CastTimes);
+            Assert.Equal(value, Load(buff));
+            Assert.Contains(_log, line => line.Contains(learned ? "Rebuff successful" : "Learned 'Buff 4'"));
         }
 
         [Fact]
@@ -318,7 +347,7 @@ namespace DriverScanTester.Tests
             await rig.Update(CancellationToken.None);
 
             Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
-            Assert.Equal((int)'4', Assert.Single(rig.Keys));
+            AssertInitialBursts(rig, '4');
             Assert.Equal((short)1901, Load(buff));
             Assert.False(rig.IsAttackKeyHeld);
             Assert.Empty(rig.PotionKeys);
@@ -355,7 +384,7 @@ namespace DriverScanTester.Tests
 
             rig.Now = lastInput.AddMilliseconds(2000);
             await rig.Update(CancellationToken.None);
-            Assert.Equal((int)'4', Assert.Single(rig.Keys));
+            AssertInitialBursts(rig, '4');
             Assert.Equal((short)1901, Load(buff));
         }
 
@@ -388,13 +417,14 @@ namespace DriverScanTester.Tests
             var entries = keys.Select(key => Add(key)).ToArray();
             SetSlots(720);
             var rig = CreateRig();
-            rig.OnCast = key => SetSlot(rig.Keys.Count, (short)(key + 1500));
+            rig.OnCast = key => SetSlot(Array.IndexOf(keys, key) + 1, (short)(key + 1500));
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(keys, rig.Keys);
+            AssertInitialBursts(rig, keys);
             Assert.Equal(keys.Select(key => (short?)(key + 1500)), entries.Select(entry => Load(entry)));
             Assert.Equal(1, rig.Delays.Count(ms => ms == 200));
-            Assert.Equal(Enumerable.Range(0, keys.Length).Select(index => Start.AddMilliseconds(200 + 2100 * index)), rig.CastTimes);
+            Assert.Equal(Enumerable.Range(0, keys.Length).SelectMany(index => new[] { 200, 300, 400 }
+                .Select(ms => Start.AddMilliseconds(ms + 2300 * index))), rig.CastTimes);
             Assert.Contains(_log, line => line.Contains("Before=[720,1552,1553"));
         }
 
@@ -437,7 +467,7 @@ namespace DriverScanTester.Tests
             rig.OnCast = key => SetSlot(key == '5' ? 4 : 5, key == '5' ? (short)2910 : (short)3521);
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(bothExpire ? new[] { (int)'5', '9' } : new[] { (int)'5' }, rig.Keys);
+            AssertInitialBursts(rig, bothExpire ? new[] { (int)'5', '9' } : new[] { (int)'5' });
             Assert.Equal(1, rig.Delays.Count(ms => ms == 200));
             Assert.Equal((short)2910, Load(second));
             Assert.Equal((short)3521, Load(third));
@@ -452,7 +482,7 @@ namespace DriverScanTester.Tests
             rig.OnCast = _ => SetSlots(1452, 2910);
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(new[] { (int)'4' }, rig.Keys);
+            AssertInitialBursts(rig, '4');
         }
 
         [Fact]
@@ -475,7 +505,7 @@ namespace DriverScanTester.Tests
             var followingRoute = CreateRig(controller);
             followingRoute.OnCast = _ => SetSlots(125);
             Assert.True(await followingRoute.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(new[] { (int)'4' }, followingRoute.Keys);
+            AssertInitialBursts(followingRoute, '4');
             Assert.Contains(_log, line => line.Contains("Rebuff successful"));
 
             var restart = CreateRig();
@@ -490,7 +520,7 @@ namespace DriverScanTester.Tests
                     SetSlots(225, 321);
             };
             Assert.True(await restart.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(new[] { (int)'4', '5' }, restart.Keys);
+            AssertInitialBursts(restart, '4', '5');
             Assert.Equal((short)321, Load(failed));
             Assert.Equal((short)225, Load(successful));
         }
@@ -630,7 +660,7 @@ namespace DriverScanTester.Tests
                 Assert.Equal(Start, memory.LastSpeedPotionInputAt);
                 rig.OnCast = key => SetSlots(key == '5' ? new short[] { 1204 } : new short[] { 1204, 1423 });
                 Assert.True(await rig.TryCastAutoBuffsAsync(cts.Token)); // A known buff can renew immediately.
-                Assert.Equal((int)'5', Assert.Single(rig.Keys));
+                AssertInitialBursts(rig, '5');
                 Assert.Null(Load(unlearned));
             }
             finally
@@ -663,7 +693,7 @@ namespace DriverScanTester.Tests
             rig.Now = lastPotionInput.AddMilliseconds(2000);
             rig.OnCast = _ => SetSlots(1423);
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal((int)'4', Assert.Single(rig.Keys));
+            AssertInitialBursts(rig, '4');
             Assert.Equal((short)1423, Load(buff));
             AssertBuffInputReleased(memory);
         }
@@ -707,7 +737,7 @@ namespace DriverScanTester.Tests
             };
             rig.OnDelay = () =>
             {
-                if (newValues == 1 && rig.Now == Start.AddMilliseconds(2300))
+                if (newValues == 1 && rig.Now == Start.AddMilliseconds(2500))
                     SetSlot(2, 0);
             };
 
@@ -718,9 +748,10 @@ namespace DriverScanTester.Tests
             Assert.Contains(_log, line => line.Contains(reason));
             if (newValues == 0)
                 Assert.Contains(_log, line => line.Contains("while this buff is inactive"));
-            rig.Now = Start.AddSeconds(5);
+            rig.Now = rig.Now.AddSeconds(5);
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(new[] { (int)'4', '5' }, rig.Keys);
+            Assert.Equal(Enumerable.Repeat((int)'4', newValues == 0 ? 8 : 3)
+                .Concat(Enumerable.Repeat((int)'5', 3)), rig.Keys);
         }
 
         [Fact]
@@ -741,8 +772,8 @@ namespace DriverScanTester.Tests
         [Theory]
         [InlineData("monitor", 0)]
         [InlineData("before", 0)]
-        [InlineData("after", 1)]
-        [InlineData("confirmation", 1)]
+        [InlineData("after", 3)]
+        [InlineData("confirmation", 3)]
         public async Task PartialSlotReadNeverAuthorizesOrConfirmsLearning(string window, int casts)
         {
             var buff = Add('4');
@@ -752,8 +783,8 @@ namespace DriverScanTester.Tests
             {
                 "monitor" => Start,
                 "before" => Start.AddMilliseconds(200),
-                "after" => Start.AddMilliseconds(2200),
-                _ => Start.AddMilliseconds(2300)
+                "after" => Start.AddMilliseconds(2400),
+                _ => Start.AddMilliseconds(2500)
             };
             rig.OnCast = _ => SetSlots(111);
             rig.OnDelay = () =>
@@ -770,7 +801,7 @@ namespace DriverScanTester.Tests
             SetSlots();
             rig.Now = Start.AddSeconds(5);
             await rig.TryCastAutoBuffsAsync(CancellationToken.None);
-            Assert.Single(rig.Keys);
+            AssertInitialBursts(rig, '4');
             Assert.Equal(casts == 0 ? (short?)111 : null, Load(buff));
         }
 
@@ -792,7 +823,7 @@ namespace DriverScanTester.Tests
             SetSlot(0, 0);
             rig.OnCast = _ => SetSlot(0, 2000);
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Single(rig.Keys);
+            AssertInitialBursts(rig, '4');
             Assert.Equal((short)2000, Load(buff));
         }
 
@@ -816,7 +847,7 @@ namespace DriverScanTester.Tests
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             rig.Now = firstFailure.AddMinutes(1).AddSeconds(5);
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(2, rig.Keys.Count);
+            Assert.Equal(Enumerable.Repeat((int)'4', 16), rig.Keys);
             Assert.Equal((short)1452, Load(buff));
             Assert.Contains(_log, line => line.Contains("Retry in 30 seconds"));
             Assert.Contains(_log, line => line.Contains("Renewal suspended"));
@@ -828,7 +859,7 @@ namespace DriverScanTester.Tests
             rig.Now = rig.Now.AddSeconds(5);
             rig.OnCast = _ => SetSlots(1452);
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Equal(3, rig.Keys.Count);
+            Assert.Equal(Enumerable.Repeat((int)'4', 19), rig.Keys);
             Assert.Contains(_log, line => line.Contains("Rebuff successful"));
         }
 
@@ -904,7 +935,7 @@ namespace DriverScanTester.Tests
                     restore = () => SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 0);
                     break;
                 case "DoT":
-                    rig.DotOpeningController.BeginEncounter(51, Class, 2, 500, Start);
+                    rig.DotOpeningController.BeginEncounter(51, Class, 500);
                     restore = () => rig.DotOpeningController.Cancel("test");
                     break;
                 case "grouping":
@@ -978,7 +1009,7 @@ namespace DriverScanTester.Tests
             state.SetValue(loot, originalState);
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            Assert.Single(rig.Keys);
+            AssertInitialBursts(rig, '4');
             Assert.True(loot.TryReserveInputForAutoBuff());
             loot.ReleaseInputForAutoBuff();
             AssertBuffInputReleased(memory);
@@ -1038,6 +1069,9 @@ namespace DriverScanTester.Tests
             Assert.True(memory.TryReserveWeightDumpInput());
             memory.ReleaseWeightDumpInput();
         }
+
+        private static void AssertInitialBursts(Rig rig, params int[] keys) =>
+            Assert.Equal(keys.SelectMany(key => Enumerable.Repeat(key, 3)), rig.Keys);
 
         [Fact]
         public async Task CastOwnsCameraAndResetsStuckProgressWithoutRestartingW()

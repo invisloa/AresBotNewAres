@@ -217,6 +217,7 @@ namespace DriverScanTester.Services
             if (!controller.HasFreeSlot(playerClass, before))
                 return false;
 
+            DateTime firstTapAt;
             lock (_inputLock)
             {
                 token.ThrowIfCancellationRequested();
@@ -227,6 +228,7 @@ namespace DriverScanTester.Services
                     ReportAutoBuffDeferral("Learning deferred: waiting for the speed potion effect to settle.");
                     return true;
                 }
+                firstTapAt = AutoBuffNow;
                 if (!SendAutoBuffKey(buff.Key))
                 {
                     _log($"[AutoBuff] Activation deferred for {buff.Description}: no scan code for this key.");
@@ -237,19 +239,36 @@ namespace DriverScanTester.Services
 
             try
             {
-                string? interruption = await ObserveAutoBuffCastAsync(
-                    BotConstants.AutoBuff.CastSettleMs, playerClass, map, potionCounts, token);
-                if (interruption != null)
+                bool fallback = false;
+                AutoBuffController.Snapshot after;
+                string? interruption;
+                while (true)
                 {
-                    controller.FailCast(buff, interruption, AutoBuffNow);
-                    return false;
-                }
+                    interruption = await CompleteAutoBuffBurstAsync(buff.Key,
+                        fallback ? BotConstants.AutoBuff.FallbackTapCount : BotConstants.AutoBuff.InitialTapCount - 1,
+                        fallback ? BotConstants.AutoBuff.FallbackTapIntervalMs : BotConstants.AutoBuff.InitialTapIntervalMs,
+                        fallback ? null : firstTapAt, playerClass, map, potionCounts, token);
+                    if (interruption != null)
+                    {
+                        controller.FailCast(buff, interruption, AutoBuffNow);
+                        return false;
+                    }
 
-                var after = AutoBuffController.Snapshot.Read(_memoryService);
-                if (after == null)
-                {
-                    controller.FailCast(buff, "AFTER buff slots unreadable", AutoBuffNow);
-                    return false;
+                    var snapshot = AutoBuffController.Snapshot.Read(_memoryService);
+                    if (snapshot == null)
+                    {
+                        controller.FailCast(buff, "AFTER buff slots unreadable", AutoBuffNow);
+                        return false;
+                    }
+                    after = snapshot;
+                    bool observedBuff = learning
+                        ? !after.Values.IsSubsetOf(before.Values)
+                        : after.Values.Contains(buff.Value!.Value);
+                    if (fallback || observedBuff || !controller.HasFreeSlot(playerClass, after))
+                        break;
+
+                    fallback = true;
+                    _log($"[AutoBuff] No buff detected for {buff.Description} after {BotConstants.AutoBuff.InitialTapCount} taps. Trying {BotConstants.AutoBuff.FallbackTapCount} taps {BotConstants.AutoBuff.FallbackTapIntervalMs} ms apart.");
                 }
                 if (!learning)
                 {
@@ -287,6 +306,36 @@ namespace DriverScanTester.Services
                 controller.FailCast(buff, "cast interrupted by cancellation", AutoBuffNow);
                 throw;
             }
+        }
+
+        private async Task<string?> CompleteAutoBuffBurstAsync(int key, int remainingTaps, int intervalMs,
+            DateTime? lastTapAt, PlayerClass playerClass, int map, (short Red, short White)? potionCounts,
+            CancellationToken token)
+        {
+            for (int tap = 0; tap < remainingTaps; tap++)
+            {
+                if (lastTapAt is DateTime previousTap)
+                {
+                    // The synchronous key hold counts toward the interval between key-down events.
+                    int delay = (int)Math.Ceiling((previousTap.AddMilliseconds(intervalMs) - AutoBuffNow).TotalMilliseconds);
+                    if (delay > 0)
+                        await DelayAutoBuffAsync(delay, token);
+                }
+
+                lock (_inputLock)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string? interruption = GetAutoBuffInterruption(playerClass, map, potionCounts);
+                    if (interruption != null)
+                        return interruption;
+
+                    lastTapAt = AutoBuffNow;
+                    if (!SendAutoBuffKey(key))
+                        return "no scan code for this key";
+                }
+            }
+
+            return await ObserveAutoBuffCastAsync(BotConstants.AutoBuff.CastSettleMs, playerClass, map, potionCounts, token);
         }
 
         private async Task<string?> ObserveAutoBuffCastAsync(

@@ -175,8 +175,7 @@ namespace DriverScanTester.ViewModels
                     OnPropertyChanged(nameof(SelectedDotOpeningClass));
                     OnPropertyChanged(nameof(DotOpeningEnabled));
                     OnPropertyChanged(nameof(DotOpeningInputsEnabled));
-                    OnPropertyChanged(nameof(DotOpeningAttackCount));
-                    OnPropertyChanged(nameof(DotOpeningAttackIntervalMs));
+                    OnPropertyChanged(nameof(DotOpeningAttackDurationMs));
                     LoadAutoBuffs();
                     LoadProfileIntoEditor();
                     CommandManager.InvalidateRequerySuggested();
@@ -497,8 +496,7 @@ namespace DriverScanTester.ViewModels
                 if (!SetProperty(ref _selectedDotOpeningClass, value)) return;
                 OnPropertyChanged(nameof(DotOpeningEnabled));
                 OnPropertyChanged(nameof(DotOpeningInputsEnabled));
-                OnPropertyChanged(nameof(DotOpeningAttackCount));
-                OnPropertyChanged(nameof(DotOpeningAttackIntervalMs));
+                OnPropertyChanged(nameof(DotOpeningAttackDurationMs));
             }
         }
 
@@ -532,29 +530,14 @@ namespace DriverScanTester.ViewModels
         /// </summary>
         public bool DotOpeningInputsEnabled => CurrentProfile != null && DotOpeningEnabled;
 
-        public IReadOnlyList<int> DotOpeningAttackCountOptions { get; } =
-            new[] { DotOpeningSettings.MinSkill4AttackCount, DotOpeningSettings.MaxSkill4AttackCount };
-
-        public int DotOpeningAttackCount
+        public int DotOpeningAttackDurationMs
         {
-            get => DisplayedDotOpeningSettings.Skill4AttackCount;
+            get => DisplayedDotOpeningSettings.AttackDurationMs;
             set
             {
-                if (CurrentProfile == null || DisplayedDotOpeningSettings.Skill4AttackCount == value)
+                if (CurrentProfile == null || DisplayedDotOpeningSettings.AttackDurationMs == value)
                     return;
-                GetOrCreateDisplayedDotOpeningSettings().Skill4AttackCount = value;
-                OnPropertyChanged();
-            }
-        }
-
-        public int DotOpeningAttackIntervalMs
-        {
-            get => DisplayedDotOpeningSettings.AttackIntervalMs;
-            set
-            {
-                if (CurrentProfile == null || DisplayedDotOpeningSettings.AttackIntervalMs == value)
-                    return;
-                GetOrCreateDisplayedDotOpeningSettings().AttackIntervalMs = value;
+                GetOrCreateDisplayedDotOpeningSettings().AttackDurationMs = value;
                 OnPropertyChanged();
             }
         }

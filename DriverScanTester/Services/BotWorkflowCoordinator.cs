@@ -1353,10 +1353,10 @@ namespace DriverScanTester.Services
             // Keep the full repot retry budget for shortages in the other supplies.
             int redPots = _memoryService.GetRedPotionCount();
             int whitePots = _memoryService.GetWhitePotionCount();
-            bool otherSuppliesMissing = snapshot.HpPotions < _repotSystem.HpBuyTarget ||
-                snapshot.ManaPotions < _repotSystem.ManaBuyTarget ||
-                redPots < _repotSystem.RedBuyTarget;
-            if (!otherSuppliesMissing && whitePots < _repotSystem.WhiteBuyTarget)
+            bool otherSuppliesMissing = RepotSystem.IsPotionTargetMissing(snapshot.HpPotions, _repotSystem.HpBuyTarget) ||
+                RepotSystem.IsPotionTargetMissing(snapshot.ManaPotions, _repotSystem.ManaBuyTarget) ||
+                RepotSystem.IsPotionTargetMissing(redPots, _repotSystem.RedBuyTarget);
+            if (!otherSuppliesMissing && RepotSystem.IsPotionTargetMissing(whitePots, _repotSystem.WhiteBuyTarget))
             {
                 _log($"[Repot] White potion stock is still {whitePots}/{_repotSystem.WhiteBuyTarget} after the shop purchase attempts. Check the shop and restart the workflow.");
                 _postRepotVerifyRetryCount = 0;

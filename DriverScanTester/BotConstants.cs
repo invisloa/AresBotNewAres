@@ -252,6 +252,10 @@ namespace DriverScanTester
             public static readonly TimeSpan SpeedPotionSettle = TimeSpan.FromMilliseconds(2000);
 
             public const int StopMovementSettleMs = 200;
+            public const int InitialTapCount = 3;
+            public const int InitialTapIntervalMs = 100;
+            public const int FallbackTapCount = 5;
+            public const int FallbackTapIntervalMs = 50;
             public const int CastSettleMs = 2000;
             public const int LearningConfirmationMs = 100;
             public const int InterruptionCheckMs = 100;
@@ -1897,6 +1901,8 @@ namespace DriverScanTester
         // ════════════════════════════════════════════════════════════════
         public static class Repot
         {
+            public const int MaxPotionBuyTarget = 999;
+
             /// <summary>Minimum HP potion count before triggering repot (internal helper).</summary>
             public const int MinHpPotionsInternal = 5;
 

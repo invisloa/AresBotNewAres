@@ -157,8 +157,7 @@ namespace DriverScanTester.Services
                     copy[entry.Key] = new DotOpeningSettings
                     {
                         Enabled = entry.Value.Enabled,
-                        Skill4AttackCount = entry.Value.Skill4AttackCount,
-                        AttackIntervalMs = entry.Value.AttackIntervalMs
+                        AttackDurationMs = entry.Value.AttackDurationMs
                     };
                 }
                 routeDotOpening = copy;

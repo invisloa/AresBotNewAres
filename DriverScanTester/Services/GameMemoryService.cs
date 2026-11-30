@@ -1081,6 +1081,13 @@ namespace DriverScanTester.Services
             return ReadByte(playerBase + CurrentActionOffset);
         }
 
+        internal bool TryGetCurrentAction(out byte action)
+        {
+            action = 0;
+            ulong playerBase = ReadPointer(_moduleBase + PlayerPtrOffset);
+            return playerBase != 0 && TryReadByte(playerBase + CurrentActionOffset, out action);
+        }
+
         public bool GetIsInCity()
         {
             ulong playerBase = ReadPointer(_moduleBase + PlayerPtrOffset);

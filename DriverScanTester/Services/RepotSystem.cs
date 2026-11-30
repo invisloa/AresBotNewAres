@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -142,55 +143,35 @@ namespace DriverScanTester.Services
                 _ => RepotMousePositions.mousePositionsForHershalBuying
             };
 
-            // Buy order is ALWAYS: HP → Mana → Red → White → SOR.
-            // Slot index per potion: 0=mana, 1=red, 2=white, 3=hp, 4=SOR.
-            int[] buyOrder = { 3, 0, 1, 2, 4 };
-
-            foreach (int i in buyOrder)
+            foreach (var (slot, target) in GetPotionBuyOrder(HpBuyTarget, ManaBuyTarget, RedBuyTarget, WhiteBuyTarget))
             {
-                // Skip slots the city's layout does not have (e.g. no SOR in Kharon/Hershal yet).
-                if (i >= positions.Length)
+                if (slot >= positions.Length)
                     continue;
 
-                // GATE: the whole buy step is a chain of predefined absolute clicks. If
-                // the shop window closed (a missed click on a tab/option) every following
-                // click lands in the game world and walks the character to strange spots.
-                // Check BEFORE each click and abort the repot instead.
                 token.ThrowIfCancellationRequested();
-                EnsureShopOpenForClick($"potion buy click for slot {i}");
-
+                EnsureShopOpenForClick($"potion buy click for slot {slot}");
                 await delayAsync(BotConstants.Delays.BuyPotionIntervalMs, token);
                 token.ThrowIfCancellationRequested();
 
-                // HP Potions (Index 3)
-                if (i == 3 && GetHpPotionCount() < HpBuyTarget)
+                var position = positions[slot];
+                if (target == BotConstants.Repot.MaxPotionBuyTarget)
                 {
-                    ClickCalibrated(positions[i].X, positions[i].Y, 150);
-                    await BuyPotionQuantityAsync(HpBuyTarget - GetHpPotionCount(), delayAsync, token);
+                    EnsureShopOpenForClick($"potion buy click for slot {slot}");
+                    ClickCalibrated(position.X, position.Y, 150);
+                    await BuyPotionQuantityAsync(null, delayAsync, token);
+                    continue;
                 }
-                // Mana Potions (Index 0)
-                else if (i == 0 && GetManaPotionCount() < ManaBuyTarget)
+
+                if (slot == 2)
                 {
-                    ClickCalibrated(positions[i].X, positions[i].Y, 150);
-                    await BuyPotionQuantityAsync(ManaBuyTarget - GetManaPotionCount(), delayAsync, token);
-                }
-                // Red Potions (Index 1)
-                else if (i == 1 && GetRedPotionCount() < RedBuyTarget)
-                {
-                    ClickCalibrated(positions[i].X, positions[i].Y, 150);
-                    await BuyPotionQuantityAsync(RedBuyTarget - GetRedPotionCount(), delayAsync, token);
-                }
-                // White Potions (Index 2)
-                else if (i == 2)
-                {
-                    int target = WhiteBuyTarget;
                     await BuyWhitePotionsWithRetryAsync(
                         target,
                         GetWhitePotionCount,
                         (quantity, attempt, purchaseToken) =>
                         {
                             purchaseToken.ThrowIfCancellationRequested();
-                            ClickCalibrated(positions[i].X, positions[i].Y, 150);
+                            EnsureShopOpenForClick("white potion buy click");
+                            ClickCalibrated(position.X, position.Y, 150);
                             return BuyPotionQuantityAsync(
                                 quantity, delayAsync, purchaseToken,
                                 quantityDialogDelayMs: attempt * PotionQuantityDialogDelayMs,
@@ -199,20 +180,37 @@ namespace DriverScanTester.Services
                         delayAsync,
                         _log,
                         token);
+                    continue;
                 }
-                // SOR — Scroll of Return (Index 4, the 5th shop slot right after HP)
-                // The SOR limit is ALWAYS hardcoded (BotConstants.Repot.SorBuyTarget =
-                // 10) — no profile override. The current SOR count is read from the 5th
-                // inventory potion slot (playerBase + 0xFA0), so only the difference is
-                // bought. Only fires when the city's position array actually has a 5th
-                // entry (Etana has it; Kharon/Hershal do not yet).
-                else if (i == 4 && GetSorPotionCount() < BotConstants.Repot.SorBuyTarget)
+
+                int currentCount = slot switch
                 {
-                    ClickCalibrated(positions[i].X, positions[i].Y, 150);
-                    await BuyPotionQuantityAsync(BotConstants.Repot.SorBuyTarget - GetSorPotionCount(), delayAsync, token);
-                }
+                    3 => GetHpPotionCount(),
+                    0 => GetManaPotionCount(),
+                    1 => GetRedPotionCount(),
+                    _ => GetSorPotionCount()
+                };
+                int quantity = target - currentCount;
+                if (quantity <= 0)
+                    continue;
+
+                EnsureShopOpenForClick($"potion buy click for slot {slot}");
+                ClickCalibrated(position.X, position.Y, 150);
+                await BuyPotionQuantityAsync(quantity, delayAsync, token);
             }
         }
+
+        internal static (int Slot, int Target)[] GetPotionBuyOrder(int hp, int mana, int red, int white)
+        {
+            (int Slot, int Target)[] purchases =
+            [
+                (3, hp), (0, mana), (1, red), (2, white), (4, BotConstants.Repot.SorBuyTarget)
+            ];
+            return purchases.OrderBy(purchase => purchase.Target == BotConstants.Repot.MaxPotionBuyTarget).ToArray();
+        }
+
+        internal static bool IsPotionTargetMissing(int count, int target) =>
+            target != BotConstants.Repot.MaxPotionBuyTarget && count < target;
 
         internal static async Task BuyWhitePotionsWithRetryAsync(
             int target,
@@ -254,21 +252,21 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Types the given amount of potions into the shop quantity field and confirms.
-        /// The amount is the difference between the profile target and the current
-        /// potion count, so the profile values are honored exactly (no more hardcoded
-        /// quantities or MAX buys).
+        /// Confirms an exact quantity or uses the shop's Max controls when the amount is null.
         /// </summary>
         private async Task BuyPotionQuantityAsync(
-            int amountToBuy,
+            int? amountToBuy,
             Func<int, CancellationToken, Task> delayAsync,
             CancellationToken token,
             int quantityDialogDelayMs = PotionQuantityDialogDelayMs,
             Func<int>? getRemainingQuantity = null)
         {
-            if (amountToBuy <= 0) return;
+            if (amountToBuy is <= 0)
+                return;
 
-            _log($"Buying {amountToBuy} potions (profile target minus current count).");
+            _log(amountToBuy.HasValue
+                ? $"Buying {amountToBuy} potions (profile target minus current count)."
+                : "Buying the shop maximum for this potion.");
 
             // GATE: moving + clicking the quantity field only makes sense while the shop
             // window is open.
@@ -284,16 +282,33 @@ namespace DriverScanTester.Services
             await delayAsync(BotConstants.Delays.PostBuyClickMs, token);
             token.ThrowIfCancellationRequested();
 
-            // Type the amount as digits (max 3 digits, same as the old bot).
-            // GATE: typing with the shop closed would send the digits to the game/chat.
-            EnsureShopOpenForClick("quantity typing");
-            int digits = Math.Min(amountToBuy, 999);
-            string amountStr = digits.ToString();
-            foreach (char c in amountStr)
+            int digits = 0;
+            if (amountToBuy is int exactAmount)
             {
-                token.ThrowIfCancellationRequested();
-                PressKey((byte)(0x30 + (c - '0'))); // VK_0..VK_9
+                EnsureShopOpenForClick("quantity typing");
+                digits = Math.Min(exactAmount, 999);
+                foreach (char c in digits.ToString())
+                {
+                    token.ThrowIfCancellationRequested();
+                    PressKey((byte)(0x30 + (c - '0'))); // VK_0..VK_9
+                }
             }
+            else
+            {
+                // Calibrated controls from the original Max purchase flow.
+                MoveCalibrated(1300, 550);
+                EnsureShopOpenForClick("maximum quantity selector");
+                MouseOperations.LeftClick();
+                await delayAsync(BotConstants.Delays.PostBuyClickMs, token);
+                token.ThrowIfCancellationRequested();
+
+                MoveCalibrated(560, 520);
+                await delayAsync(BotConstants.Delays.PostBuyClickMs, token);
+                token.ThrowIfCancellationRequested();
+                EnsureShopOpenForClick("maximum quantity selection");
+                MouseOperations.LeftClick();
+            }
+
             await delayAsync(BotConstants.Delays.PotionQuantityKeyMs + BotConstants.Delays.PreBuyOkMs, token);
             token.ThrowIfCancellationRequested();
 

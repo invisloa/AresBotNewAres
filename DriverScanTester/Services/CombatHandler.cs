@@ -234,11 +234,7 @@ namespace DriverScanTester.Services
         /// Only then is a direct target replacement reported as a fresh
         /// <see cref="CombatAction.Attack"/>; disabled configurations keep the original behavior.
         /// </param>
-        /// <param name="dotOpeningIntervalMs">
-        /// Configured skill-4 interval while an opening is in progress (0 = no opening). It
-        /// is only used to extend the idle/death timeout so ordinary opening spacing can never
-        /// be mistaken for a dead monster. It is never used as an attack cooldown by this handler.
-        /// </param>
+        /// <param name="dotOpeningActive">Skill 4 owns startup timing and the hold for the active target.</param>
         /// <returns>A <see cref="CombatAction"/> describing what input to perform next.</returns>
         public CombatAction EvaluateCombatAction(
             GameMemoryService memoryService,
@@ -248,7 +244,7 @@ namespace DriverScanTester.Services
             float currY,
             CombatTargetSafety? targetSafety = null,
             bool dotOpeningCapable = false,
-            int dotOpeningIntervalMs = 0)
+            bool dotOpeningActive = false)
         {
             if (_externallySuspended)
                 return CombatAction.None;
@@ -348,6 +344,11 @@ namespace DriverScanTester.Services
                 }
                 _currentTargetId = targetId;
 
+                // The opener handles animation startup and its own timeout. Run the ordinary
+                // stall timers when skill 3 takes over and establishes its input baseline.
+                if (dotOpeningActive)
+                    return CombatAction.CombatWait;
+
                 // Track whether skill 3 produced ANY attack animation. A completely idle
                 // action byte after the key press is strong evidence that the game rejected
                 // the attack (unreachable target / stale selection), not that the swing is
@@ -366,14 +367,7 @@ namespace DriverScanTester.Services
                 // from hit-recovery, action transitions, etc. are ignored.
                 if (memoryService.IsMobSelected())
                 {
-                    // While the skill-4 opening owns combat, the configured interval is a
-                    // legitimate no-attack gap. Extend the idle/death window by that interval
-                    // so normal opening spacing is never mistaken for a dead monster. A truly
-                    // dead/despawned monster (target id cleared) still reports TabAfterKill
-                    // immediately through the no-target branch below.
-                    double idleTimeoutMs = dotOpeningIntervalMs > 0
-                        ? Math.Max(COMBAT_IDLE_TIMEOUT_MS, dotOpeningIntervalMs + 250.0)
-                        : COMBAT_IDLE_TIMEOUT_MS;
+                    const double idleTimeoutMs = COMBAT_IDLE_TIMEOUT_MS;
 
                     bool isIdle = StuckDetector.IsActionIdleOrStuck(currentAction) || currentAction == 0;
                     if (isIdle)

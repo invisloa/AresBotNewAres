@@ -464,10 +464,8 @@ namespace DriverScanTester.Services
 
         private static void ValidateDotOpeningSettings(List<string> errors, DotOpeningSettings settings, string label)
         {
-            if (settings.Skill4AttackCount is < DotOpeningSettings.MinSkill4AttackCount or > DotOpeningSettings.MaxSkill4AttackCount)
-                errors.Add($"{label}: opening attacks must be {DotOpeningSettings.MinSkill4AttackCount} or {DotOpeningSettings.MaxSkill4AttackCount}.");
-            if (settings.AttackIntervalMs is < DotOpeningSettings.MinAttackIntervalMs or > DotOpeningSettings.MaxAttackIntervalMs)
-                errors.Add($"{label}: attack interval must be between {DotOpeningSettings.MinAttackIntervalMs} and {DotOpeningSettings.MaxAttackIntervalMs} ms.");
+            if (!settings.IsValid)
+                errors.Add($"{label}: attack duration must be between {DotOpeningSettings.MinAttackDurationMs} and {DotOpeningSettings.MaxAttackDurationMs} ms.");
         }
 
         /// <summary>

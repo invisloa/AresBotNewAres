@@ -13,10 +13,8 @@ using Xunit;
 namespace DriverScanTester.Tests
 {
     /// <summary>
-    /// DoT opening attack (EXP loop, Sorcerer/Archer): skill 4 is activated a configured
-    /// number of times per NEWLY acquired monster, then the existing skill-3 attack takes
-    /// over. These tests use deterministic clocks and virtual input seams: no real keyboard
-    /// input, camera access or screen capture is performed.
+    /// Verifies the timed skill-4 hold and skill-3 handoff with a deterministic clock
+    /// and recorded keyboard events.
     /// </summary>
     public sealed class DotOpeningTests
     {
@@ -38,12 +36,21 @@ namespace DriverScanTester.Tests
             {
                 DotOpeningSettings settings = profile.GetDotOpeningSettings(playerClass);
                 Assert.False(settings.Enabled);
-                Assert.Equal(DotOpeningSettings.DefaultSkill4AttackCount, settings.Skill4AttackCount);
-                Assert.Equal(DotOpeningSettings.DefaultAttackIntervalMs, settings.AttackIntervalMs);
+                Assert.Equal(DotOpeningSettings.DefaultAttackDurationMs, settings.AttackDurationMs);
             }
 
             // Reading must not create or mutate entries.
             Assert.Empty(profile.DotOpeningByClass);
+        }
+
+        [Fact]
+        public void ExistingProfileIntervalBecomesTheHoldDuration()
+        {
+            var settings = JsonSerializer.Deserialize<DotOpeningSettings>(
+                """{"Enabled":true,"Skill4AttackCount":3,"AttackIntervalMs":3000}""")!;
+
+            Assert.True(settings.Enabled);
+            Assert.Equal(3000, settings.AttackDurationMs);
         }
 
         [Fact]
@@ -52,13 +59,11 @@ namespace DriverScanTester.Tests
             var profile = new BotProfile();
             DotOpeningSettings mage = profile.GetOrCreateDotOpeningSettings(PlayerClass.Mage);
             mage.Enabled = true;
-            mage.Skill4AttackCount = 2;
-            mage.AttackIntervalMs = 650;
+            mage.AttackDurationMs = 650;
 
             DotOpeningSettings archer = profile.GetOrCreateDotOpeningSettings(PlayerClass.Archer);
             archer.Enabled = true;
-            archer.Skill4AttackCount = 3;
-            archer.AttackIntervalMs = 1450;
+            archer.AttackDurationMs = 1450;
 
             profile.DotOpeningByClass[PlayerClass.Knight] = new DotOpeningSettings { Enabled = true };
 
@@ -66,13 +71,11 @@ namespace DriverScanTester.Tests
 
             DotOpeningSettings reloadedMage = reloaded.GetDotOpeningSettings(PlayerClass.Mage);
             Assert.True(reloadedMage.Enabled);
-            Assert.Equal(2, reloadedMage.Skill4AttackCount);
-            Assert.Equal(650, reloadedMage.AttackIntervalMs);
+            Assert.Equal(650, reloadedMage.AttackDurationMs);
 
             DotOpeningSettings reloadedArcher = reloaded.GetDotOpeningSettings(PlayerClass.Archer);
             Assert.True(reloadedArcher.Enabled);
-            Assert.Equal(3, reloadedArcher.Skill4AttackCount);
-            Assert.Equal(1450, reloadedArcher.AttackIntervalMs);
+            Assert.Equal(1450, reloadedArcher.AttackDurationMs);
 
             // Unsupported classes never resolve a stored entry, even if one exists.
             Assert.False(reloaded.GetDotOpeningSettings(PlayerClass.Knight).Enabled);
@@ -81,17 +84,15 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public void Validation_RejectsInvalidCountsIntervalsAndUnsupportedClasses()
+        public void Validation_RejectsInvalidDurationsAndUnsupportedClasses()
         {
             var profile = new BotProfile();
             DotOpeningSettings mage = profile.GetOrCreateDotOpeningSettings(PlayerClass.Mage);
             mage.Enabled = true;
-            mage.Skill4AttackCount = 4;
-            mage.AttackIntervalMs = 499;
+            mage.AttackDurationMs = 499;
 
             DotOpeningSettings archer = profile.GetOrCreateDotOpeningSettings(PlayerClass.Archer);
-            archer.Skill4AttackCount = 1;
-            archer.AttackIntervalMs = 3001;
+            archer.AttackDurationMs = 3001;
 
             profile.DotOpeningByClass[PlayerClass.Knight] = new DotOpeningSettings();
             profile.DotOpeningByClass[PlayerClass.Unknown] = new DotOpeningSettings();
@@ -100,10 +101,8 @@ namespace DriverScanTester.Tests
             var loader = new BotProfileLoader(_ => { });
             var errors = loader.ValidateProfile(profile);
 
-            Assert.Contains(errors, e => e.Contains("Mage DoT opening settings: opening attacks"));
-            Assert.Contains(errors, e => e.Contains("Mage DoT opening settings: attack interval"));
-            Assert.Contains(errors, e => e.Contains("Archer DoT opening settings: opening attacks"));
-            Assert.Contains(errors, e => e.Contains("Archer DoT opening settings: attack interval"));
+            Assert.Contains(errors, e => e.Contains("Mage DoT opening settings: attack duration"));
+            Assert.Contains(errors, e => e.Contains("Archer DoT opening settings: attack duration"));
             Assert.Contains(errors, e => e.Contains("DoT opening: unsupported class Knight"));
             Assert.Contains(errors, e => e.Contains("DoT opening: unsupported class Unknown"));
             Assert.Contains(errors, e => e.Contains("DoT opening: unsupported class Spear"));
@@ -116,13 +115,11 @@ namespace DriverScanTester.Tests
             var profile = new BotProfile();
             DotOpeningSettings mage = profile.GetOrCreateDotOpeningSettings(PlayerClass.Mage);
             mage.Enabled = true;
-            mage.Skill4AttackCount = 2;
-            mage.AttackIntervalMs = 500;
+            mage.AttackDurationMs = 500;
 
             DotOpeningSettings archer = profile.GetOrCreateDotOpeningSettings(PlayerClass.Archer);
             archer.Enabled = false;
-            archer.Skill4AttackCount = 3;
-            archer.AttackIntervalMs = 3000;
+            archer.AttackDurationMs = 3000;
 
             var loader = new BotProfileLoader(_ => { });
             Assert.DoesNotContain(loader.ValidateProfile(profile), e => e.Contains("DoT opening"));
@@ -140,8 +137,7 @@ namespace DriverScanTester.Tests
 
             // Editing creates an independent configuration only for the selected class.
             editor.DotOpeningEnabled = true;
-            editor.DotOpeningAttackCount = 2;
-            editor.DotOpeningAttackIntervalMs = 700;
+            editor.DotOpeningAttackDurationMs = 700;
             Assert.Single(profile.DotOpeningByClass);
             Assert.True(profile.GetDotOpeningSettings(PlayerClass.Mage).Enabled);
             Assert.False(profile.GetDotOpeningSettings(PlayerClass.Archer).Enabled);
@@ -152,79 +148,52 @@ namespace DriverScanTester.Tests
 
             editor.SelectedDotOpeningClass = PlayerClass.Archer;
             Assert.False(editor.DotOpeningEnabled);
-            Assert.Equal(DotOpeningSettings.DefaultSkill4AttackCount, editor.DotOpeningAttackCount);
 
             editor.DotOpeningEnabled = true;
-            editor.DotOpeningAttackCount = 3;
-            editor.DotOpeningAttackIntervalMs = 1500;
+            editor.DotOpeningAttackDurationMs = 1500;
 
             editor.SelectedDotOpeningClass = PlayerClass.Mage;
             Assert.True(editor.DotOpeningEnabled);
-            Assert.Equal(2, editor.DotOpeningAttackCount);
-            Assert.Equal(700, editor.DotOpeningAttackIntervalMs);
+            Assert.Equal(700, editor.DotOpeningAttackDurationMs);
 
             // Disabling only turns the inputs off visually; saved values are preserved.
             editor.DotOpeningEnabled = false;
             Assert.False(editor.DotOpeningInputsEnabled);
-            Assert.Equal(2, editor.DotOpeningAttackCount);
-            Assert.Equal(700, editor.DotOpeningAttackIntervalMs);
-            Assert.Equal(2, profile.GetDotOpeningSettings(PlayerClass.Mage).Skill4AttackCount);
+            Assert.Equal(700, editor.DotOpeningAttackDurationMs);
             editor.DotOpeningEnabled = true;
 
             // Loading another profile refreshes the whole section.
             var replacement = new BotProfile();
             DotOpeningSettings replacementArcher = replacement.GetOrCreateDotOpeningSettings(PlayerClass.Archer);
             replacementArcher.Enabled = false;
-            replacementArcher.Skill4AttackCount = 2;
-            replacementArcher.AttackIntervalMs = 900;
+            replacementArcher.AttackDurationMs = 900;
 
             editor.CurrentProfile = replacement;
             editor.SelectedDotOpeningClass = PlayerClass.Archer;
             Assert.False(editor.DotOpeningEnabled);
-            Assert.Equal(2, editor.DotOpeningAttackCount);
-            Assert.Equal(900, editor.DotOpeningAttackIntervalMs);
+            Assert.Equal(900, editor.DotOpeningAttackDurationMs);
 
             editor.SelectedDotOpeningClass = PlayerClass.Mage;
             Assert.False(editor.DotOpeningEnabled);
-            Assert.Equal(DotOpeningSettings.DefaultSkill4AttackCount, editor.DotOpeningAttackCount);
-            Assert.Equal(DotOpeningSettings.DefaultAttackIntervalMs, editor.DotOpeningAttackIntervalMs);
+            Assert.Equal(DotOpeningSettings.DefaultAttackDurationMs, editor.DotOpeningAttackDurationMs);
         }
 
         // ─────────────────────────── controller state machine ───────────────────────────
 
         [Fact]
-        public void Controller_CountsExactlyTheInitiatedActivations_AndNeverRestartsSameTarget()
+        public void Controller_WaitsForFreshAttackAnimation()
         {
-            var log = new LogSink();
-            var controller = new DotOpeningController(log.Add);
-            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var controller = new DotOpeningController(_ => { });
+            DateTime start = new TestClock().Now;
+            controller.BeginEncounter(MonsterA, PlayerClass.Mage, 500);
+            controller.StartHold(start, attackingBeforeKeyDown: true);
 
-            controller.BeginEncounter(MonsterA, PlayerClass.Mage, 3, 1000, now);
-            Assert.True(controller.CanActivate(now));
-            controller.RegisterActivation(now);
-            Assert.Equal(1, controller.CompletedOpeningActivations);
-
-            // A normal combat tick before the interval elapsed is not an activation.
-            Assert.False(controller.CanActivate(now.AddMilliseconds(999)));
-            Assert.Equal(1, controller.CompletedOpeningActivations);
-
-            now = now.AddMilliseconds(1000);
-            Assert.True(controller.CanActivate(now));
-            controller.RegisterActivation(now);
-            now = now.AddMilliseconds(1000);
-            controller.RegisterActivation(now);
-            Assert.True(controller.IsOpeningCompleteAwaitingSwitch);
-            Assert.False(controller.CanActivate(now));
-
-            // Final interval, then switch.
-            now = now.AddMilliseconds(1000);
-            Assert.True(controller.CanSwitchToMainAttack(now));
-            controller.CompleteOpening(now);
-            Assert.True(controller.IsMainAttackActive);
-
-            Assert.Contains(log.Snapshot(), l => l.Contains("[DoT] New target=700, starting opening sequence"));
-            Assert.Contains(log.Snapshot(), l => l.Contains("skill 4 activation 3/3"));
-            Assert.Contains(log.Snapshot(), l => l.Contains("opening complete; switching to skill 3"));
+            controller.ObserveAnimation(start.AddMilliseconds(100), attacking: true);
+            Assert.False(controller.CanSwitchToMainAttack(start.AddMilliseconds(600)));
+            controller.ObserveAnimation(start.AddMilliseconds(700), attacking: false);
+            controller.ObserveAnimation(start.AddMilliseconds(800), attacking: true);
+            Assert.False(controller.CanSwitchToMainAttack(start.AddMilliseconds(1299)));
+            Assert.True(controller.CanSwitchToMainAttack(start.AddMilliseconds(1300)));
         }
 
         [Fact]
@@ -232,91 +201,73 @@ namespace DriverScanTester.Tests
         {
             var log = new LogSink();
             var controller = new DotOpeningController(log.Add);
-            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            DateTime now = new TestClock().Now;
+            controller.BeginEncounter(MonsterA, PlayerClass.Mage, 500);
+            controller.StartHold(now, attackingBeforeKeyDown: false);
+            controller.ObserveAnimation(now, attacking: true);
+            Assert.True(controller.CanSwitchToMainAttack(now.AddMilliseconds(500)));
 
-            controller.BeginEncounter(MonsterA, PlayerClass.Mage, 3, 1000, now);
-            controller.RegisterActivation(now);
-            controller.RegisterActivation(now.AddMilliseconds(1000));
-            Assert.Equal(2, controller.CompletedOpeningActivations);
-
-            controller.BeginEncounter(MonsterB, PlayerClass.Archer, 3, 900, now.AddMilliseconds(1500));
+            controller.BeginEncounter(MonsterB, PlayerClass.Archer, 900);
             Assert.Equal(MonsterB, controller.ActiveTargetId);
-            Assert.Equal(0, controller.CompletedOpeningActivations);
             Assert.Equal(PlayerClass.Archer, controller.ActiveClass);
+            Assert.False(controller.CanSwitchToMainAttack(now.AddMilliseconds(500)));
             Assert.Contains(log.Snapshot(), l => l.Contains("Target changed 700 -> 701, new opening"));
         }
 
         // ─────────────────────────── integration: attack sequence ───────────────────────────
 
-        [Fact]
-        public async Task MageEnabledWithTwoAttacks_SendsExactlyTwoSkill4ThenSkill3()
+        [Theory]
+        [InlineData(BotConstants.ActionValues.Attacking)]
+        [InlineData(139)]
+        [InlineData(BotConstants.ActionValues.AttackingNoWeapon)]
+        public async Task SkillFourStaysDownForThreeSecondsAfterAnimation(byte attackAction)
         {
             var clock = new TestClock();
-            var log = new LogSink();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, log);
+            var memory = new FakeMemory { Target = MonsterA };
+            var rig = CreateRig(memory, new LogSink());
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 2, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 3000);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillFourReleases);
-            Assert.Equal(0, rig.SkillThreePresses);
+            Assert.Equal(new[] { "4-down" }, rig.Events);
 
-            clock.Advance(499);
+            clock.Advance(800);
+            memory.Action = 127;
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
+            Assert.Equal(new[] { "4-down" }, rig.Events);
+
+            clock.Advance(200);
+            memory.Action = attackAction;
+            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
+            clock.Advance(2999);
+            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
+            Assert.Equal(new[] { "4-down" }, rig.Events);
 
             clock.Advance(1);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(2, rig.SkillFourReleases);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.True(rig.DotOpeningController.IsOpeningCompleteAwaitingSwitch);
-
-            clock.Advance(500);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
+            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
             Assert.True(rig.DotOpeningController.IsMainAttackActive);
-
-            // Repeated combat ticks keep ordinary skill-3 combat and never restart skill 4.
-            clock.Advance(5000);
-            memory.Mana--; // prove attack progress so the existing one-second retry stays idle
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
-
-            Assert.Contains(log.Snapshot(), l => l.Contains("[DoT] Enabled for Mage, count=2, interval=500ms"));
-            Assert.Contains(log.Snapshot(), l => l.Contains("[DoT] Target=700, skill 4 activation 1/2"));
-            Assert.Contains(log.Snapshot(), l => l.Contains("[DoT] Target=700, skill 4 activation 2/2"));
-            Assert.Contains(log.Snapshot(), l => l.Contains("[DoT] Target=700, opening complete; switching to skill 3"));
         }
 
         [Fact]
-        public async Task MageEnabledWithThreeAttacks_SendsExactlyThreeSkill4ThenSkill3()
+        public async Task MissingAnimationReleasesSkillFourAndFallsBackToSkillThree()
         {
             var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
+            var log = new LogSink();
+            var memory = new FakeMemory { Target = MonsterA };
+            var rig = CreateRig(memory, log);
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 700);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            for (int i = 0; i < 2; i++)
-            {
-                clock.Advance(700);
-                Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            }
-
-            Assert.Equal(3, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-
-            clock.Advance(700);
+            clock.Advance(DotOpeningController.AnimationStartTimeoutMs - 1);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(3, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
-            Assert.True(rig.DotOpeningController.IsMainAttackActive);
+            Assert.Equal(new[] { "4-down" }, rig.Events);
+
+            clock.Advance(1);
+            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
+            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
+            Assert.Contains(log.Snapshot(), l => l.Contains("attack animation did not start"));
         }
 
         [Fact]
@@ -328,30 +279,21 @@ namespace DriverScanTester.Tests
             rig.DotOpeningNowProvider = () => clock.Now;
             rig.DotOpeningByClass = new Dictionary<PlayerClass, DotOpeningSettings>
             {
-                [PlayerClass.Mage] = new() { Enabled = true, Skill4AttackCount = 2, AttackIntervalMs = 500 },
-                [PlayerClass.Archer] = new() { Enabled = true, Skill4AttackCount = 3, AttackIntervalMs = 900 }
+                [PlayerClass.Mage] = new() { Enabled = true, AttackDurationMs = 500 },
+                [PlayerClass.Archer] = new() { Enabled = true, AttackDurationMs = 900 }
             };
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            clock.Advance(499);
+            memory.Action = BotConstants.ActionValues.Attacking;
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
 
-            clock.Advance(401); // 900 ms total
+            clock.Advance(899);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
+            Assert.Equal(new[] { "4-down" }, rig.Events);
 
-            clock.Advance(900);
+            clock.Advance(1);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(3, rig.SkillFourPresses);
-
-            clock.Advance(900);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(3, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
-            Assert.Equal(900, rig.DotOpeningController.AttackIntervalMs);
+            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
         }
 
         [Fact]
@@ -359,7 +301,7 @@ namespace DriverScanTester.Tests
         {
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: false, count: 3, intervalMs: 1000);
+            rig.DotOpeningByClass = MageSettings(enabled: false, durationMs: 1000);
 
             Assert.False(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(0, rig.SkillFourPresses);
@@ -377,7 +319,7 @@ namespace DriverScanTester.Tests
         {
             var memory = new FakeMemory { ClassId = classId, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 1000);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 1000);
 
             Assert.False(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(0, rig.SkillFourPresses);
@@ -389,7 +331,7 @@ namespace DriverScanTester.Tests
         {
             var memory = new FakeMemory { ClassId = null, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 2, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.False(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(0, rig.SkillFourPresses);
@@ -404,13 +346,12 @@ namespace DriverScanTester.Tests
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, log);
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 600);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 600);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             clock.Advance(600);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(2, rig.DotOpeningController.CompletedOpeningActivations);
+            Assert.Equal(new[] { "4-down" }, rig.Events);
 
             // Direct A → B replacement (no empty-target interval).
             memory.Target = MonsterB;
@@ -418,8 +359,7 @@ namespace DriverScanTester.Tests
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
 
             Assert.Equal(MonsterB, rig.DotOpeningController.ActiveTargetId);
-            Assert.Equal(1, rig.DotOpeningController.CompletedOpeningActivations);
-            Assert.Equal(3, rig.SkillFourPresses);
+            Assert.Equal(new[] { "4-down", "4-up", "4-down" }, rig.Events);
             Assert.Contains(log.Snapshot(), l => l.Contains("Target changed 700 -> 701, new opening"));
         }
 
@@ -430,7 +370,7 @@ namespace DriverScanTester.Tests
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
@@ -439,12 +379,10 @@ namespace DriverScanTester.Tests
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(1, rig.DotOpeningController.CompletedOpeningActivations);
 
             clock.Advance(500);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(2, rig.DotOpeningController.CompletedOpeningActivations);
+            Assert.Equal(new[] { "4-down" }, rig.Events);
         }
 
         [Fact]
@@ -455,7 +393,7 @@ namespace DriverScanTester.Tests
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, log);
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
@@ -465,6 +403,7 @@ namespace DriverScanTester.Tests
             clock.Advance(300);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.False(rig.DotOpeningController.OwnsAttackSequence);
+            Assert.Equal(1, rig.SkillFourReleases);
             Assert.Equal(1, rig.SkillFourPresses);
             Assert.Equal(0, rig.SkillThreePresses);
             Assert.Contains(log.Snapshot(), l => l.Contains("[DoT] Target=700, opening cancelled: target lost"));
@@ -474,18 +413,17 @@ namespace DriverScanTester.Tests
             clock.Advance(1000);
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(MonsterB, rig.DotOpeningController.ActiveTargetId);
-            Assert.Equal(1, rig.DotOpeningController.CompletedOpeningActivations);
             Assert.Equal(2, rig.SkillFourPresses);
         }
 
         [Fact]
-        public async Task MonsterDiesDuringOpening_CancelsRemainingActivationsAndNeverPressesSkill3()
+        public async Task MonsterDiesDuringOpening_ReleasesSkillFourWithoutPressingSkillThree()
         {
             var clock = new TestClock();
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
@@ -497,6 +435,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, rig.SkillFourPresses);
             Assert.Equal(0, rig.SkillThreePresses);
             Assert.False(rig.DotOpeningController.OwnsAttackSequence);
+            Assert.Equal(1, rig.SkillFourReleases);
         }
 
         [Fact]
@@ -506,7 +445,7 @@ namespace DriverScanTester.Tests
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
@@ -518,49 +457,42 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, rig.SkillFourPresses);
             Assert.Equal(0, rig.SkillThreePresses);
             Assert.False(rig.DotOpeningController.OwnsAttackSequence);
+            Assert.Equal(1, rig.SkillFourReleases);
         }
 
         [Fact]
-        public async Task GroupingInterruptsIncompleteOpening_ResumesWithoutPrematureSkill3()
+        public async Task GroupingReleasesSkillFourAndResumesForTheRemainingDuration()
         {
             var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
+            var memory = new FakeMemory { Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
+            memory.Action = BotConstants.ActionValues.Attacking;
+            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
+            clock.Advance(200);
 
-            // Simulate the grouping controller owning movement plus MovementSystem's resume flag.
             SetMobGroupingState(rig, MobGroupingState.GroupingMove);
             Invoke(rig, "StartMobGroupingMove", new MobGroupingDecision(MobGroupingDirective.StartMove));
             clock.Advance(2000);
-
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.Equal(1, rig.DotOpeningController.CompletedOpeningActivations);
+            Assert.Equal(new[] { "4-down", "4-up" }, rig.Events);
 
-            // Grouping finishes: resume the SAME opening (2/3), never restart it and never
-            // let _resumeCombatSkillAfterGrouping press skill 3 prematurely.
             SetMobGroupingState(rig, MobGroupingState.Idle);
             Invoke(rig, "FinishMobGroupingOwnership", true, clock.Now);
-
+            memory.Action = 125;
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.Equal(2, rig.DotOpeningController.CompletedOpeningActivations);
-
-            clock.Advance(500);
+            memory.Action = BotConstants.ActionValues.Attacking;
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(3, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-
-            clock.Advance(500);
+            clock.Advance(299);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(3, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
+            Assert.Equal(new[] { "4-down", "4-up", "4-down" }, rig.Events);
+
+            clock.Advance(1);
+            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
+            Assert.Equal(new[] { "4-down", "4-up", "4-down", "4-up", "3-down" }, rig.Events);
         }
 
         [Fact]
@@ -570,7 +502,7 @@ namespace DriverScanTester.Tests
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             // Grouping starts BEFORE the first Attack switch executes: the controller has not
             // been initialized yet, but the grouping resume flag is already armed.
@@ -599,7 +531,7 @@ namespace DriverScanTester.Tests
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
@@ -611,6 +543,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, rig.SkillFourPresses);
             Assert.Equal(0, rig.SkillThreePresses);
             Assert.False(rig.DotOpeningController.OwnsAttackSequence);
+            Assert.Equal(1, rig.SkillFourReleases);
         }
 
         [Fact]
@@ -618,7 +551,7 @@ namespace DriverScanTester.Tests
         {
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
@@ -627,6 +560,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, rig.SkillFourPresses);
             Assert.Equal(0, rig.SkillThreePresses);
             Assert.False(rig.DotOpeningController.OwnsAttackSequence);
+            Assert.Equal(1, rig.SkillFourReleases);
 
             // Returning to the attack mode must not restart the interrupted opening for the
             // SAME monster; ordinary skill 3 continues instead.
@@ -636,47 +570,20 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task UnreadableLiveClassDuringOpening_FallsBackToSkill3_AndNeverRestartsOpener()
+        public async Task UnreadableLiveClassReleasesSkillFourAndFallsBackToSkillThree()
         {
-            var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
+            var memory = new FakeMemory { Target = MonsterA };
             var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            // A transient unreadable class BETWEEN activations does not abort the healthy
-            // opening, because no skill 4 is authorized on that tick.
             memory.ClassId = null;
-            clock.Advance(499);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.True(rig.DotOpeningController.IsOpeningActive);
+            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
 
             memory.ClassId = BotConstants.PlayerClassIds.Mage;
-            clock.Advance(1);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-
-            // At the NEXT activation the live class cannot be established: no skill 4 may be
-            // authorized and the rest of this encounter falls back to ordinary skill 3.
-            memory.ClassId = null;
-            clock.Advance(500);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-
-            // When the class becomes readable again, the SAME monster is not given a second
-            // opening - it continues with the existing skill-3 attack.
-            memory.ClassId = BotConstants.PlayerClassIds.Mage;
-            clock.Advance(1000);
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
+            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
         }
 
         [Fact]
@@ -687,7 +594,7 @@ namespace DriverScanTester.Tests
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var rig = CreateRig(memory, log);
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
@@ -701,6 +608,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, rig.SkillFourPresses);
             Assert.Equal(1, rig.SkillThreePresses);
             Assert.False(rig.DotOpeningController.OwnsAttackSequence);
+            Assert.Equal(1, rig.SkillFourReleases);
             Assert.Contains(log.Snapshot(), l => l.Contains("Falling back to skill 3 for Target=700"));
 
             // A genuinely different monster still receives its own opening.
@@ -718,7 +626,7 @@ namespace DriverScanTester.Tests
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA, Mana = 1400 };
             var rig = CreateRig(memory, new LogSink());
             rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, count: 2, intervalMs: 500);
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillFourPresses);
@@ -727,17 +635,18 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, rig.SkillThreePresses);
             Assert.Equal(1, rig.SkillFourPresses);
 
-            clock.Advance(500);
+            memory.Action = BotConstants.ActionValues.Attacking;
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
             clock.Advance(500);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(1, rig.SkillThreePresses);
 
             // Existing one-second skill-3 retry still applies after the opening.
+            memory.Action = 25;
             AgeAttackRetry(rig);
             Invoke(rig, "CheckAttackKeyRetry", CancellationToken.None);
             Assert.Equal(2, rig.SkillThreePresses);
-            Assert.Equal(2, rig.SkillFourPresses);
+            Assert.Equal(1, rig.SkillFourPresses);
         }
 
         [Fact]
@@ -745,13 +654,13 @@ namespace DriverScanTester.Tests
         {
             var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
             var nonExpRig = CreateRig(memory, new LogSink(), expHuntLoop: false);
-            nonExpRig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            nonExpRig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
             Assert.False(await nonExpRig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(0, nonExpRig.SkillFourPresses);
 
             var expRig = CreateRig(memory, new LogSink());
-            expRig.DotOpeningByClass = MageSettings(enabled: true, count: 3, intervalMs: 500);
+            expRig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
             Assert.False(await expRig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.OnlyMove, CancellationToken.None));
             Assert.Equal(0, expRig.SkillFourPresses);
         }
@@ -802,7 +711,7 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public void CombatHandler_DoTOpeningInterval_DoesNotTriggerFalseDeath()
+        public void CombatHandler_ActiveDotOpeningDefersSkillThreeWatchdogsAndStillDetectsLostTarget()
         {
             var stub = new CombatMemory { Target = MonsterA, Action = 0 };
             var safety = CombatSafetyFixtures.WithPresence(
@@ -810,16 +719,18 @@ namespace DriverScanTester.Tests
             var handler = new CombatHandler(_ => { });
             GameMemoryService memory = stub.Create();
 
-            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningIntervalMs: 3000));
+            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningActive: true));
 
-            // 1.5 s idle would declare a dead monster with the ordinary 1 s timeout, but the
-            // configured 3 s opening interval legitimately explains the pause.
-            Backdate(handler, "_combatIdleStartTime", TimeSpan.FromMilliseconds(1500));
-            Assert.Equal(CombatAction.CombatWait, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningIntervalMs: 3000));
+            Backdate(handler, "_combatIdleStartTime", TimeSpan.FromSeconds(5));
+            Assert.Equal(CombatAction.CombatWait, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningActive: true));
 
-            // Beyond interval + 250 ms, the target really is treated as dead/stuck.
-            Backdate(handler, "_combatIdleStartTime", TimeSpan.FromMilliseconds(2500));
-            Assert.Equal(CombatAction.TabAfterKill, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningIntervalMs: 3000));
+            stub.Action = BotConstants.ActionValues.Attacking;
+            Backdate(handler, "_lastManaChangeAt", TimeSpan.FromSeconds(5));
+            Backdate(handler, "_lastMovementProgressAt", TimeSpan.FromSeconds(5));
+            Assert.Equal(CombatAction.CombatWait, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningActive: true));
+
+            stub.Target = 0;
+            Assert.Equal(CombatAction.TabAfterKill, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningActive: true));
         }
 
         // ─────────────────────────── test rig ───────────────────────────
@@ -849,14 +760,13 @@ namespace DriverScanTester.Tests
         }
 
         private static Dictionary<PlayerClass, DotOpeningSettings> MageSettings(
-            bool enabled, int count, int intervalMs) =>
+            bool enabled, int durationMs) =>
             new()
             {
                 [PlayerClass.Mage] = new DotOpeningSettings
                 {
                     Enabled = enabled,
-                    Skill4AttackCount = count,
-                    AttackIntervalMs = intervalMs
+                    AttackDurationMs = durationMs
                 }
             };
 
@@ -898,6 +808,7 @@ namespace DriverScanTester.Tests
                 ExpHuntLoopMode = expHuntLoop;
             }
 
+            public IReadOnlyList<string> Events => _events;
             public int SkillFourPresses => _events.Count(e => e == "4-down");
             public int SkillFourReleases => _events.Count(e => e == "4-up");
             public int SkillThreePresses => _events.Count(e => e == "3-down");
@@ -929,6 +840,7 @@ namespace DriverScanTester.Tests
             public int? ClassId = BotConstants.PlayerClassIds.Mage;
             public int Target;
             public short Mana = 1400;
+            public byte Action = 125;
 
             public GameMemoryService Create()
             {
@@ -948,6 +860,7 @@ namespace DriverScanTester.Tests
                                 ClassId.HasValue ? BitConverter.GetBytes(ClassId.Value) : null,
                             PlayerBase + BotConstants.MemoryOffsets.Mana =>
                                 BitConverter.GetBytes(Mana),
+                            PlayerBase + BotConstants.MemoryOffsets.CurrentAction => [Action],
                             _ => null
                         };
 
@@ -1042,7 +955,7 @@ namespace DriverScanTester.Tests
             GameMemoryService memory,
             CombatTargetSafety safety,
             bool dotOpeningCapable = false,
-            int dotOpeningIntervalMs = 0)
+            bool dotOpeningActive = false)
             => handler.EvaluateCombatAction(
                 memory,
                 BotMode.MoveAndAttack,
@@ -1051,7 +964,7 @@ namespace DriverScanTester.Tests
                 currY: 10f,
                 targetSafety: safety,
                 dotOpeningCapable: dotOpeningCapable,
-                dotOpeningIntervalMs: dotOpeningIntervalMs);
+                dotOpeningActive: dotOpeningActive);
 
         private static void Backdate(CombatHandler handler, string fieldName, TimeSpan amount)
         {

@@ -120,10 +120,16 @@
   "RedBuyTarget": 3,
   "WhiteBuyTarget": 3,
   "RepotSettingsByClass": {},
-  "DotOpeningByClass": {},
+  "DotOpeningByClass": {
+    "Archer": {
+      "Enabled": true,
+      "AttackIntervalMs": 3000,
+      "IsValid": true
+    }
+  },
   "AutoBuffByClass": {
     "Archer": {
-      "Enabled": false,
+      "Enabled": true,
       "Buffs": [
         {
           "Id": "668cee54-41f5-45cc-af0c-6c3d6cb82c24",

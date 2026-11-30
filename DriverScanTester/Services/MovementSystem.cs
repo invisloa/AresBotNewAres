@@ -340,9 +340,8 @@ namespace DriverScanTester.Services
                     BotProfile.IsDotOpeningClass(entry.Key) && entry.Value?.Enabled == true);
                 _dotOpeningConfigLogged.Clear();
                 _dotOpeningBlockedTargetId = 0;
-                _dotOpeningMarkerCheckTargetId = 0;
                 _dotOpeningFallbackLoggedTargetId = 0;
-                _dotOpeningController.Cancel("route configuration changed", log: false);
+                CancelDotOpening("route configuration changed", log: false);
             }
         }
 
@@ -936,11 +935,7 @@ namespace DriverScanTester.Services
         private void StartMobGroupingMove(MobGroupingDecision decision)
         {
             CancelCombatGateWaypointReturn("mob grouping owns movement");
-            // Preserve the DoT opening progress and drop a stale activation deadline: after
-            // grouping releases combat, the sequence resumes with normal spacing instead of
-            // firing delayed skill-4 activations back to back.
-            _dotOpeningController.Suspend(DotOpeningNowProvider());
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             StopMoving();
             _combatHandler.SuspendForExternalMovement();
             _resumeCombatSkillAfterGrouping = true;
@@ -1089,11 +1084,7 @@ namespace DriverScanTester.Services
                 StopMoving();
                 _mobGroupingOwnsMovement = false;
             }
-            ReleaseSkillThree();
-            // Resume the unfinished opener without restarting it and without letting the
-            // grouping resume flag hold skill 3 prematurely. Suspend() only moves the next
-            // allowed activation deadline to "now", preserving the completed count.
-            _dotOpeningController.Suspend(DotOpeningNowProvider());
+            ReleaseCombatKeys();
             _combatHandler.ResumeAfterExternalMovement();
             _resumeCombatSkillAfterGrouping =
                 resumeCombat && MobGroupingController.IsSupportedCombatMode(CurrentMode);
@@ -1732,7 +1723,7 @@ namespace DriverScanTester.Services
 
         // ── DoT opening attack (skill 4 → skill 3, Sorcerer/Archer, EXP loop only) ──
         // Configuration is route-scoped (assigned by PathRunnerService) and the live class
-        // is resolved from GameMemoryService before every activation. The controller only
+        // is resolved from GameMemoryService during the hold. The controller only
         // holds sequence state; all input and safety checks stay in this movement loop.
         private readonly DotOpeningController _dotOpeningController;
         private IReadOnlyDictionary<PlayerClass, DotOpeningSettings>? _dotOpeningByClass;
@@ -2622,7 +2613,7 @@ namespace DriverScanTester.Services
                 SetLootNavigationBarrierHoldsInput(true);
                 _lootBarrier.Fail("MoveAndAttackAndLoot has no loot system attached");
                 StopMoving();
-                ReleaseSkillThree();
+                ReleaseCombatKeys();
                 if (!_lootBarrierFailureLogged)
                 {
                     _lootBarrierFailureLogged = true;
@@ -2638,7 +2629,7 @@ namespace DriverScanTester.Services
                 SetLootNavigationBarrierHoldsInput(true);
                 _lootBarrier.Fail("loot system did not return a request id");
                 StopMoving();
-                ReleaseSkillThree();
+                ReleaseCombatKeys();
                 if (!_lootBarrierFailureLogged)
                 {
                     _lootBarrierFailureLogged = true;
@@ -2657,7 +2648,7 @@ namespace DriverScanTester.Services
             _lootBarrier.Arm(requestId, reason);
             SetLootNavigationBarrierHoldsInput(true);
             StopMoving();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             loot.NotifyNavigationHeld(requestId);
 
             if (!_lootBarrierBlockedLogged)
@@ -2755,7 +2746,7 @@ namespace DriverScanTester.Services
                     _lootBarrierBlockedLogged = false;
                     _lootBarrierFailureLogged = false;
                     StopMoving();
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                     loot.NotifyNavigationHeld(pendingId);
                     _log($"[LootBarrier] Adopted request={pendingId} reason={pendingReason}; navigation held.");
                 }
@@ -2814,7 +2805,7 @@ namespace DriverScanTester.Services
             {
                 SetLootNavigationBarrierHoldsInput(true);
                 StopMoving();
-                ReleaseSkillThree();
+                ReleaseCombatKeys();
                 if (_postKillRetargetRequestId == requestId)
                     ResetPostKillRetargetState();
                 if (!_lootBarrierFailureLogged)
@@ -2855,7 +2846,7 @@ namespace DriverScanTester.Services
             bool combatRecoveryOwnsInput = IsCombatRecoveryMovementAuthorized;
             if (!combatRecoveryOwnsInput)
                 StopMoving();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
 
             // The loot system only applies its stationary camera after this explicit
             // acknowledgement that W/steering are released (or its bounded grace fallback).
@@ -4589,7 +4580,7 @@ namespace DriverScanTester.Services
                 if (_isMovingForward || _isSkillThreeHeld)
                 {
                     StopMoving();
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                 }
                 return;
             }
@@ -4603,7 +4594,7 @@ namespace DriverScanTester.Services
                 if (_isMovingForward || _isSkillThreeHeld)
                 {
                     StopMoving();
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                 }
 
                 if (_tickCount % _stateLogInterval == 0)
@@ -4642,7 +4633,7 @@ namespace DriverScanTester.Services
                     if (_isMovingForward || _isSkillThreeHeld)
                     {
                         StopMoving();
-                        ReleaseSkillThree();
+                        ReleaseCombatKeys();
                         ClearCombatRetargetSearch();
                     }
 
@@ -4720,7 +4711,7 @@ namespace DriverScanTester.Services
                     _lootPriorityHoldLogLast = DateTime.UtcNow;
                     _log($"[Tick {_tickCount}] Loot item found — suspending combat while collecting (cycle={LootSystemRef.IsLootCycleActive}).");
                 }
-                ReleaseSkillThree();
+                ReleaseCombatKeys();
                 StopMoving();
                 ClearCombatRetargetSearch();
                 await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
@@ -4760,7 +4751,7 @@ namespace DriverScanTester.Services
                         _combatHandler.ResetState();
                         _log($"[Tick {_tickCount}] SOD/SOP pink scan — pausing combat/movement until the pink loot check finishes.");
                     }
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                     StopMoving();
                     ClearCombatRetargetSearch();
                     await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
@@ -4815,7 +4806,7 @@ namespace DriverScanTester.Services
                         double holdMs = (DateTime.UtcNow - _lootPriorityHoldSince).TotalMilliseconds;
                         _log($"[Tick {_tickCount}] Loot priority — still waiting {holdMs:F0}ms (cycle={LootSystemRef.IsLootCycleActive}, scan={LootSystemRef.IsScanActive}, collecting={LootSystemRef.IsCollecting}).");
                     }
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                     StopMoving();
                     ClearCombatRetargetSearch();
                     await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
@@ -5105,7 +5096,7 @@ namespace DriverScanTester.Services
                     {
                         _attackSuppressedForCurrentWaypoint = true;
                         _combatHandler.ResetState();
-                        ReleaseSkillThree();
+                        ReleaseCombatKeys();
                         ClearCombatRetargetSearch();
                         if (confirmedMonsterTarget && targetId > 0 && !targetAlreadySuppressed)
                         {
@@ -5128,7 +5119,7 @@ namespace DriverScanTester.Services
                     if (confirmedMonsterTarget && targetId > 0 && !targetAlreadySuppressed)
                     {
                         _combatHandler.ResetState();
-                        ReleaseSkillThree();
+                        ReleaseCombatKeys();
                         ClearCombatRetargetSearch();
                         _log("[CombatGate] Monster selected while disengaged; releasing combat target.");
                         _log($"[CombatGate] Target before release: {targetId}");
@@ -5145,7 +5136,7 @@ namespace DriverScanTester.Services
                     if (!_combatGateSuppressionSelectionHandled)
                     {
                         _log($"[CombatGate] Target {targetId} skipped: disengagement suppression active.");
-                        ReleaseSkillThree();
+                        ReleaseCombatKeys();
                         _combatHandler.ResetState();
                         ClearCombatRetargetSearch();
                         BeginCombatGateTargetRelease(targetId);
@@ -5189,7 +5180,7 @@ namespace DriverScanTester.Services
                 if (!_combatGateSuppressionSelectionHandled)
                 {
                     _log($"[CombatGate] Target {targetId} skipped: disengagement suppression active.");
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                     _combatHandler.ResetState();
                     ClearCombatRetargetSearch();
                     BeginCombatGateTargetRelease(targetId);
@@ -5262,7 +5253,7 @@ namespace DriverScanTester.Services
                 if (!mobSelected)
                 {
                     _log($"[CombatRetarget] Pink scan finished — camera restored to {normalCameraDistance}; checking for mobs with TAB.");
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                     await Task.Delay(BotConstants.Delays.CombatRetargetTabMs, token);
                     if (!TryPressTargetCycleKey())
                     {
@@ -5308,7 +5299,7 @@ namespace DriverScanTester.Services
                 currY,
                 _targetSafety,
                 dotOpeningCapable,
-                _dotOpeningController.IsOpeningActive ? _dotOpeningController.AttackIntervalMs : 0);
+                _dotOpeningController.IsOpeningActive);
             if (combatAction == CombatAction.Unstuck || combatAction == CombatAction.RepositionAndRetry)
                 CancelMobGrouping($"{combatAction} has priority");
             if (combatAction == CombatAction.TargetRejected)
@@ -5406,7 +5397,7 @@ namespace DriverScanTester.Services
                     {
                         _postKillCloseTargetCheckPending = true;
                         _postKillTargetIdBeforeTab = targetId;
-                        ReleaseSkillThree();
+                        ReleaseCombatKeys();
                         StopMoving();
 
                         if (!IsAutomaticLootDisabled)
@@ -5466,7 +5457,7 @@ namespace DriverScanTester.Services
                         _postKillCloseTargetCheckPending = true;
                         _postKillTargetIdBeforeTab = targetId;
                         StartCombatRetargetSearch();
-                        ReleaseSkillThree();
+                        ReleaseCombatKeys();
                         _log($"[CombatRetarget] Mob killed — checking for nearby mobs at {CombatRetargetVeryLowCameraDistance} before SOD/SOP loot scan.");
                         return;
                     }
@@ -5482,11 +5473,11 @@ namespace DriverScanTester.Services
                     {
                         _log($"[CombatRetarget] Target lost after attack. Lowering camera to {CombatRetargetVeryLowCameraDistance}.");
                         StartCombatRetargetSearch();
-                        ReleaseSkillThree();
+                        ReleaseCombatKeys();
                         return;
                     }
 
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                     if (!TryPressTargetCycleKey())
                     {
                         _postPinkScanTargetCheckPending =
@@ -5592,14 +5583,14 @@ namespace DriverScanTester.Services
                     return;
 
                 case CombatAction.PotionsUsed:
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                     _log($"[Tick {_tickCount}] Potions used — brief delay.");
                     await Task.Delay(BotConstants.Delays.PotionsUsedMs, token);
                     return;
             }
 
             // Combat is over — release skill 3 if held
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             CancelDotOpening("combat disengaged");
 
             // ── Mandatory MoveAndAttackAndLoot barrier ──
@@ -6213,7 +6204,7 @@ namespace DriverScanTester.Services
 
             _log($"[OnArrival] Waypoint ({target.X:F1},{target.Y:F1}) — running operation '{opName}'.");
             StopMoving();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             ClearCombatRetargetSearch();
             _combatHandler.ResetState();
 
@@ -6223,7 +6214,7 @@ namespace DriverScanTester.Services
                 : $"[OnArrival] Operation '{opName}' failed — resuming route anyway.");
 
             StopMoving();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             ResetBearingState();
             ResetActionStuckTracking();
         }
@@ -8321,7 +8312,7 @@ namespace DriverScanTester.Services
             _combatHandler.ResetState();
             _resumeCombatSkillAfterGrouping = false;
             ResetPostKillRetargetState();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             StopMoving();
             // The teleport/map change invalidates the old camera context: the next route
             // step must turn in place to its bearing before moving again.
@@ -8337,7 +8328,7 @@ namespace DriverScanTester.Services
             _combatHandler.ResetState();
             _resumeCombatSkillAfterGrouping = false;
             ResetPostKillRetargetState();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
         }
 
         private void ResetSpecialRecoveryAttempt()
@@ -8357,7 +8348,7 @@ namespace DriverScanTester.Services
             _isWaypointSpecialRecoveryActive = true;
             _isUnstuckRoutineActive = true;
             StopMoving();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             ClearCombatRetargetSearch();
             _combatHandler.ResetState();
             _lastMoveProgressPos = null;
@@ -8370,7 +8361,7 @@ namespace DriverScanTester.Services
             _waypointMobRecovery?.Stop();
             _waypointMobRecovery = null;
             StopMoving();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             ClearCombatRetargetSearch();
             _combatHandler.ResetState();
             ResetActionStuckTracking();
@@ -8974,7 +8965,7 @@ namespace DriverScanTester.Services
         private void StartCombatUnstuck(float currX, float currY)
         {
             CancelMobGrouping("combat unstuck started");
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
 
             // The bounded denial limit already tripped: stay quiet and inactive while the
             // loot hold still owns the input (it was reported once).
@@ -9034,7 +9025,7 @@ namespace DriverScanTester.Services
         private async Task RepositionAndRetryAttack(float currX, float currY, CancellationToken token)
         {
             CancelMobGrouping("RepositionAndRetry has priority");
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             ClearCombatRetargetSearch();
 
             // Bounded combat-unstuck denials suspended recovery movement while the mandatory
@@ -9851,8 +9842,7 @@ namespace DriverScanTester.Services
             mode == BotMode.MoveAndAttack || mode == BotMode.MoveAndAttackAndLoot;
 
         private static bool IsValidDotOpeningSettings(DotOpeningSettings settings) =>
-            settings.Skill4AttackCount is >= DotOpeningSettings.MinSkill4AttackCount and <= DotOpeningSettings.MaxSkill4AttackCount &&
-            settings.AttackIntervalMs is >= DotOpeningSettings.MinAttackIntervalMs and <= DotOpeningSettings.MaxAttackIntervalMs;
+            settings.IsValid;
 
         /// <summary>
         /// True only when the live class can authorize skill 4 right now. Used by the combat
@@ -9937,12 +9927,11 @@ namespace DriverScanTester.Services
             if (!_dotOpeningConfigLogged.Add(playerClass))
                 return;
 
-            _log($"[DoT] Enabled for {playerClass}, count={settings.Skill4AttackCount}, interval={settings.AttackIntervalMs}ms");
+            _log($"[DoT] Enabled for {playerClass}, hold={settings.AttackDurationMs}ms after attack animation");
         }
 
         /// <summary>
-        /// Central pre-skill-4 safety gate. Called immediately before every activation and
-        /// before the transition to skill 3.
+        /// Central pre-skill-4 safety gate. Keeps the hold and the transition to skill 3 bound to a valid target.
         /// </summary>
         private bool CanSendSkillFourNow(
             BotMode currentMode,
@@ -10074,7 +10063,7 @@ namespace DriverScanTester.Services
             if (IsMobGroupingSequenceActive)
             {
                 if (ownsSequence)
-                    _dotOpeningController.Suspend(DotOpeningNowProvider());
+                    ReleaseSkillFour();
 
                 // Grouping may have intercepted the FIRST Attack action before the skill-4
                 // opener was initialized. Returning true here prevents the grouping resume
@@ -10125,7 +10114,6 @@ namespace DriverScanTester.Services
                 }
 
                 ReleaseSkillThree();
-                _dotOpeningController.Suspend(DotOpeningNowProvider());
                 if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
                     return true;
                 DriveDotOpening(currentMode, token);
@@ -10142,8 +10130,8 @@ namespace DriverScanTester.Services
                 return true;
             }
 
-            // Never carry opening progress to another monster and never hold 3 during skill 4.
-            ReleaseSkillThree();
+            // Release the previous target's input before checking the new target.
+            ReleaseCombatKeys();
             if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
                 return true;
 
@@ -10161,9 +10149,7 @@ namespace DriverScanTester.Services
             _dotOpeningController.BeginEncounter(
                 targetId,
                 resolvedClass,
-                resolvedSettings.Skill4AttackCount,
-                resolvedSettings.AttackIntervalMs,
-                DotOpeningNowProvider());
+                resolvedSettings.AttackDurationMs);
 
             DriveDotOpening(currentMode, token);
             return true;
@@ -10216,7 +10202,7 @@ namespace DriverScanTester.Services
                 // the opener was not initialized yet (initial Attack intercepted by grouping),
                 // suppress skill 3 while an enabled DoT configuration applies.
                 if (ownsSequence)
-                    _dotOpeningController.Suspend(DotOpeningNowProvider());
+                    ReleaseSkillFour();
                 return ownsSequence || IsDotOpeningCombatCapable();
             }
 
@@ -10225,7 +10211,7 @@ namespace DriverScanTester.Services
                 LootSystem? loot = LootSystemRef;
                 if (loot != null && (loot.IsCollecting || loot.IsPinkScanPendingOrActive))
                 {
-                    _dotOpeningController.Suspend(DotOpeningNowProvider());
+                    ReleaseSkillFour();
                     return true;
                 }
             }
@@ -10245,9 +10231,7 @@ namespace DriverScanTester.Services
 
             if (sameTarget)
             {
-                // Same monster: never restart the opening. Skill 3 continues after the
-                // opening completed; while skill 4 owns the opener, Drive() validates the
-                // live class only when the next activation/transition is actually due.
+                // Keep the same monster's opening or continue its ongoing skill-3 attack.
                 if (_dotOpeningController.IsMainAttackActive)
                 {
                     HoldSkillThree();
@@ -10296,9 +10280,8 @@ namespace DriverScanTester.Services
                 _dotOpeningMarkerCheckTargetId = 0;
             }
 
-            // Initialization path for a grouping-intercepted Attack action (combat resumes
-            // through CombatWait) and for any other CombatWait that acquired a new monster.
-            ReleaseSkillThree();
+            // Release the previous target's input before checking the new target.
+            ReleaseCombatKeys();
             if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
                 return true;
 
@@ -10316,33 +10299,16 @@ namespace DriverScanTester.Services
             _dotOpeningController.BeginEncounter(
                 targetId,
                 resolvedClass,
-                resolvedSettings.Skill4AttackCount,
-                resolvedSettings.AttackIntervalMs,
-                DotOpeningNowProvider());
+                resolvedSettings.AttackDurationMs);
 
             DriveDotOpening(currentMode, token);
             return true;
         }
 
-        /// <summary>
-        /// Incremental sequence step: sends at most ONE skill-4 activation per tick, or
-        /// completes the opening and hands combat back to the existing skill-3 mechanism.
-        /// It never blocks and never runs its own combat loop.
-        /// </summary>
         private void DriveDotOpening(BotMode currentMode, CancellationToken token)
         {
             if (!_dotOpeningController.IsOpeningActive)
                 return;
-
-            DateTime now = DotOpeningNowProvider();
-            if (!_dotOpeningController.CanActivate(now) &&
-                !_dotOpeningController.CanSwitchToMainAttack(now))
-            {
-                // No attack is due: do not read the class, scan the target or issue input.
-                // A transient unreadable class must never abort a healthy opening between
-                // two configured activations.
-                return;
-            }
 
             if (!TryResolveLiveDotOpeningPlan(out PlayerClass playerClass, out DotOpeningSettings? settings, out string reason) ||
                 settings == null)
@@ -10378,7 +10344,7 @@ namespace DriverScanTester.Services
 
             if (IsMobGroupingSequenceActive)
             {
-                _dotOpeningController.Suspend(DotOpeningNowProvider());
+                ReleaseSkillFour();
                 return;
             }
 
@@ -10402,39 +10368,74 @@ namespace DriverScanTester.Services
                 LootSystem? loot = LootSystemRef;
                 if (loot != null && (loot.IsCollecting || loot.IsPinkScanPendingOrActive))
                 {
-                    _dotOpeningController.Suspend(DotOpeningNowProvider());
+                    ReleaseSkillFour();
                     return;
                 }
             }
 
-            if (_dotOpeningController.CanActivate(now))
+            if (!CanSendSkillFourNow(currentMode, targetId, playerClass, settings))
             {
-                if (!CanSendSkillFourNow(currentMode, targetId, playerClass, settings))
-                {
-                    CancelOrSuspendDotOpeningOnFailedSafety(currentMode, targetId);
-                    return;
-                }
-
-                if (SendSkillFourActivation(targetId, token))
-                    _dotOpeningController.RegisterActivation(DotOpeningNowProvider());
+                CancelOrSuspendDotOpeningOnFailedSafety(currentMode, targetId);
                 return;
             }
 
-            if (_dotOpeningController.CanSwitchToMainAttack(now))
+            lock (_inputLock)
             {
-                // Final opening interval elapsed. Revalidate the same monster immediately
-                // before releasing skill 4 and handing over to the existing skill 3 attack.
-                if (!CanSendSkillFourNow(currentMode, targetId, playerClass, settings))
+                if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0 ||
+                    MobGroupingPausePredicate?.Invoke() == true ||
+                    _memoryService.GetSelectedTargetId() != targetId)
                 {
-                    CancelOrSuspendDotOpeningOnFailedSafety(currentMode, targetId);
+                    ReleaseSkillFour();
                     return;
                 }
 
-                _dotOpeningController.CompleteOpening(DotOpeningNowProvider());
-                _resumeCombatSkillAfterGrouping = false;
-                HoldSkillThree();
-            }
+                DateTime now = DotOpeningNowProvider();
+                bool? attacking = _memoryService.TryGetCurrentAction(out byte action)
+                    ? IsDotAttackAnimation(action)
+                    : null;
+                if (_isSkillFourHeld && attacking.HasValue)
+                    _dotOpeningController.ObserveAnimation(now, attacking.Value);
 
+                if (_dotOpeningController.CanSwitchToMainAttack(now))
+                {
+                    ReleaseSkillFour();
+                    _dotOpeningController.CompleteOpening();
+                    _resumeCombatSkillAfterGrouping = false;
+                    HoldSkillThreeForTarget(targetId);
+                }
+                else if (_dotOpeningController.AnimationStartTimedOut(now))
+                {
+                    string timeoutReason = $"skill 4 attack animation did not start within {DotOpeningController.AnimationStartTimeoutMs} ms";
+                    CancelDotOpeningForRemainderOfEncounter(timeoutReason);
+                    LogDotOpeningFallback(targetId, timeoutReason);
+                    HoldSkillThreeForTarget(targetId);
+                }
+                else if (!_isSkillFourHeld)
+                {
+                    ReleaseSkillThree();
+                    _log("[Key] 4 down (DoT opening)");
+                    _isSkillFourHeld = true;
+                    try
+                    {
+                        SendSkillFourKeyEvent(keyUp: false);
+                        _dotOpeningController.StartHold(DotOpeningNowProvider(), attacking);
+                    }
+                    catch
+                    {
+                        ReleaseSkillFour();
+                        throw;
+                    }
+                }
+            }
+        }
+
+        private static bool IsDotAttackAnimation(byte action)
+        {
+            // The client also reports the action family offset by 100 (for example, idle 125 and run 127).
+            const int alternateActionOffset = 100;
+            return action is BotConstants.ActionValues.Attacking or BotConstants.ActionValues.AttackingNoWeapon
+                or (alternateActionOffset + BotConstants.ActionValues.Attacking)
+                or (alternateActionOffset + BotConstants.ActionValues.AttackingNoWeapon);
         }
 
         private void CancelOrSuspendDotOpeningOnFailedSafety(BotMode currentMode, int targetId)
@@ -10452,7 +10453,7 @@ namespace DriverScanTester.Services
 
             if (IsMobGroupingSequenceActive)
             {
-                _dotOpeningController.Suspend(DotOpeningNowProvider());
+                ReleaseSkillFour();
                 return;
             }
 
@@ -10471,64 +10472,7 @@ namespace DriverScanTester.Services
 
             // Loot/grouping or another temporary owner is active. Keep progress and let the
             // next tick resume with normal spacing once the owner releases combat input.
-            _dotOpeningController.Suspend(DotOpeningNowProvider());
-        }
-
-        /// <summary>
-        /// Sends one proper key-down/key-up pair for skill 4. Key-up is guaranteed in a finally
-        /// block, so an interrupted/cancelled activation can never leave key 4 held.
-        /// </summary>
-        private bool SendSkillFourActivation(int expectedTargetId, CancellationToken token)
-        {
-            lock (_inputLock)
-            {
-                if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
-                    return false;
-
-                // Final identity check inside the input lock: the sequence may only ever press
-                // skill 4 for the monster that owns the active encounter.
-                if (_memoryService.GetSelectedTargetId() != expectedTargetId)
-                    return false;
-
-                // Skill 4 owns the opening: the hold of 3 must not remain active.
-                if (_isSkillThreeHeld)
-                {
-                    CancelAttackKeyRetry("skill 4 opening owns the attack");
-                    _log("[Key] 3 up");
-                    SendSkillThreeKeyEvent(keyUp: true);
-                    _isSkillThreeHeld = false;
-                }
-
-                bool keyDownSent = false;
-                bool keyUpSent = false;
-                _log("[Key] 4 press (skill 4 opening)");
-                _isSkillFourHeld = true;
-                try
-                {
-                    SendSkillFourKeyEvent(keyUp: false);
-                    keyDownSent = true;
-                    Thread.Sleep(BotConstants.Keyboard.PressKeyGapMs);
-                }
-                catch (Exception ex)
-                {
-                    _log($"[DoT] Skill 4 key-down failed: {ex.Message}");
-                }
-                finally
-                {
-                    try
-                    {
-                        SendSkillFourKeyEvent(keyUp: true);
-                        keyUpSent = true;
-                    }
-                    catch (Exception ex)
-                    {
-                        _log($"[DoT] Skill 4 key-up failed: {ex.Message}");
-                    }
-                    _isSkillFourHeld = !keyUpSent;
-                }
-
-                return keyDownSent;
-            }
+            ReleaseSkillFour();
         }
 
         private void ReleaseSkillFour()
@@ -10540,6 +10484,7 @@ namespace DriverScanTester.Services
 
                 try
                 {
+                    _log("[Key] 4 up (DoT opening)");
                     SendSkillFourKeyEvent(keyUp: true);
                 }
                 catch (Exception ex)
@@ -10547,6 +10492,7 @@ namespace DriverScanTester.Services
                     _log($"[DoT] Skill 4 cleanup key-up failed: {ex.Message}");
                 }
                 _isSkillFourHeld = false;
+                _dotOpeningController.Suspend(DotOpeningNowProvider());
             }
         }
 
@@ -10561,8 +10507,12 @@ namespace DriverScanTester.Services
         /// <summary>Cancels the sequence and forgets the per-encounter marker-check evidence.</summary>
         internal void CancelDotOpening(string reason, bool log = true)
         {
-            _dotOpeningMarkerCheckTargetId = 0;
-            _dotOpeningController.Cancel(reason, log);
+            lock (_inputLock)
+            {
+                ReleaseSkillFour();
+                _dotOpeningMarkerCheckTargetId = 0;
+                _dotOpeningController.Cancel(reason, log);
+            }
         }
 
         /// <summary>
@@ -10603,7 +10553,9 @@ namespace DriverScanTester.Services
             => GameInput.keybd_event(GameInput.VK_4, GameInput.SCAN_4,
                 keyUp ? (uint)GameInput.KEYEVENTF_KEYUP : 0u, 0);
 
-        private void HoldSkillThree()
+        private void HoldSkillThree() => HoldSkillThreeForTarget(0);
+
+        private void HoldSkillThreeForTarget(int expectedTargetId)
         {
             lock (_inputLock)
             {
@@ -10615,7 +10567,7 @@ namespace DriverScanTester.Services
                 // monster may be attacked; a player/NPC/invalid/unknown target never is.
                 // A new target always triggers a fresh other-player scan first.
                 CombatTargetValidation validation = ValidateCurrentTarget();
-                if (!validation.AttackAllowed)
+                if (!validation.AttackAllowed || (expectedTargetId > 0 && validation.TargetId != expectedTargetId))
                 {
                     CancelAttackKeyRetry($"target not attackable ({validation.Kind})");
                     return;
@@ -10758,7 +10710,7 @@ namespace DriverScanTester.Services
         {
             bool attackWasHeld = _isSkillThreeHeld;
 
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             CancelDotOpening("target rejected");
             CancelAttackKeyRetry($"target rejected ({validation.Kind})");
             _combatHandler.ResetState();
@@ -10903,7 +10855,7 @@ namespace DriverScanTester.Services
                 }
                 SetLootNavigationBarrierHoldsInput(true);
                 StopMoving();
-                ReleaseSkillThree();
+                ReleaseCombatKeys();
                 await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
                 return true;
             }
@@ -10928,7 +10880,7 @@ namespace DriverScanTester.Services
 
             SetLootNavigationBarrierHoldsInput(true);
             StopMoving();
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             if (!_postKillCloseMobLadderStartLogged)
             {
                 _postKillCloseMobLadderStartLogged = true;
@@ -11233,7 +11185,7 @@ namespace DriverScanTester.Services
                 if (shouldRunPinkCheck)
                 {
                     _log($"[CombatRetarget] No close mob selected at {CombatRetargetVeryLowCameraDistance} — starting SOD/SOP loot scan.");
-                    ReleaseSkillThree();
+                    ReleaseCombatKeys();
                     ClearCombatRetargetSearch();
                     LootSystemRef?.RequestPinkScan();
                     await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
@@ -11278,7 +11230,7 @@ namespace DriverScanTester.Services
                 return true;
             }
 
-            ReleaseSkillThree();
+            ReleaseCombatKeys();
             await Task.Delay(BotConstants.Delays.CombatRetargetTabMs, token);
 
             bool cameraCheckAttempted;
