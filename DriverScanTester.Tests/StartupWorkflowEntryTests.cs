@@ -204,7 +204,8 @@ namespace DriverScanTester.Tests
         private static Rig CreateRig(
             BotProfile profile,
             FakeMemory memory,
-            Action<FakeMemory, Rig>? onNudge = null)
+            Action<FakeMemory, Rig>? onNudge = null,
+            bool recoverRuntimeFailures = false)
         {
             var rig = new Rig { Memory = memory };
             // The workflow logs from several tasks; keep the shared log list consistent so
@@ -254,6 +255,7 @@ namespace DriverScanTester.Tests
                 () => { },
                 positionSync)
             {
+                RecoverRuntimeFailures = recoverRuntimeFailures,
                 TownTeleportOverride = _ =>
                 {
                     rig.TownTeleports++;
@@ -917,6 +919,95 @@ namespace DriverScanTester.Tests
             Assert.DoesNotContain(rig.Log, line => line.Contains("[Startup] Selected"));
             Assert.DoesNotContain(rig.Log, line => line.Contains("[PathRunner] Started path"));
             Assert.DoesNotContain(rig.Log, line => line.Contains("[ExpLoop] Loading hunting path"));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WorkflowExitsTheFailedLoop(bool recoverRuntimeFailures)
+        {
+            var rig = CreateRig(EtanaProfile(), new FakeMemory(), recoverRuntimeFailures: recoverRuntimeFailures);
+            MainViewModelTestHarness.SetField(rig.Coordinator, "_currentPhase", BotPhase.Failed);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            var run = (Task)MainViewModelTestHarness.InvokePrivate(
+                rig.Coordinator, "RunWorkflowLoop", timeout.Token)!;
+
+            await run.WaitAsync(timeout.Token);
+
+            Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
+            Assert.DoesNotContain(rig.Log, line => line.Contains("Manual restart required"));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ExpLoopStopsWhenMovementEndsOrPollingFaults(bool pollingFaults)
+        {
+            string pathFile = CreateCsvPathFile();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                var profile = CotProfile(pathFile);
+                var rig = CreateRig(profile, new FakeMemory { Map = 36 }, (memory, _) => memory.X++);
+                Assert.Equal("Selected", await ApplyStartupSelectionAsync(rig.Coordinator));
+
+                Task<bool>? path = null;
+                rig.Coordinator.ExpPathOverride = token => path = pollingFaults
+                    ? WaitForPathCancellationAsync(token)
+                    : Task.FromResult(false);
+                rig.Coordinator.ExpPollDelayOverride = _ =>
+                    throw new InvalidOperationException("EXP poll failed.");
+
+                var step = (Task<bool>)ExecuteExpLoopStepMethod.Invoke(
+                    rig.Coordinator, [profile.FlowSteps[3], timeout.Token])!;
+                if (pollingFaults)
+                {
+                    await Assert.ThrowsAsync<InvalidOperationException>(async () => await step.WaitAsync(timeout.Token));
+                    Assert.True(path?.IsCanceled);
+                }
+                else
+                {
+                    Assert.False(await step.WaitAsync(timeout.Token));
+                    Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
+                    Assert.Contains(rig.Log, line => line.Contains("Hunting ended unexpectedly"));
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(SaveDirectory, pathFile));
+            }
+
+            static async Task<bool> WaitForPathCancellationAsync(CancellationToken token)
+            {
+                await Task.Delay(Timeout.Infinite, token);
+                return false;
+            }
+        }
+
+        [Fact]
+        public async Task ProfileRecoveryEscalatesWhenStartProtectionCannotReturnToTown()
+        {
+            var rig = CreateRig(EtanaProfile(), new FakeMemory { Map = 36 },
+                (memory, _) => memory.X++, recoverRuntimeFailures: true);
+            rig.Coordinator.StartProtectionRecoveryRetryDelayMs = 1;
+            rig.Coordinator.TownTeleportOverride = _ =>
+            {
+                rig.TownTeleports++;
+                return Task.FromResult(false);
+            };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var start = DestinationValidationContext.ForStartPosition(36, 128, 145, "test route");
+            var livePosition = new PositionSyncResult(
+                PositionSyncResultKind.DestinationMismatch, rig.MemoryService.GetPlayerStateSnapshot(), 0, "live");
+
+            var recovery = (Task)MainViewModelTestHarness.InvokePrivate(
+                rig.Coordinator, "RecoverRouteStartAsync", "wrong route start", start, livePosition, timeout.Token)!;
+            await recovery.WaitAsync(timeout.Token);
+
+            Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
+            Assert.Equal(BotConstants.Delays.StartProtectionRecoveryMaxAttempts,
+                rig.Log.Count(line => line.Contains("Starting recovery attempt")));
+            Assert.True(rig.TownTeleports > 0);
         }
 
         [Fact]

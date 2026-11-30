@@ -1,288 +1,482 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DriverScanTester.Models;
 using DriverScanTester.Services;
+using DriverScanTester.ViewModels;
 using Xunit;
 
 namespace DriverScanTester.Tests
 {
     /// <summary>
     /// Ordering and retry coverage for the automatic crash recovery:
-    /// kill the old client if needed → wait for internet (five-minute retry, shortened
-    /// in these tests) → start/login the client → wait 5 s → attach → wait for the map
+    /// kill the old client if needed → wait for internet → start/login the client
+    /// → wait 5 s → attach → wait for the map
     /// → teleport to town → wait for the town map → start the main profile.
     /// </summary>
     public sealed class GameCrashRecoveryTests
     {
+        private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
+
         private sealed class Rig
         {
-            public readonly List<string> Events = new();
-            public readonly HashSet<int> RunningProcesses = new();
+            public readonly ConcurrentQueue<string> Events = new();
+            public readonly Dictionary<int, AresProcessIdentity> RunningProcesses = new();
+            public readonly HashSet<int> StaleEntries = new();
+            public readonly Dictionary<int, int> ParentProcesses = new();
+            public readonly AresLaunchRequest LauncherRequest = new(111, DateTime.UnixEpoch);
             public int InternetChecks;
             public int InternetFailuresBeforeSuccess;
-            public bool KillSucceeds = true;
-            public bool AttachSucceeds = true;
-            public bool MapLoads = true;
-            public bool TeleportSucceeds = true;
-            public bool StartProfileSucceeds = true;
-            public GameClientStartupResult StartupResult =
-                new(GameClientStartupStatus.Started, 456, "started");
-            public Func<GameClientStartupResult>? StartClient;
+            public int StartupRequests;
+            public int Launches;
+            public int MapChecks;
+            public int ProfileStarts;
+            public bool HandlesOpen;
+            public Func<bool>? Teleport;
+            public int ProcessChecks;
+            public Func<int[]>? Enumerate;
+            public Func<AresProcessIdentity, bool>? Kill;
+            public Action<int>? BeforePreflight;
+            public Func<int, GameClientStartupResult>? Launch;
+            public Func<AresProcessIdentity, CancellationToken, Task<bool>>? Attach;
+            public Func<int, int, bool>? MapReady;
+            public Func<bool>? StartProfile;
+            public Action<string>? OnLog;
             public LoginCharacter? StartupLoginCharacter;
             public BotProfile? TeleportProfile;
             public BotProfile? StartedProfile;
 
+            public AresProcessIdentity AddProcess(int id, int generation = 1, int? session = null)
+            {
+                var client = new AresProcessIdentity(id, DateTime.UnixEpoch.AddSeconds(generation),
+                    session ?? AresProcessDetector.CurrentSessionId);
+                RunningProcesses[id] = client;
+                return client;
+            }
+
+            public GameClientStartupResult StartedClient(int launch)
+            {
+                AresProcessIdentity client = AddProcess(455 + launch);
+                return new GameClientStartupResult(GameClientStartupStatus.Started, client.Id, "started", client);
+            }
+
             public GameCrashRecoveryService CreateService()
             {
-                var service = new GameCrashRecoveryService(
-                    log: line => Events.Add(line),
+                var detector = new AresProcessDetector(
+                    () =>
+                    {
+                        ProcessChecks++;
+                        return Enumerate?.Invoke() ?? RunningProcesses.Keys.Union(StaleEntries).ToArray();
+                    },
+                    pid => RunningProcesses.TryGetValue(pid, out AresProcessIdentity? client)
+                        ? (false, "Ares", client.StartedAtUtc, client.SessionId)
+                        : (true, "Ares", default, 0),
+                    pid => ParentProcesses.GetValueOrDefault(pid));
+
+                var startup = new GameClientStartupService(Log, detector, (loginCharacter, _) =>
+                {
+                    Assert.False(HandlesOpen);
+                    StartupLoginCharacter = loginCharacter;
+                    Events.Enqueue("launch");
+                    ++Launches;
+                    return Task.FromResult(Launch?.Invoke(Launches) ?? StartedClient(Launches));
+                });
+
+                return new GameCrashRecoveryService(
+                    log: Log,
                     hasInternetConnectionAsync: _ =>
                     {
-                        InternetChecks++;
-                        Events.Add($"internet:{InternetChecks}");
+                        Events.Enqueue($"internet:{++InternetChecks}");
                         return Task.FromResult(InternetChecks > InternetFailuresBeforeSuccess);
                     },
-                    startGameClientAsync: (loginCharacter, _) =>
+                    startGameClientAsync: (loginCharacter, token, onStarting) =>
                     {
-                        StartupLoginCharacter = loginCharacter;
-                        Events.Add("startup");
-                        return Task.FromResult(StartClient?.Invoke() ?? StartupResult);
+                        ++StartupRequests;
+                        BeforePreflight?.Invoke(StartupRequests);
+                        return startup.StartAsync(loginCharacter, token, onStarting);
                     },
-                    attachToGameAsync: (pid, _) =>
+                    attachToGameAsync: (client, token) =>
                     {
-                        Events.Add($"attach:{pid}");
-                        return Task.FromResult(AttachSucceeds);
+                        Events.Enqueue($"attach:{client.Id}");
+                        HandlesOpen = true;
+                        return Attach?.Invoke(client, token) ?? Task.FromResult(true);
                     },
-                    waitForMapLoadedAsync: (_, _) =>
+                    waitForMapLoadedAsync: (timeout, _) =>
                     {
-                        Events.Add("map");
-                        return Task.FromResult(MapLoads);
+                        Events.Enqueue("map");
+                        ++MapChecks;
+                        return Task.FromResult(MapReady?.Invoke(MapChecks, timeout) ?? true);
                     },
                     teleportToCityAsync: (profile, _) =>
                     {
                         TeleportProfile = profile;
-                        Events.Add("teleport");
-                        return Task.FromResult(TeleportSucceeds);
+                        Events.Enqueue("teleport");
+                        return Task.FromResult(Teleport?.Invoke() ?? true);
                     },
                     startMainProfileAsync: (profile, _) =>
                     {
                         StartedProfile = profile;
-                        Events.Add("start-profile");
-                        return Task.FromResult(StartProfileSucceeds);
+                        Events.Enqueue("start-profile");
+                        ++ProfileStarts;
+                        return Task.FromResult(StartProfile?.Invoke() ?? true);
+                    },
+                    releaseAttachmentAsync: _ =>
+                    {
+                        Events.Enqueue("release");
+                        HandlesOpen = false;
+                        return Task.FromResult(true);
+                    },
+                    processes: detector,
+                    terminateClient: (AresProcessIdentity client, out string reason) =>
+                    {
+                        reason = "test kill rejection";
+                        Assert.False(HandlesOpen);
+                        Events.Enqueue($"kill:{client.Id}");
+                        return Kill?.Invoke(client) ?? RunningProcesses.Remove(client.Id);
                     })
                 {
                     InternetRetryDelayMs = 1,
-                    ProcessStopTimeoutMs = 200,
+                    ProcessStopTimeoutMs = 150,
+                    ProcessPollIntervalMs = 2,
+                    StartupRetryDelayMs = 3,
+                    AttachRetryDelayMs = 1,
+                    CycleRetryDelayMs = 2,
                     PostCharacterSelectionDelayMs = 1,
                     MapLoadTimeoutMs = 50,
-                    PostTeleportMapLoadTimeoutMs = 50
+                    PostTeleportMapLoadTimeoutMs = 60
                 };
-
-                service.GetGameProcessIds = () => RunningProcesses.ToArray();
-                service.IsProcessRunning = pid => RunningProcesses.Contains(pid);
-                service.KillProcess = pid =>
-                {
-                    Events.Add($"kill:{pid}");
-                    if (KillSucceeds)
-                        RunningProcesses.Remove(pid);
-                    return KillSucceeds;
-                };
-                return service;
             }
+
+            public void Log(string line)
+            {
+                Events.Enqueue(line);
+                OnLog?.Invoke(line);
+            }
+
+            public string[] Actions => Events.Where(e => !e.StartsWith("[", StringComparison.Ordinal)).ToArray();
         }
 
-        private static BotProfile Profile() => new() { Name = "MainCOT" };
+        private static BotProfile Profile(string name = "MainCOT") => new() { Name = name };
+
+        private static async Task<GameCrashRecoveryOutcome> RecoverAsync(
+            GameCrashRecoveryService service, AresProcessIdentity? oldClient = null,
+            LoginCharacter loginCharacter = LoginCharacter.Knight)
+        {
+            using var timeout = new CancellationTokenSource(TestTimeout);
+            return await service.RecoverAsync((uint)(oldClient?.Id ?? 0), oldClient, Profile(), loginCharacter, timeout.Token);
+        }
+
+        private static async Task<GameCrashRecoveryOutcome> StartAsync(GameCrashRecoveryService service, BotProfile profile)
+        {
+            using var timeout = new CancellationTokenSource(TestTimeout);
+            return await service.StartAutomaticallyAsync(profile, LoginCharacter.Mage, timeout.Token);
+        }
 
         [Fact]
-        public async Task RecoveryKillsOldClientWaitsForInternetAndStartsMainProfileInOrder()
+        public async Task RecoveryReleasesHandlesKillsOldClientWaitsForInternetAndStartsMainCotInOrder()
         {
-            var rig = new Rig();
-            rig.RunningProcesses.Add(123);
-            rig.InternetFailuresBeforeSuccess = 1;
-            GameCrashRecoveryService service = rig.CreateService();
+            var rig = new Rig { HandlesOpen = true, InternetFailuresBeforeSuccess = 3 };
+            AresProcessIdentity oldClient = rig.AddProcess(123);
 
-            GameCrashRecoveryOutcome outcome = await service.RecoverAsync(
-                123,
-                Profile(),
-                loginCharacter: LoginCharacter.Mage,
-                CancellationToken.None);
+            GameCrashRecoveryOutcome outcome = await RecoverAsync(rig.CreateService(), oldClient, LoginCharacter.Mage);
 
             Assert.Equal(GameCrashRecoveryOutcome.Completed, outcome);
             Assert.Equal(LoginCharacter.Mage, rig.StartupLoginCharacter);
             Assert.Equal("MainCOT", rig.TeleportProfile?.Name);
             Assert.Equal("MainCOT", rig.StartedProfile?.Name);
-            Assert.Equal(2, rig.InternetChecks);
-
-            string[] expected = { "kill:123", "internet:1", "internet:2", "startup", "attach:456", "map", "teleport", "map", "start-profile" };
-            string[] actual = rig.Events.Where(e => !e.StartsWith("[")).ToArray();
-            Assert.Equal(expected, actual);
-        }
-
-        [Fact]
-        public async Task RecoveryDoesNotKillWhenClientProcessAlreadyExited()
-        {
-            var rig = new Rig();
-            GameCrashRecoveryService service = rig.CreateService();
-
-            GameCrashRecoveryOutcome outcome = await service.RecoverAsync(
-                123,
-                Profile(),
-                loginCharacter: LoginCharacter.Knight,
-                CancellationToken.None);
-
-            Assert.Equal(GameCrashRecoveryOutcome.Completed, outcome);
-            Assert.DoesNotContain(rig.Events, e => e.StartsWith("kill:", StringComparison.Ordinal));
-            Assert.Contains("attach:456", rig.Events);
-        }
-
-        [Fact]
-        public async Task RecoveryKeepsCheckingInternetUntilItIsAvailable()
-        {
-            var rig = new Rig();
-            rig.InternetFailuresBeforeSuccess = 3;
-            GameCrashRecoveryService service = rig.CreateService();
-
-            GameCrashRecoveryOutcome outcome = await service.RecoverAsync(
-                0,
-                Profile(),
-                loginCharacter: LoginCharacter.Knight,
-                CancellationToken.None);
-
-            Assert.Equal(GameCrashRecoveryOutcome.Completed, outcome);
-            Assert.Equal(4, rig.InternetChecks);
-            Assert.Contains(rig.Events, e => e.Contains("No internet connection (check 3)", StringComparison.Ordinal));
-        }
-
-        [Fact]
-        public async Task RecoveryStopsWhenTheOldClientCannotBeKilled()
-        {
-            var rig = new Rig();
-            rig.RunningProcesses.Add(123);
-            rig.KillSucceeds = false;
-            GameCrashRecoveryService service = rig.CreateService();
-            service.ProcessStopTimeoutMs = 50;
-
-            GameCrashRecoveryOutcome outcome = await service.RecoverAsync(
-                123,
-                Profile(),
-                loginCharacter: LoginCharacter.Knight,
-                CancellationToken.None);
-
-            Assert.Equal(GameCrashRecoveryOutcome.Failed, outcome);
-            Assert.DoesNotContain("internet:1", rig.Events);
-            Assert.DoesNotContain("startup", rig.Events);
-            Assert.Contains(rig.Events, e => e.Contains("still alive", StringComparison.Ordinal));
-        }
-
-        [Fact]
-        public async Task RecoveryRetriesWhenAresReappearsBeforeStartup()
-        {
-            var rig = new Rig();
-            rig.RunningProcesses.Add(123);
-            rig.StartClient = () =>
+            Assert.Equal(new[]
             {
-                if (rig.Events.Count(e => e == "startup") == 1)
-                {
-                    rig.RunningProcesses.Add(789);
-                    return new GameClientStartupResult(GameClientStartupStatus.AlreadyRunning, 789, "already running");
-                }
+                "release", "kill:123", "internet:1", "internet:2", "internet:3", "internet:4",
+                "launch", "attach:456", "map", "teleport", "map", "start-profile"
+            }, rig.Actions);
+        }
 
-                Assert.Empty(rig.RunningProcesses);
-                return rig.StartupResult;
+        [Fact]
+        public async Task RecoveryIgnoresExitedClientStillListedAfterTermination()
+        {
+            var rig = new Rig();
+            var oldClient = rig.AddProcess(15508);
+            int checksAfterExit = 0;
+            rig.Kill = client =>
+            {
+                rig.StaleEntries.Add(client.Id);
+                return rig.RunningProcesses.Remove(client.Id);
+            };
+            rig.Enumerate = () =>
+            {
+                if (rig.StaleEntries.Contains(15508))
+                    checksAfterExit++;
+                return rig.RunningProcesses.Keys.Union(rig.StaleEntries).ToArray();
+            };
+            rig.BeforePreflight = _ => Assert.True(checksAfterExit >= 2);
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService(), oldClient));
+            Assert.Equal(1, rig.Events.Count(e => e == "kill:15508"));
+            Assert.Contains(rig.Events, e => e.Contains("Old client PID=15508 has exited"));
+            Assert.Contains(rig.Events, e => e.Contains("Ignoring inactive Ares process entry. PID=15508"));
+            Assert.Equal(1, rig.Launches);
+        }
+
+        [Fact]
+        public async Task RecoveryRetriesWhenTheOldClientCannotBeKilled()
+        {
+            var rig = new Rig();
+            var oldClient = rig.AddProcess(123);
+            bool secondCycle = false;
+            rig.OnLog = line =>
+            {
+                if (line.Contains("Recovery cycle 2 started"))
+                {
+                    Assert.Equal(0, rig.Launches);
+                    secondCycle = true;
+                }
+            };
+            rig.Kill = client => secondCycle && rig.RunningProcesses.Remove(client.Id);
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService(), oldClient));
+            Assert.Contains(rig.Events, e => e.Contains("still alive"));
+            Assert.Equal(1, rig.Launches);
+        }
+
+        [Fact]
+        public async Task RecoveryRetriesWhenAresReappearsBeforeStartupWithoutConsumingAnAttempt()
+        {
+            var rig = new Rig();
+            var oldClient = rig.AddProcess(123);
+            rig.BeforePreflight = request =>
+            {
+                if (request == 1)
+                    rig.RunningProcesses.Add(oldClient.Id, oldClient);
             };
 
-            GameCrashRecoveryOutcome outcome = await rig.CreateService().RecoverAsync(
-                123,
-                Profile(),
-                LoginCharacter.Knight,
-                CancellationToken.None);
-
-            Assert.Equal(GameCrashRecoveryOutcome.Completed, outcome);
-            string[] expected = { "kill:123", "internet:1", "startup", "kill:789", "startup", "attach:456", "map", "teleport", "map", "start-profile" };
-            Assert.Equal(expected, rig.Events.Where(e => !e.StartsWith("[")));
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService(), oldClient));
+            Assert.Equal(2, rig.StartupRequests);
+            Assert.Equal(1, rig.Launches);
+            Assert.Equal(2, rig.Events.Count(e => e == "kill:123"));
+            Assert.Contains(rig.Events, e => e.Contains("Startup attempt not consumed"));
+            Assert.Contains(rig.Events, e => e.Contains("attempt 1/3, cycle 1"));
         }
 
         [Fact]
-        public async Task RecoveryStopsWhenClientStartupFails()
+        public async Task RepeatedPreflightConflictsAreDelayedAndEventuallyRestartTheCycle()
         {
             var rig = new Rig();
-            rig.StartupResult = new GameClientStartupResult(
-                GameClientStartupStatus.Failed,
-                0,
-                "launcher missing");
+            var oldClient = rig.AddProcess(123);
             GameCrashRecoveryService service = rig.CreateService();
+            service.StartupRetryDelayMs = 40;
+            service.ProcessStopTimeoutMs = 100;
+            var preflightTimes = new List<long>();
+            var clock = Stopwatch.StartNew();
+            bool secondCycle = false;
+            rig.OnLog = line => secondCycle |= line.Contains("Recovery cycle 2 started");
+            rig.BeforePreflight = _ =>
+            {
+                if (!secondCycle)
+                {
+                    preflightTimes.Add(clock.ElapsedMilliseconds);
+                    rig.RunningProcesses.Add(oldClient.Id, oldClient);
+                }
+            };
 
-            GameCrashRecoveryOutcome outcome = await service.RecoverAsync(
-                0,
-                Profile(),
-                loginCharacter: LoginCharacter.Knight,
-                CancellationToken.None);
-
-            Assert.Equal(GameCrashRecoveryOutcome.Failed, outcome);
-            Assert.DoesNotContain(rig.Events, e => e.StartsWith("attach:", StringComparison.Ordinal));
-            Assert.Contains(rig.Events, e => e.Contains("launcher missing", StringComparison.Ordinal));
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(service, oldClient));
+            Assert.True(preflightTimes.Count >= 2);
+            Assert.All(preflightTimes.Zip(preflightTimes.Skip(1)), times => Assert.True(times.Second - times.First >= 30));
+            Assert.Equal(1, rig.Launches);
+            Assert.Contains(rig.Events, e => e.Contains("attempt 1/3, cycle 2"));
         }
 
         [Fact]
-        public async Task RecoveryStopsWhenTheWorldMapNeverLoads()
+        public async Task UnknownProcessStateDelaysRecoveryUntilChecksSucceed()
         {
             var rig = new Rig();
-            rig.MapLoads = false;
-            GameCrashRecoveryService service = rig.CreateService();
+            rig.Enumerate = () => rig.ProcessChecks is 1 or 3
+                ? throw new UnauthorizedAccessException("access denied")
+                : Array.Empty<int>();
+            rig.BeforePreflight = _ => Assert.True(rig.ProcessChecks >= 5);
 
-            GameCrashRecoveryOutcome outcome = await service.RecoverAsync(
-                0,
-                Profile(),
-                loginCharacter: LoginCharacter.Knight,
-                CancellationToken.None);
-
-            Assert.Equal(GameCrashRecoveryOutcome.Failed, outcome);
-            Assert.DoesNotContain("teleport", rig.Events);
-            Assert.DoesNotContain("start-profile", rig.Events);
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Contains(rig.Events, e => e.Contains("Ares process state is unknown"));
         }
 
         [Fact]
-        public async Task TeleportFailureIsLoggedButDoesNotAbortTheMainProfileStart()
+        public async Task ActualStartupFailureCleansPartialClientAndSecondAttemptSucceeds()
         {
             var rig = new Rig();
-            rig.TeleportSucceeds = false;
-            GameCrashRecoveryService service = rig.CreateService();
+            rig.Launch = launch =>
+            {
+                if (launch != 1)
+                    return rig.StartedClient(launch);
+                var partial = rig.AddProcess(321);
+                return new GameClientStartupResult(GameClientStartupStatus.Failed, partial.Id, "login failed", partial);
+            };
 
-            GameCrashRecoveryOutcome outcome = await service.RecoverAsync(
-                0,
-                Profile(),
-                loginCharacter: LoginCharacter.Knight,
-                CancellationToken.None);
-
-            Assert.Equal(GameCrashRecoveryOutcome.Completed, outcome);
-            Assert.Contains("teleport", rig.Events);
-            Assert.Contains("start-profile", rig.Events);
-            Assert.Contains(rig.Events, e => e.Contains("could not be verified", StringComparison.Ordinal));
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Equal(new[]
+            {
+                "release", "internet:1", "launch", "kill:321", "launch",
+                "attach:457", "map", "teleport", "map", "start-profile"
+            }, rig.Actions);
+            Assert.Contains(rig.Events, e => e.Contains("Startup attempt 1/3 failed. login failed"));
         }
 
         [Fact]
-        public async Task CancellingTheInternetWaitStopsTheRecovery()
+        public async Task AutomaticStartReplacesEachClientAfterRepeatedLoginFocusFailures()
         {
             var rig = new Rig();
-            using var cts = new CancellationTokenSource();
-            rig.InternetFailuresBeforeSuccess = int.MaxValue;
-            GameCrashRecoveryService service = rig.CreateService();
-            service.InternetRetryDelayMs = 10;
+            rig.Launch = launch =>
+            {
+                if (launch == 6)
+                    return rig.StartedClient(launch);
 
-            Task<GameCrashRecoveryOutcome> recovery = service.RecoverAsync(
-                0,
-                Profile(),
-                loginCharacter: LoginCharacter.Knight,
-                cts.Token);
-            await Task.Delay(5);
+                var client = rig.AddProcess(455 + launch);
+                return new GameClientStartupResult(
+                    GameClientStartupStatus.Failed, client.Id, "Ares lost focus before sending login input.", client);
+            };
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), Profile()));
+            Assert.Equal(new[]
+            {
+                "launch", "kill:456", "launch", "kill:457", "launch", "kill:458",
+                "launch", "kill:459", "launch", "kill:460", "launch", "attach:461", "start-profile"
+            }, rig.Actions.Where(action => action == "launch" || action == "start-profile" ||
+                                           action.StartsWith("kill:") || action.StartsWith("attach:")));
+        }
+
+        [Fact]
+        public async Task LaunchFailureWithUnresolvedChildFindsAndTerminatesOnlyTheLaunchersClient()
+        {
+            var rig = new Rig();
+            rig.Launch = launch =>
+            {
+                if (launch != 1)
+                    return rig.StartedClient(launch);
+                rig.AddProcess(321);
+                rig.ParentProcesses[321] = rig.LauncherRequest.LauncherPid;
+                return new GameClientStartupResult(
+                    GameClientStartupStatus.Failed, 0, "enumeration during startup failed", LaunchRequest: rig.LauncherRequest);
+            };
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Contains("kill:321", rig.Events);
+            Assert.Equal(2, rig.Launches);
+        }
+
+        [Fact]
+        public async Task AllThreeFailedStartupAttemptsLeadToAnotherRecoveryCycle()
+        {
+            var rig = new Rig();
+            rig.Launch = launch => launch <= 3
+                ? new GameClientStartupResult(GameClientStartupStatus.Failed, 0, "launcher unavailable")
+                : rig.StartedClient(launch);
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Equal(4, rig.Launches);
+            Assert.Equal(2, rig.InternetChecks);
+            Assert.Contains(rig.Events, e => e.Contains("All 3 startup attempts failed in cycle 1"));
+            Assert.Contains(rig.Events, e => e.Contains("attempt 1/3, cycle 2"));
+            Assert.Equal(1, rig.ProfileStarts);
+        }
+
+        [Theory]
+        [InlineData(50)]
+        [InlineData(60)]
+        public async Task WorldReadinessTimeoutReleasesHandlesAndRestartsInAnotherCycle(int failedTimeoutMs)
+        {
+            var rig = new Rig();
+            bool secondCycle = false;
+            rig.OnLog = line => secondCycle |= line.Contains("Recovery cycle 2 started");
+            rig.MapReady = (_, timeout) => secondCycle || timeout != failedTimeoutMs;
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Equal(2, rig.Launches);
+            Assert.Equal(1, rig.ProfileStarts);
+            Assert.Equal("release", rig.Actions[Array.IndexOf(rig.Actions, "kill:456") - 1]);
+            Assert.Contains(rig.Events, e => e.Contains(failedTimeoutMs == 50
+                ? "The game world did not become readable"
+                : "post-teleport readiness check timed out"));
+        }
+
+        [Fact]
+        public async Task AttachFailureInRecoveryReleasesHandlesBeforeKillingAndLaterSucceeds()
+        {
+            var rig = new Rig();
+            rig.Attach = (client, _) => Task.FromResult(client.Id != 456);
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Equal(BotConstants.Connection.StartupAttachAttempts, rig.Events.Count(e => e == "attach:456"));
+            Assert.Equal("release", rig.Actions[Array.IndexOf(rig.Actions, "kill:456") - 1]);
+            Assert.Equal(2, rig.Launches);
+            Assert.Equal(1, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task RecoverableWorkflowStartupFailureTriggersCleanupAndAnotherCycle()
+        {
+            var rig = new Rig();
+            rig.StartProfile = () => rig.ProfileStarts > 1;
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Equal(2, rig.Launches);
+            Assert.Equal(2, rig.ProfileStarts);
+            Assert.Contains("kill:456", rig.Events);
+        }
+
+        [Fact]
+        public async Task TeleportFailureReleasesAndReplacesTheClientBeforeStartingTheProfile()
+        {
+            var rig = new Rig();
+            rig.Teleport = () => rig.Launches > 1;
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Equal(new[]
+            {
+                "release", "internet:1", "launch", "attach:456", "map", "teleport",
+                "release", "kill:456", "release", "internet:2", "launch", "attach:457",
+                "map", "teleport", "map", "start-profile"
+            }, rig.Actions);
+            Assert.Equal(1, rig.ProfileStarts);
+            Assert.Contains(rig.Events, e => e.Contains("could not be verified"));
+        }
+
+        [Fact]
+        public async Task ReadinessCancellationWithAnActiveOperationTokenRestartsTheClient()
+        {
+            var rig = new Rig();
+            rig.MapReady = (_, _) => rig.Launches == 1
+                ? throw new OperationCanceledException("Readiness check timed out")
+                : true;
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), Profile()));
+            Assert.Equal(2, rig.Launches);
+            Assert.Contains("kill:456", rig.Events);
+            Assert.Equal(1, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task InternetWaitIsCancellable()
+        {
+            var rig = new Rig { InternetFailuresBeforeSuccess = int.MaxValue };
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.OnLog = line =>
+            {
+                if (line.Contains("No internet connection"))
+                    waiting.TrySetResult();
+            };
+            using var cts = new CancellationTokenSource(TestTimeout);
+            var service = rig.CreateService();
+            service.InternetRetryDelayMs = 300_000;
+
+            Task<GameCrashRecoveryOutcome> recovery = service.RecoverAsync(0, null, Profile(), LoginCharacter.Knight, cts.Token);
+            await waiting.Task.WaitAsync(TestTimeout);
             cts.Cancel();
 
-            GameCrashRecoveryOutcome outcome = await recovery;
-            Assert.Equal(GameCrashRecoveryOutcome.Cancelled, outcome);
-            Assert.DoesNotContain("startup", rig.Events);
+            Assert.Equal(GameCrashRecoveryOutcome.Cancelled, await recovery.WaitAsync(TestTimeout));
+            Assert.Equal(0, rig.Launches);
+            Assert.Equal(0, rig.ProfileStarts);
         }
 
         [Theory]
@@ -293,16 +487,278 @@ namespace DriverScanTester.Tests
         public async Task RecoveryPassesTheSelectedLoginCharacterToTheStartup(LoginCharacter loginCharacter)
         {
             var rig = new Rig();
-            GameCrashRecoveryService service = rig.CreateService();
 
-            GameCrashRecoveryOutcome outcome = await service.RecoverAsync(
-                0,
-                Profile(),
-                loginCharacter,
-                CancellationToken.None);
-
-            Assert.Equal(GameCrashRecoveryOutcome.Completed, outcome);
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService(), loginCharacter: loginCharacter));
             Assert.Equal(loginCharacter, rig.StartupLoginCharacter);
+        }
+
+        [Fact]
+        public async Task UsableExistingClientStartsSelectedProfileWithoutLaunchOrTermination()
+        {
+            var rig = new Rig();
+            rig.AddProcess(123);
+            BotProfile selected = Profile("Selected");
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), selected));
+            Assert.Same(selected, rig.StartedProfile);
+            Assert.Equal(new[] { "attach:123", "map", "start-profile" }, rig.Actions);
+        }
+
+        [Fact]
+        public async Task ExistingClientCanBeReusedAfterTemporaryPreflightFailure()
+        {
+            var rig = new Rig();
+            rig.AddProcess(123);
+            rig.Enumerate = () => rig.ProcessChecks == 1
+                ? throw new UnauthorizedAccessException("access denied")
+                : rig.RunningProcesses.Keys.ToArray();
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), Profile()));
+            Assert.Equal(new[] { "attach:123", "map", "start-profile" }, rig.Actions);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task UnusableExistingClientIsReplacedAndPreservesSelectedProfile(bool attachSucceeds)
+        {
+            var rig = new Rig();
+            rig.AddProcess(123);
+            rig.Attach = (client, _) => Task.FromResult(client.Id != 123 || attachSucceeds);
+            rig.MapReady = (_, _) => rig.Launches > 0;
+            BotProfile selected = Profile("Selected");
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), selected));
+            Assert.Equal(attachSucceeds ? 1 : BotConstants.Connection.StartupAttachAttempts,
+                rig.Events.Count(e => e == "attach:123"));
+            Assert.Contains("kill:123", rig.Events);
+            Assert.Equal(1, rig.Launches);
+            Assert.Equal(LoginCharacter.Mage, rig.StartupLoginCharacter);
+            Assert.Same(selected, rig.TeleportProfile);
+            Assert.Same(selected, rig.StartedProfile);
+            Assert.Equal(1, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task NewlyLaunchedClientAndMultipleReplacementsCanFailAttachmentBeforeOneSucceeds()
+        {
+            var rig = new Rig();
+            rig.Attach = (client, _) => client.Id < 459
+                ? throw new InvalidOperationException(client.Id == 456 ? "CreateFile failed: 2" : "OpenProcess failed: 5")
+                : Task.FromResult(true);
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), Profile("Selected")));
+            Assert.Equal(new[] { "kill:456", "kill:457", "kill:458" }, rig.Events.Where(e => e.StartsWith("kill:")));
+            Assert.Contains(rig.Events, e => e.Contains("CreateFile failed: 2"));
+            Assert.Contains(rig.Events, e => e.Contains("OpenProcess failed: 5"));
+            Assert.Equal(4, rig.Launches);
+            Assert.Equal("Selected", rig.StartedProfile?.Name);
+            Assert.Equal(1, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task ProcessDisappearingDuringAttachIsNotKilledAndIsReplaced()
+        {
+            var rig = new Rig();
+            rig.AddProcess(123);
+            rig.Attach = (client, _) =>
+            {
+                if (client.Id != 123)
+                    return Task.FromResult(true);
+                rig.RunningProcesses.Remove(client.Id);
+                throw new InvalidOperationException("OpenProcess failed: 87");
+            };
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), Profile()));
+            Assert.Equal(1, rig.Events.Count(e => e == "attach:123"));
+            Assert.DoesNotContain("kill:123", rig.Events);
+            Assert.Contains(rig.Events, e => e.Contains("OpenProcess failed: 87"));
+            Assert.Equal(1, rig.Launches);
+        }
+
+        [Fact]
+        public async Task AresWithAReusedPidIsNotKilled()
+        {
+            var rig = new Rig();
+            var oldClient = rig.AddProcess(123);
+            rig.AddProcess(123, generation: 2);
+            rig.OnLog = line =>
+            {
+                if (line.Contains("Recovery cycle 2 started"))
+                    rig.RunningProcesses.Remove(123);
+            };
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService(), oldClient));
+            Assert.DoesNotContain("kill:123", rig.Events);
+            Assert.Equal(1, rig.Launches);
+        }
+
+        [Fact]
+        public async Task IndependentAresSessionIsNotKilledIfALaunchFails()
+        {
+            var rig = new Rig();
+            rig.Launch = launch =>
+            {
+                if (launch > 1)
+                    return rig.StartedClient(launch);
+                rig.AddProcess(123);
+                rig.ParentProcesses[123] = 999;
+                return new GameClientStartupResult(
+                    GameClientStartupStatus.Failed, 0, "launch failed", LaunchRequest: rig.LauncherRequest);
+            };
+            rig.OnLog = line =>
+            {
+                if (line.Contains("Recovery cycle 2 started"))
+                    rig.RunningProcesses.Remove(123);
+            };
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.DoesNotContain("kill:123", rig.Events);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task StopAllCancelsStartupAndCycleRetryDelays(bool cycleDelay)
+        {
+            var rig = new Rig();
+            rig.Launch = _ => new GameClientStartupResult(GameClientStartupStatus.Failed, 0, "launcher unavailable");
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.OnLog = line =>
+            {
+                string signal = cycleDelay ? "Recovery remains active" : "before retrying startup";
+                if (line.Contains(signal))
+                    waiting.TrySetResult();
+            };
+            var service = rig.CreateService();
+            if (cycleDelay)
+                service.CycleRetryDelayMs = 30_000;
+            else
+                service.StartupRetryDelayMs = 5_000;
+            var vm = new MainViewModel(startHotkeyListener: false, () => service);
+
+            Task<bool> operation = vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Mage, CancellationToken.None);
+            await waiting.Task.WaitAsync(TestTimeout);
+            Assert.True(vm.IsGameRecoveryActive);
+            vm.StopAllActions("manual stop");
+
+            Assert.False(await operation.WaitAsync(TestTimeout));
+            Assert.False(vm.IsGameRecoveryActive);
+            Assert.Equal(cycleDelay ? 4 : 2, rig.Launches);
+            Assert.Equal(0, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task StopAllDuringAttachPreventsRecoveryAndWorkflowExecution()
+        {
+            var rig = new Rig();
+            rig.AddProcess(123);
+            var attaching = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Attach = async (_, token) =>
+            {
+                attaching.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                return true;
+            };
+            var vm = new MainViewModel(startHotkeyListener: false, rig.CreateService);
+
+            Task<bool> operation = vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Mage, CancellationToken.None);
+            await attaching.Task.WaitAsync(TestTimeout);
+            vm.StopAllActions("manual stop");
+
+            Assert.False(await operation.WaitAsync(TestTimeout));
+            Assert.Equal(0, rig.Launches);
+            Assert.Equal(0, rig.ProfileStarts);
+            Assert.DoesNotContain("kill:123", rig.Events);
+        }
+
+        [Fact]
+        public async Task ShutdownCancelsRecoveryAndPreventsNewAutomaticOperations()
+        {
+            var rig = new Rig();
+            rig.Launch = _ => new GameClientStartupResult(GameClientStartupStatus.Failed, 0, "launcher unavailable");
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.OnLog = line =>
+            {
+                if (line.Contains("before retrying startup"))
+                    waiting.TrySetResult();
+            };
+            var service = rig.CreateService();
+            service.StartupRetryDelayMs = 5_000;
+            var vm = new MainViewModel(startHotkeyListener: false, () => service);
+
+            Task<bool> operation = vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Mage, CancellationToken.None);
+            await waiting.Task.WaitAsync(TestTimeout);
+            vm.CancelAutomaticGameOperationForShutdown();
+
+            Assert.False(await operation.WaitAsync(TestTimeout));
+            Assert.False(await vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Mage, CancellationToken.None));
+            Assert.Equal(2, rig.Launches);
+            Assert.Equal(0, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task StartupAndRepeatedWatchdogsCannotLaunchConcurrentRecoveryOperations()
+        {
+            var rig = new Rig();
+            rig.Launch = launch => launch == 1
+                ? new GameClientStartupResult(GameClientStartupStatus.Failed, 0, "launcher unavailable")
+                : rig.StartedClient(launch);
+            var attaching = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Attach = async (_, token) =>
+            {
+                attaching.TrySetResult();
+                await resume.Task.WaitAsync(token);
+                return true;
+            };
+            int serviceCreations = 0;
+            var vm = new MainViewModel(startHotkeyListener: false, () =>
+            {
+                Interlocked.Increment(ref serviceCreations);
+                return rig.CreateService();
+            });
+            using var cts = new CancellationTokenSource(TestTimeout);
+
+            Task<bool> operation = vm.StartAutomaticGameAsync(Profile("Selected"), LoginCharacter.Mage, cts.Token);
+            await attaching.Task.WaitAsync(TestTimeout);
+            Assert.True(vm.IsGameRecoveryActive);
+            Assert.False(await vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Knight, cts.Token));
+            MainViewModelTestHarness.InvokePrivate(vm, "HandleGameConnectionFailure", "watchdog 1", false);
+            MainViewModelTestHarness.InvokePrivate(vm, "HandleGameConnectionFailure", "watchdog 2", false);
+            resume.TrySetResult();
+
+            Assert.True(await operation.WaitAsync(TestTimeout));
+            Assert.False(vm.IsGameRecoveryActive);
+            Assert.Equal(1, serviceCreations);
+            Assert.Equal(2, rig.Launches);
+            Assert.Equal(1, rig.ProfileStarts);
+            Assert.Equal("Selected", rig.StartedProfile?.Name);
+        }
+
+        [Fact]
+        public void InvalidDiagnosticAttachDoesNotStartAutomaticRecovery()
+        {
+            var vm = new MainViewModel(startHotkeyListener: false,
+                () => throw new InvalidOperationException("Recovery should not be constructed by diagnostic attach."));
+            vm.PidText = "0"; // An explicit invalid PID bypasses discovery of a live test-machine client.
+
+            vm.AttachCommand.Execute(null);
+
+            Assert.False(vm.IsAttached);
+            Assert.False(vm.IsGameRecoveryActive);
+        }
+
+        [Fact]
+        public async Task MissingProfileIsTerminalWithoutLaunching()
+        {
+            var rig = new Rig();
+
+            GameCrashRecoveryOutcome outcome = await rig.CreateService().RecoverAsync(
+                0, null, null, LoginCharacter.Knight, CancellationToken.None);
+
+            Assert.Equal(GameCrashRecoveryOutcome.ConfigurationError, outcome);
+            Assert.Equal(0, rig.Launches);
         }
     }
 }

@@ -1,4 +1,4 @@
-﻿using DriverScanTester.Models;
+using DriverScanTester.Models;
 using DriverScanTester.PointerScan;
 using DriverScanTester.Services;
 
@@ -281,6 +281,7 @@ namespace DriverScanTester.ViewModels
         private SafeFileHandle _hDevice;
         private nint _hProcess = nint.Zero;
         private uint _attachedPid;
+        private AresProcessIdentity? _attachedGameClient;
         private bool _isAttached;
         public bool IsAttached => _isAttached;
 
@@ -354,7 +355,8 @@ namespace DriverScanTester.ViewModels
         {
         }
 
-        internal MainViewModel(bool startHotkeyListener)
+        internal MainViewModel(
+            bool startHotkeyListener, Func<GameCrashRecoveryService>? recoveryFactory = null)
         {
             GameAccess = new BotGameAccess(
                 isAttached: () => _isAttached,
@@ -371,7 +373,8 @@ namespace DriverScanTester.ViewModels
                 focusGame: FocusGameWindow,
                 getConflictReason: GetMovementDiagnosticConflictReason);
 
-            _recoveryGameClientStartupService = new GameClientStartupService(AppendBotLog);
+            _gameClientStartupService = new GameClientStartupService(AppendBotLog);
+            _recoveryFactory = recoveryFactory;
 
             AttachCommand = new RelayCommand(_ => Attach(), _ => true);
 
@@ -463,7 +466,8 @@ namespace DriverScanTester.ViewModels
         /// login/map transitions, then independently initializes each value that was
         /// successfully read while retaining the other current threshold.
         /// </summary>
-        private async Task<HealManaThresholdInitializationResult> InitializeHealManaThresholdsFromPlayer()
+        private async Task<HealManaThresholdInitializationResult> InitializeHealManaThresholdsFromPlayer(
+            CancellationToken token)
         {
             const int maxAttempts = 4;
             const int retryDelayMs = 300;
@@ -479,6 +483,7 @@ namespace DriverScanTester.ViewModels
             {
                 for (int attempt = 1; attempt <= maxAttempts; attempt++)
                 {
+                    token.ThrowIfCancellationRequested();
                     ulong moduleBase = 0;
                     try
                     {
@@ -538,10 +543,11 @@ namespace DriverScanTester.ViewModels
                     if (maxHp.HasValue && maxMana.HasValue)
                         break;
                     if (attempt < maxAttempts)
-                        await Task.Delay(retryDelayMs);
+                        await Task.Delay(retryDelayMs, token);
                 }
             }
 
+            token.ThrowIfCancellationRequested();
             if (maxHp.HasValue)
             {
                 short hpThreshold = (short)Math.Clamp(
@@ -1377,6 +1383,9 @@ namespace DriverScanTester.ViewModels
 
         private async void Attach()
         {
+            if (IsGameRecoveryActive || IsTaskActive(_diagnosticAttachTask))
+                return;
+
             try
             {
                 // Keep the original button behaviour: a failed PID parse still detaches
@@ -1386,7 +1395,9 @@ namespace DriverScanTester.ViewModels
                 if (!TryParsePid(out uint pid))
                     return;
 
-                await AttachToProcessCoreAsync(pid);
+                Task<bool> attach = AttachToProcessCoreAsync(pid);
+                _diagnosticAttachTask = attach;
+                await attach;
             }
             catch (Exception ex)
             {
@@ -1399,8 +1410,10 @@ namespace DriverScanTester.ViewModels
         /// Always detaches the previous client first (from the UI thread) so the driver
         /// handles and the pointer scanner can never point at the crashed process.
         /// </summary>
-        private async Task<bool> AttachToProcessCoreAsync(uint pid)
+        private async Task<bool> AttachToProcessCoreAsync(
+            uint pid, AresProcessIdentity? expected = null, CancellationToken token = default)
         {
+            token.ThrowIfCancellationRequested();
             DetachCurrentGameProcess();
 
             _userSnapshot.Clear();
@@ -1420,7 +1433,7 @@ namespace DriverScanTester.ViewModels
             if (_hDevice.IsInvalid)
             {
                 int err = Marshal.GetLastWin32Error();
-                AppendLog($"CreateFile failed: {err}");
+                LogAttachFailure($"CreateFile failed: {err}");
                 _hDevice.Dispose();
                 _hDevice = null;
                 return false;
@@ -1435,27 +1448,56 @@ namespace DriverScanTester.ViewModels
             if (_hProcess == nint.Zero)
             {
                 int err = Marshal.GetLastWin32Error();
-                AppendLog($"OpenProcess failed: {err}");
+                LogAttachFailure($"OpenProcess failed: {err}");
                 _hDevice?.Dispose();
                 _hDevice = null;
                 return false;
             }
 
-            _attachedPid = pid;
-            _isAttached = true;
-            OnPropertyChanged(nameof(IsAttached));
-            OnPropertyChanged(nameof(HpPotionUseThresholdText));
-            OnPropertyChanged(nameof(ManaPotionUseThresholdText));
-            AttachmentChanged?.Invoke(true);
-            AppendLog($"Attached to device. PID={_attachedPid}");
-            InitializePointerScanner();
-            InvalidateCommands();
+            bool attached = false;
+            try
+            {
+                bool verified = AresProcessDetector.Instance.TryGetClient(
+                    (int)pid, out AresProcessIdentity? client, out string reason);
+                if (expected != null && (!verified || client != expected))
+                {
+                    LogAttachFailure(verified
+                        ? "The process exited or changed identity during attachment."
+                        : reason);
+                    return false;
+                }
 
-            HealManaThresholdInitializationResult initialization =
-                await InitializeHealManaThresholdsFromPlayer();
-            foreach (string line in initialization.LogLines)
-                AppendLog(line);
-            return true;
+                _attachedPid = pid;
+                _attachedGameClient = client;
+                _isAttached = true;
+                OnPropertyChanged(nameof(IsAttached));
+                OnPropertyChanged(nameof(HpPotionUseThresholdText));
+                OnPropertyChanged(nameof(ManaPotionUseThresholdText));
+                AttachmentChanged?.Invoke(true);
+                AppendLog($"Attached to device. PID={_attachedPid}");
+                InitializePointerScanner();
+                InvalidateCommands();
+
+                HealManaThresholdInitializationResult initialization =
+                    await InitializeHealManaThresholdsFromPlayer(token);
+                foreach (string line in initialization.LogLines)
+                    AppendLog(line);
+                attached = true;
+                return true;
+            }
+            finally
+            {
+                if (!attached)
+                    DetachCurrentGameProcess();
+            }
+
+            void LogAttachFailure(string reason)
+            {
+                if (expected == null)
+                    AppendLog(reason);
+                else
+                    AppendBotLog($"[Attach] PID={pid}. {reason}");
+            }
         }
 
         /// <summary>
@@ -1464,16 +1506,17 @@ namespace DriverScanTester.ViewModels
         /// </summary>
         private void DetachCurrentGameProcess()
         {
+            DisposePointerScanner();
             _hDevice?.Dispose();
             _hDevice = null;
             if (_hProcess != nint.Zero) { PsApi.CloseHandle(_hProcess); _hProcess = nint.Zero; }
             _isAttached = false;
             _attachedPid = 0;
+            _attachedGameClient = null;
             OnPropertyChanged(nameof(IsAttached));
             OnPropertyChanged(nameof(HpPotionUseThresholdText));
             OnPropertyChanged(nameof(ManaPotionUseThresholdText));
             AttachmentChanged?.Invoke(false);
-            DisposePointerScanner();
             InvalidateCommands();
         }
 
@@ -3304,9 +3347,15 @@ namespace DriverScanTester.ViewModels
         // Automatic crash/disconnect recovery. The latches ensure only one recovery runs
         // and that a manual Stop All or a second failure cannot start a competing one.
         private readonly InternetConnectionProbe _internetConnectionProbe = new();
-        private readonly GameClientStartupService _recoveryGameClientStartupService;
+        private readonly GameClientStartupService _gameClientStartupService;
+        private readonly Func<GameCrashRecoveryService>? _recoveryFactory;
+        private readonly object _gameRecoveryGate = new();
         private CancellationTokenSource? _gameRecoveryCts;
         private int _gameRecoveryActive;
+        private bool _gameAutomationShuttingDown;
+        private Task? _diagnosticAttachTask;
+
+        internal bool IsGameRecoveryActive => Volatile.Read(ref _gameRecoveryActive) != 0;
 
         // Deterministic test seam: invoked while the startup gate is held, after the
         // standalone-loot runtime has been registered and before the gate is released.
@@ -3330,6 +3379,7 @@ namespace DriverScanTester.ViewModels
         private readonly object _gameConnectionMonitorLock = new();
         private CancellationTokenSource? _gameConnectionMonitorCts;
         private GameMemoryService? _gameConnectionMonitorMemoryService;
+        private Task? _gameConnectionMonitorTask;
 
         // --- Pause / Resume ---
         // Pause never cancels anything: every bot loop suspends in place at its next
@@ -3557,13 +3607,25 @@ namespace DriverScanTester.ViewModels
         public void StartWorkflow(BotProfile profile) =>
             StartWorkflowCore(profile, fromCrashRecovery: false);
 
-        private void StartWorkflowCore(BotProfile profile, bool fromCrashRecovery)
+        private void StartWorkflowCore(
+            BotProfile profile, bool fromCrashRecovery,
+            CancellationToken startupToken = default, Action? onStarted = null)
         {
             // A manual workflow start is authoritative: it must abort an automatic
             // recovery that is still waiting for internet / logging in. The recovery's
             // own final step passes fromCrashRecovery=true so it does not cancel itself.
             if (!fromCrashRecovery)
+            {
+                bool automaticOperationActive = IsGameRecoveryActive;
                 CancelGameRecovery("manual workflow start");
+                if (automaticOperationActive)
+                {
+                    AppendBotLog("[Startup] Automatic game operation is stopping. Wait for attachment cleanup before starting manually.");
+                    return;
+                }
+            }
+
+            startupToken.ThrowIfCancellationRequested();
 
             if (!_isAttached) { AppendLog("Attach first."); return; }
             if (_workflowCoordinator?.IsRunning == true) { AppendLog("Workflow already running."); return; }
@@ -3641,6 +3703,7 @@ namespace DriverScanTester.ViewModels
             var repotSystem = new RepotSystem(memoryService, AppendBotLog, _wKeyCameraController);
             var repotDetector = new RepotDetectorService(AppendBotLog);
             var pathLoader = new SavedPathLoader(AppendBotLog);
+            startupToken.ThrowIfCancellationRequested();
             Interlocked.Exchange(ref _gameFailureStopHandled, 0);
             Interlocked.Exchange(ref _standalonePlayerDeathHandled, 0);
             var pathRunner = new PathRunnerService(
@@ -3677,11 +3740,13 @@ namespace DriverScanTester.ViewModels
                 _wKeyCameraController);
             var operationRunner = new OperationRunnerService(operationContext, AppendBotLog);
 
+            AresProcessIdentity? workflowClient = _attachedGameClient;
             _workflowCoordinator = new BotWorkflowCoordinator(
                 memoryService, repotSystem, repotDetector, pathLoader, pathRunner, operationRunner,
                 profile, AppendBotLog, FocusGameWindow, positionSync)
             {
                 PauseController = PauseController,
+                RecoverRuntimeFailures = workflowClient != null,
                 // A confirmed death is a recoverable workflow event owned by the coordinator:
                 // it waits five minutes, teleports to town and restarts the whole profile.
                 // It must never be routed into the global connection-failure stop.
@@ -3733,8 +3798,12 @@ namespace DriverScanTester.ViewModels
                 StopGameConnectionMonitorIfIdle();
             };
 
-            _workflowTask = Task.Run(() => _workflowCoordinator.StartAsync());
+            BotWorkflowCoordinator coordinator = _workflowCoordinator;
+            Task workflow = Task.Run(() => coordinator.StartAsync(startupToken, onStarted), startupToken);
+            _workflowTask = workflow;
             StartGameConnectionMonitor(memoryService);
+            if (!fromCrashRecovery && workflowClient != null)
+                _ = ObserveWorkflowFailureAsync(coordinator, workflow, workflowClient);
 
             OnPropertyChanged(nameof(IsWorkflowRunning));
             OnPropertyChanged(nameof(WorkflowPhaseText));
@@ -3743,6 +3812,7 @@ namespace DriverScanTester.ViewModels
 
         public void StopWorkflow()
         {
+            CancelGameRecovery("manual workflow stop", suppressWatchdog: true);
             CancelAutoStopTimer();
             PauseController.Resume();
             if (_workflowCoordinator == null)
@@ -3754,7 +3824,6 @@ namespace DriverScanTester.ViewModels
             _workflowCoordinator.Stop();
             StopGameConnectionMonitorIfIdle();
             MouseOperations.ResetWindowOffset();
-            _workflowTask = null;
             AppendLog("Workflow stop requested. Window offset reset.");
             OnPropertyChanged(nameof(IsWorkflowRunning));
             OnPropertyChanged(nameof(WorkflowPhaseText));
@@ -3847,7 +3916,6 @@ namespace DriverScanTester.ViewModels
             if (memoryService == null)
                 throw new ArgumentNullException(nameof(memoryService));
 
-            CancellationTokenSource monitorCts;
             lock (_gameConnectionMonitorLock)
             {
                 // Keep the newest service. A second bot can start while this monitor is
@@ -3858,11 +3926,12 @@ namespace DriverScanTester.ViewModels
                 if (_gameConnectionMonitorCts is { IsCancellationRequested: false })
                     return;
 
-                monitorCts = new CancellationTokenSource();
+                var monitorCts = new CancellationTokenSource();
                 _gameConnectionMonitorCts = monitorCts;
+                _gameConnectionMonitorTask = Task.Run(() => MonitorAsync(monitorCts));
             }
 
-            _ = Task.Run(async () =>
+            async Task MonitorAsync(CancellationTokenSource monitorCts)
             {
                 var attackReadWatchdog = new GameMemoryReadWatchdog();
                 bool attackReadFailureLogged = false;
@@ -3883,63 +3952,29 @@ namespace DriverScanTester.ViewModels
                     }
 
                     AppendBotLog($"[ConnectionWatchdog] Watching {attackDescription} for the crash (\"?\") state; timeout {BotConstants.Connection.AttackReadFailureTimeoutMs / 1000.0:F0} seconds.");
+                    string? lastMonitorError = null;
                     while (!monitorCts.IsCancellationRequested)
                     {
-                        GameMemoryService? memoryService;
-                        lock (_gameConnectionMonitorLock)
-                            memoryService = _gameConnectionMonitorMemoryService;
-
-                        bool botRuntimeActive = _isMovementBotRunning || _isHealManaBotRunning ||
-                            _isLootBotRunning || _workflowCoordinator?.IsRunning == true;
-
-                        if (memoryService != null && botRuntimeActive)
+                        // The startup/recovery owner is still validating the new workflow.
+                        // Keep this watchdog alive so it can observe the handed-off client.
+                        try
                         {
-                            bool attackReadable = memoryService.TryGetAttackSpeed(out _);
-                            if (!attackReadable && !attackReadFailureLogged)
-                            {
-                                AppendBotLog($"[ConnectionWatchdog] {attackDescription} is unreadable (\"?\"); starting the {BotConstants.Connection.AttackReadFailureTimeoutMs / 1000.0:F0}-second crash timeout.");
-                                attackReadFailureLogged = true;
-                            }
-                            else if (attackReadable && attackReadFailureLogged)
-                            {
-                                AppendBotLog($"[ConnectionWatchdog] {attackDescription} is readable again; crash timeout cleared.");
-                                attackReadFailureLogged = false;
-                            }
-
-                            if (attackReadWatchdog.Observe(attackReadable, DateTime.UtcNow))
-                            {
-                                HandleGameConnectionFailure(
-                                    $"{attackDescription} stayed unreadable (\"?\") for {BotConstants.Connection.AttackReadFailureTimeoutMs / 1000.0:F0} seconds; the game client has likely crashed.");
+                            if (!IsGameRecoveryActive && CheckConnection(detector))
                                 return;
-                            }
-                        }
-                        else
-                        {
-                            // The standalone bot stop paths may leave this monitor alive for
-                            // the visual dialog check. Never report a crashed game when the
-                            // user has already stopped every bot action.
-                            attackReadWatchdog.Reset();
-                            attackReadFailureLogged = false;
-                        }
 
-                        if (detector != null)
+                            lastMonitorError = null;
+                        }
+                        catch (Exception ex) when (!monitorCts.IsCancellationRequested)
                         {
-                            using var frame = ScreenshotService.CaptureGameClientFrame();
-                            if (detector.IsDisconnected(frame))
-                            {
-                                HandleGameConnectionFailure("Detected the game message: 'The connection to server has been disconnected.'");
-                                return;
-                            }
+                            if (lastMonitorError != ex.Message)
+                                AppendBotLog($"[ConnectionWatchdog] Monitor check failed. Retrying. {ex.Message}");
+                            lastMonitorError = ex.Message;
                         }
 
                         await Task.Delay(500, monitorCts.Token);
                     }
                 }
-                catch (OperationCanceledException) { }
-                catch (Exception ex)
-                {
-                    AppendBotLog($"[ConnectionWatchdog] Monitor error: {ex.Message}; other watchdogs remain active.");
-                }
+                catch (OperationCanceledException) when (monitorCts.IsCancellationRequested) { }
                 finally
                 {
                     lock (_gameConnectionMonitorLock)
@@ -3952,7 +3987,53 @@ namespace DriverScanTester.ViewModels
                     }
                     monitorCts.Dispose();
                 }
-            });
+
+                bool CheckConnection(GameDisconnectDialogDetector? detector)
+                {
+                    GameMemoryService? memoryService;
+                    lock (_gameConnectionMonitorLock)
+                        memoryService = _gameConnectionMonitorMemoryService;
+
+                    bool botRuntimeActive = _isMovementBotRunning || _isHealManaBotRunning ||
+                        _isLootBotRunning || _workflowCoordinator?.IsRunning == true;
+
+                    if (memoryService != null && botRuntimeActive)
+                    {
+                        bool attackReadable = memoryService.TryGetAttackSpeed(out _);
+                        if (!attackReadable && !attackReadFailureLogged)
+                        {
+                            AppendBotLog($"[ConnectionWatchdog] {attackDescription} is unreadable (\"?\"); starting the {BotConstants.Connection.AttackReadFailureTimeoutMs / 1000.0:F0}-second crash timeout.");
+                            attackReadFailureLogged = true;
+                        }
+                        else if (attackReadable && attackReadFailureLogged)
+                        {
+                            AppendBotLog($"[ConnectionWatchdog] {attackDescription} is readable again; crash timeout cleared.");
+                            attackReadFailureLogged = false;
+                        }
+
+                        if (attackReadWatchdog.Observe(attackReadable, DateTime.UtcNow))
+                        {
+                            if (!monitorCts.IsCancellationRequested && HandleGameConnectionFailure(
+                                $"{attackDescription} stayed unreadable (\"?\") for {BotConstants.Connection.AttackReadFailureTimeoutMs / 1000.0:F0} seconds; the game client has likely crashed."))
+                                return true;
+
+                            attackReadWatchdog.Reset();
+                        }
+                    }
+                    else
+                    {
+                        attackReadWatchdog.Reset();
+                        attackReadFailureLogged = false;
+                    }
+
+                    if (detector == null)
+                        return false;
+
+                    using var frame = ScreenshotService.CaptureGameClientFrame();
+                    return detector.IsDisconnected(frame) && !monitorCts.IsCancellationRequested &&
+                        HandleGameConnectionFailure("Detected the game message: 'The connection to server has been disconnected.'");
+                }
+            }
         }
 
         private void StopGameConnectionMonitor()
@@ -3988,55 +4069,104 @@ namespace DriverScanTester.ViewModels
         /// recovery is ignored, so the watchdog cannot race the death handler and stop the
         /// coordinator after the recovery state was requested.
         /// </summary>
-        private void HandleGameConnectionFailure(string reason, bool movementDerived = false)
+        private bool HandleGameConnectionFailure(string reason, bool movementDerived = false)
         {
             if (movementDerived && _workflowCoordinator?.IsDeathRecoveryActive == true)
             {
                 AppendBotLog($"[ConnectionWatchdog] Ignoring movement-derived signal during death recovery: {reason}");
-                return;
+                return false;
             }
-
-            if (Interlocked.Exchange(ref _gameFailureStopHandled, 1) != 0)
-                return;
 
             // Capture the profile BEFORE stopping the workflow: the recovery restarts
             // the main COT profile (falling back to this active profile when MainCOT
             // cannot be loaded).
             BotProfile? activeProfile = _workflowCoordinator?.ActiveProfile;
 
-            AppendBotLog(
-                $"[ConnectionWatchdog] {reason} The game client has crashed or lost its connection. " +
-                "Bot inputs are being released and automatic recovery is starting " +
-                "(kill the old client if needed -> wait for internet -> relaunch/login -> teleport to city -> start MainCOT).");
-            StopAllActions(reason);
-            ScreenshotService.CaptureFullScreen(
-                ScreenshotService.ConnectionStatesFolder,
-                AppendBotLog,
-                "[ConnectionWatchdog]");
-
-            StartGameCrashRecovery(activeProfile);
+            return StartGameCrashRecovery(activeProfile, reason);
         }
 
         /// <summary>
         /// Starts the automatic crash/disconnect recovery in the background. Only one
         /// recovery may run at a time; the connection-failure latch already guarantees one
-        /// trigger per failure episode, and the recovery uses its own cancellation source so
-        /// a manual Stop All can abort the five-minute internet wait.
+        /// trigger per failure episode. Stop All cancels the active recovery.
         /// </summary>
-        private void StartGameCrashRecovery(BotProfile? activeProfile)
+        private bool StartGameCrashRecovery(BotProfile? activeProfile, string reason)
         {
-            if (Interlocked.CompareExchange(ref _gameRecoveryActive, 1, 0) != 0)
-                return;
+            CancellationTokenSource? recoveryCts = TryBeginGameOperation(fromWatchdog: true);
+            if (recoveryCts == null)
+                return false;
 
-            var recoveryCts = new CancellationTokenSource();
-            _gameRecoveryCts = recoveryCts;
-            _ = Task.Run(() => RunGameCrashRecoveryAsync(activeProfile, recoveryCts));
+            uint failedPid = _attachedPid;
+            AresProcessIdentity? failedClient = _attachedGameClient;
+            if (failedClient == null && failedPid > 0 && _hProcess != nint.Zero)
+                AresProcessDetector.Instance.TryGetClient((int)failedPid, out failedClient, out _);
+            LoginCharacter loginCharacter = SelectedLoginCharacter;
+            _ = Task.Run(() => RunGameCrashRecoveryAsync(
+                activeProfile, loginCharacter, recoveryCts, reason, failedPid, failedClient));
+            return true;
+        }
+
+        internal async Task<bool> StartAutomaticGameAsync(
+            BotProfile profile, LoginCharacter loginCharacter, CancellationToken token)
+        {
+            if (HasActiveBotOperations() || IsTaskActive(_diagnosticAttachTask))
+            {
+                AppendBotLog("[Startup] Automatic game startup requires bot operations and diagnostic attachment to be idle.");
+                return false;
+            }
+
+            CancellationTokenSource? recoveryCts = TryBeginGameOperation(fromWatchdog: false, token);
+            if (recoveryCts == null)
+                return false;
+
+            return await Task.Run(() => RunGameCrashRecoveryAsync(profile, loginCharacter, recoveryCts));
+        }
+
+        private CancellationTokenSource? TryBeginGameOperation(bool fromWatchdog, CancellationToken token = default)
+        {
+            CancellationTokenSource recoveryCts;
+            lock (_gameRecoveryGate)
+            {
+                if (_gameAutomationShuttingDown || IsGameRecoveryActive || token.IsCancellationRequested ||
+                    (fromWatchdog && Volatile.Read(ref _gameFailureStopHandled) != 0))
+                    return null;
+
+                if (fromWatchdog)
+                    Interlocked.Exchange(ref _gameFailureStopHandled, 1);
+                recoveryCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                _gameRecoveryCts = recoveryCts;
+                Volatile.Write(ref _gameRecoveryActive, 1);
+            }
+
+            NotifyGameOperationChanged();
+            return recoveryCts;
+        }
+
+        private void NotifyGameOperationChanged()
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher?.HasShutdownStarted == true)
+                return;
+            if (dispatcher != null && !dispatcher.CheckAccess())
+            {
+                dispatcher.InvokeAsync(NotifyGameOperationChanged);
+                return;
+            }
+
+            OnPropertyChanged(nameof(IsGameRecoveryActive));
+            InvalidateCommands();
         }
 
         /// <summary>Cancels a recovery that is waiting for internet or logging back in.</summary>
-        private void CancelGameRecovery(string reason)
+        private void CancelGameRecovery(string reason, bool suppressWatchdog = false)
         {
-            CancellationTokenSource? recoveryCts = Interlocked.Exchange(ref _gameRecoveryCts, null);
+            CancellationTokenSource? recoveryCts;
+            lock (_gameRecoveryGate)
+            {
+                if (suppressWatchdog)
+                    Interlocked.Exchange(ref _gameFailureStopHandled, 1);
+                recoveryCts = _gameRecoveryCts;
+            }
             if (recoveryCts == null)
                 return;
 
@@ -4044,61 +4174,119 @@ namespace DriverScanTester.ViewModels
             AppendBotLog($"[GameRecovery] Automatic game recovery cancelled ({reason}).");
         }
 
-        private async Task RunGameCrashRecoveryAsync(
-            BotProfile? activeProfile,
-            CancellationTokenSource recoveryCts)
+        private async Task<bool> RunGameCrashRecoveryAsync(
+            BotProfile? requestedProfile,
+            LoginCharacter loginCharacter,
+            CancellationTokenSource recoveryCts,
+            string? crashReason = null,
+            uint failedPid = 0,
+            AresProcessIdentity? failedClient = null)
         {
             CancellationToken token = recoveryCts.Token;
+            BotWorkflowCoordinator? recoveredCoordinator = null;
+            Task? recoveredWorkflow = null;
+            AresProcessIdentity? recoveredClient = null;
             try
             {
-                BotProfile? profile = ResolveCrashRecoveryProfile(activeProfile);
-                if (profile == null)
-                    return;
+                token.ThrowIfCancellationRequested();
+                if (crashReason != null)
+                {
+                    AppendBotLog($"[ConnectionWatchdog] {crashReason} Stopping bot operations and starting automatic game recovery.");
+                    try
+                    {
+                        await RunOnUiThreadAsync(() => StopBotOperations(crashReason));
+                        token.ThrowIfCancellationRequested();
+                        ScreenshotService.CaptureFullScreen(
+                            ScreenshotService.ConnectionStatesFolder, AppendBotLog, "[ConnectionWatchdog]");
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        AppendBotLog($"[ConnectionWatchdog] Initial stop or capture failed. {ex.Message}");
+                    }
+                }
 
-                uint crashedGameProcessId = _attachedPid;
-                if (crashedGameProcessId != 0)
-                    AppendBotLog($"[GameRecovery] Old game process PID={crashedGameProcessId} will be checked before relaunch.");
+                BotProfile? profile = crashReason == null
+                    ? requestedProfile
+                    : ResolveCrashRecoveryProfile(requestedProfile);
 
-                // The old driver handles/scanner must be released before the new client is
-                // opened. Detach does not touch the (possibly hung) process itself.
-                await RunOnUiThreadAsync(DetachCurrentGameProcess);
-
-                var recovery = new GameCrashRecoveryService(
+                var recovery = _recoveryFactory?.Invoke() ?? new GameCrashRecoveryService(
                     AppendBotLog,
                     _internetConnectionProbe.IsInternetAvailableAsync,
-                    (loginCharacter, ct) => _recoveryGameClientStartupService.StartAsync(loginCharacter, ct),
+                    _gameClientStartupService.StartAsync,
                     AttachToGameForRecoveryAsync,
                     WaitForGameMapLoadedForRecoveryAsync,
                     TeleportToCityForRecoveryAsync,
-                    StartMainProfileForRecoveryAsync);
+                    StartMainProfileForRecoveryAsync,
+                    ReleaseAttachmentForRecoveryAsync);
 
-                GameCrashRecoveryOutcome outcome = await recovery.RecoverAsync(
-                    crashedGameProcessId,
-                    profile,
-                    SelectedLoginCharacter,
-                    token);
+                GameCrashRecoveryOutcome outcome = crashReason == null
+                    ? await recovery.StartAutomaticallyAsync(profile, loginCharacter, token)
+                    : await recovery.RecoverAsync(failedPid, failedClient, profile, loginCharacter, token);
+                if (outcome != GameCrashRecoveryOutcome.Completed || token.IsCancellationRequested)
+                    return false;
 
-                if (outcome == GameCrashRecoveryOutcome.Failed)
-                {
-                    AppendBotLog(
-                        "[GameRecovery] Automatic recovery could not finish. The bot stays stopped; " +
-                        "relog the game and start the workflow manually.");
-                }
+                recoveredCoordinator = _workflowCoordinator;
+                recoveredWorkflow = _workflowTask;
+                recoveredClient = _attachedGameClient;
+                return true;
             }
             catch (OperationCanceledException)
             {
                 AppendBotLog("[GameRecovery] Automatic recovery cancelled.");
+                return false;
             }
             catch (Exception ex)
             {
-                AppendBotLog($"[GameRecovery] Automatic recovery error: {ex.Message}. Manual restart is required.");
+                AppendBotLog($"[GameRecovery] Automatic operation could not continue. {ex.Message}");
+                return false;
             }
             finally
             {
-                if (ReferenceEquals(_gameRecoveryCts, recoveryCts))
+                lock (_gameRecoveryGate)
+                {
                     _gameRecoveryCts = null;
+                    Volatile.Write(ref _gameRecoveryActive, 0);
+                }
                 recoveryCts.Dispose();
-                Interlocked.Exchange(ref _gameRecoveryActive, 0);
+                NotifyGameOperationChanged();
+                if (recoveredCoordinator != null && recoveredWorkflow != null && recoveredClient != null)
+                    _ = ObserveWorkflowFailureAsync(recoveredCoordinator, recoveredWorkflow, recoveredClient);
+            }
+        }
+
+        private async Task ObserveWorkflowFailureAsync(
+            BotWorkflowCoordinator coordinator, Task workflow, AresProcessIdentity client)
+        {
+            string reason = $"Workflow '{coordinator.ActiveProfile.Name}' failed.";
+            try
+            {
+                await workflow;
+                if (coordinator.CurrentPhase != BotPhase.Failed)
+                    return;
+            }
+            catch (OperationCanceledException) when (workflow.IsCanceled)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                reason += $" {ex.Message}";
+            }
+
+            try
+            {
+                await RunOnUiThreadAsync(() =>
+                {
+                    if (ReferenceEquals(_workflowCoordinator, coordinator) &&
+                        ReferenceEquals(_workflowTask, workflow) &&
+                        _attachedGameClient == client &&
+                        coordinator.CurrentPhase != BotPhase.Stopping)
+                        StartGameCrashRecovery(coordinator.ActiveProfile, reason);
+                });
+            }
+            catch (Exception ex)
+            {
+                AppendBotLog($"[GameRecovery] Could not hand off the failed workflow. {ex.Message}");
             }
         }
 
@@ -4123,7 +4311,7 @@ namespace DriverScanTester.ViewModels
 
             AppendBotLog(
                 $"[GameRecovery] No recovery profile is available: '{BotConstants.Connection.RecoveryMainProfileName}' could not be loaded " +
-                "and no workflow profile was active. Manual restart is required.");
+                "and no workflow profile was active.");
             return null;
         }
 
@@ -4150,14 +4338,13 @@ namespace DriverScanTester.ViewModels
         }
 
         /// <summary>Attaches the recovery to the freshly launched Ares process.</summary>
-        private Task<bool> AttachToGameForRecoveryAsync(int gameProcessId, CancellationToken token)
+        private Task<bool> AttachToGameForRecoveryAsync(AresProcessIdentity client, CancellationToken token)
         {
-            token.ThrowIfCancellationRequested();
             return RunOnUiThreadAsync(async () =>
             {
                 token.ThrowIfCancellationRequested();
-                PidText = gameProcessId.ToString();
-                return await AttachToProcessCoreAsync((uint)gameProcessId);
+                PidText = client.Id.ToString();
+                return await AttachToProcessCoreAsync((uint)client.Id, client, token);
             });
         }
 
@@ -4187,18 +4374,36 @@ namespace DriverScanTester.ViewModels
                 return false;
             }
 
-            GameMemoryService? memory = TryCreateRecoveryMemoryService(out string failureReason);
-            if (memory == null)
-            {
-                AppendBotLog($"{logPrefix} Map-load check failed: {failureReason}");
-                return false;
-            }
-
             var timer = Stopwatch.StartNew();
             int stableReads = 0;
+            AresProcessIdentity? client = _attachedGameClient;
+            if (client == null)
+                return false;
+
+            GameMemoryService? memory = null;
+            string? lastFailure = null;
             while (timer.ElapsedMilliseconds < timeoutMs)
             {
                 token.ThrowIfCancellationRequested();
+
+                bool verified = AresProcessDetector.Instance.TryGetClient(client.Id, out var current, out string reason);
+                if (verified && current != client)
+                {
+                    AppendBotLog($"{logPrefix} Ares PID={client.Id} exited while waiting for the world.");
+                    return false;
+                }
+
+                if (verified)
+                    memory ??= TryCreateRecoveryMemoryService(out reason);
+                if (!verified || memory == null)
+                {
+                    if (lastFailure != reason)
+                        AppendBotLog($"{logPrefix} Waiting for world reads. {reason}");
+                    lastFailure = reason;
+                    stableReads = 0;
+                    await Task.Delay(BotConstants.Connection.RecoveryReadinessPollMs, token);
+                    continue;
+                }
 
                 PlayerStateSnapshot snapshot = memory.GetPlayerStateSnapshot();
                 bool attackReadable = memory.TryGetAttackSpeed(out _);
@@ -4207,6 +4412,12 @@ namespace DriverScanTester.ViewModels
                     stableReads++;
                     if (stableReads >= BotConstants.Connection.RecoveryMapStableReads)
                     {
+                        if (HasDisconnectedGameWindow(client))
+                        {
+                            AppendBotLog($"{logPrefix} Ares PID={client.Id} is showing the server-disconnected message.");
+                            return false;
+                        }
+
                         AppendBotLog(
                             $"{logPrefix} Game world is loaded: Map={snapshot.Map} " +
                             $"Position=({snapshot.X},{snapshot.Y}) after {timer.ElapsedMilliseconds / 1000.0:F1} s " +
@@ -4227,97 +4438,63 @@ namespace DriverScanTester.ViewModels
             return false;
         }
 
-        /// <summary>
-        /// Attaches to the freshly started game client (Bot Window "Start Client") and starts the
-        /// given workflow profile once the character's map and position are readable, so the
-        /// workflow begins without the user attaching and pressing Start Workflow by hand.
-        /// </summary>
-        public async Task<bool> AutoStartWorkflowAfterStartupAsync(
-            int gameProcessId,
-            BotProfile profile,
-            CancellationToken token)
+        private static bool HasDisconnectedGameWindow(AresProcessIdentity client)
         {
-            if (profile == null)
-                throw new ArgumentNullException(nameof(profile));
-
-            if (gameProcessId <= 0)
-            {
-                AppendBotLog("[Startup] Automatic workflow start skipped: the started game process id is unknown.");
+            var detector = new GameDisconnectDialogDetector();
+            if (!detector.IsAvailable)
                 return false;
-            }
 
-            if (_workflowCoordinator?.IsRunning == true || IsTaskActive(_workflowTask))
+            using var frame = AresLauncherWindowService.CaptureForegroundGameWindow(client);
+            return detector.IsDisconnected(frame);
+        }
+
+        private bool HasActiveBotOperations() =>
+            IsWorkflowRunning || _isMovementBotRunning || _isHealManaBotRunning || _isLootBotRunning ||
+            IsTaskActive(_workflowTask) || IsTaskActive(_movementBotTask) ||
+            IsTaskActive(_healManaBotTask) || IsTaskActive(_lootBotTask);
+
+        /// <summary>Stops bot operations and releases the previous client's resources before relaunch.</summary>
+        private async Task<bool> ReleaseAttachmentForRecoveryAsync(CancellationToken token)
+        {
+            await RunOnUiThreadAsync(() =>
             {
-                AppendBotLog("[Startup] Automatic workflow start skipped because a workflow is already running.");
-                return false;
-            }
+                if (HasActiveBotOperations() || MovementDiagnostic.BlocksOtherRuntimes)
+                    StopBotOperations("game recovery cleanup");
+                else
+                    StopGameConnectionMonitor();
+            });
 
-            int postSelectionDelayMs = BotConstants.Connection.RecoveryPostCharacterSelectionDelayMs;
-            AppendBotLog(
-                $"[Startup] Waiting {postSelectionDelayMs / 1000.0:F0} seconds for the character to enter the world before attaching.");
-            await Task.Delay(postSelectionDelayMs, token);
-
-            token.ThrowIfCancellationRequested();
-            AppendBotLog($"[Startup] Attaching to the started game process (PID={gameProcessId}) for the automatic workflow start.");
-            bool attached = false;
-            for (int attempt = 1; attempt <= BotConstants.Connection.StartupAttachAttempts && !attached; attempt++)
+            var timer = Stopwatch.StartNew();
+            while (HasActiveBotOperations() || IsTaskActive(_gameConnectionMonitorTask) ||
+                   IsTaskActive(_diagnosticAttachTask))
             {
-                if (attempt > 1)
-                {
-                    AppendBotLog(
-                        $"[Startup] Attach attempt {attempt - 1}/{BotConstants.Connection.StartupAttachAttempts} failed; retrying in " +
-                        $"{BotConstants.Connection.StartupAttachRetryDelayMs / 1000.0:F0} seconds.");
-                    await Task.Delay(BotConstants.Connection.StartupAttachRetryDelayMs, token);
-                }
+                if (token.IsCancellationRequested ||
+                    timer.ElapsedMilliseconds >= BotConstants.Connection.RecoveryWorkflowStopTimeoutMs)
+                    return false;
 
-                token.ThrowIfCancellationRequested();
-                attached = await RunOnUiThreadAsync(async () =>
-                {
-                    token.ThrowIfCancellationRequested();
-                    PidText = gameProcessId.ToString();
-                    return await AttachToProcessCoreAsync((uint)gameProcessId);
-                });
+                await Task.Delay(BotConstants.Connection.RecoveryProcessPollIntervalMs, token);
             }
 
-            if (!attached)
-            {
-                AppendBotLog($"[Startup] Automatic attach to PID={gameProcessId} failed; the workflow was not started.");
-                return false;
-            }
-
-            token.ThrowIfCancellationRequested();
-            AppendBotLog("[Startup] Waiting until the logged-in character's map and position are readable...");
-            if (!await WaitForGameWorldReadyAsync(
-                    "[Startup]",
-                    BotConstants.Connection.RecoveryMapLoadTimeoutMs,
-                    token))
-            {
-                AppendBotLog("[Startup] The game world did not become readable in time; the profile was not started automatically.");
-                return false;
-            }
-
-            token.ThrowIfCancellationRequested();
             return await RunOnUiThreadAsync(() =>
             {
-                if (!_isAttached)
-                {
-                    AppendBotLog("[Startup] The profile was not started because the bot is no longer attached.");
+                if (HasActiveBotOperations() || IsTaskActive(_gameConnectionMonitorTask) ||
+                    IsTaskActive(_diagnosticAttachTask) || MovementDiagnostic.BlocksOtherRuntimes)
                     return Task.FromResult(false);
+
+                _wKeyCameraController?.EndSession();
+                _wKeyCameraController = null;
+                _workflowCoordinator = null;
+                _workflowTask = null;
+                _movementSystem = null;
+                _healManaSystem = null;
+                _lootSystem = null;
+                if (_hDevice != null || _hProcess != nint.Zero || _isAttached)
+                {
+                    AppendBotLog("[GameRecovery] Releasing previous attachment resources.");
+                    DetachCurrentGameProcess();
                 }
 
-                if (_workflowCoordinator?.IsRunning == true || IsTaskActive(_workflowTask))
-                {
-                    AppendBotLog("[Startup] The profile was not started because a workflow started in the meantime.");
-                    return Task.FromResult(false);
-                }
-
-                AppendBotLog($"[Startup] Starting the workflow with profile '{profile.Name}'.");
-                StartWorkflowCore(profile, fromCrashRecovery: false);
-                bool started = _workflowCoordinator?.ActiveProfile?.Name == profile.Name &&
-                               IsTaskActive(_workflowTask);
-                if (started)
-                    AppendBotLog($"[Startup] Workflow started automatically with profile '{profile.Name}'.");
-                return Task.FromResult(started);
+                return Task.FromResult(true);
             });
         }
 
@@ -4330,20 +4507,11 @@ namespace DriverScanTester.ViewModels
             BotProfile profile,
             CancellationToken token)
         {
-            if (!_isAttached || _attachedPid == 0)
+            if (!_isAttached || _attachedGameClient is not { } client)
             {
                 AppendBotLog("[GameRecovery] Town teleport skipped: the bot is not attached.");
                 return false;
             }
-
-            FocusGameWindow();
-            AppendBotLog(
-                $"[GameRecovery] Pressing the town-teleport key (vk={(byte)profile.TeleportKey}).");
-            GameInput.PressKey((byte)profile.TeleportKey, (byte)profile.TeleportScanCode);
-            ScreenshotService.CaptureFullScreen(
-                ScreenshotService.TownPortalsFolder,
-                AppendBotLog,
-                "[GameRecovery]");
 
             GameMemoryService? memory = TryCreateRecoveryMemoryService(out string failureReason);
             if (memory == null)
@@ -4351,6 +4519,34 @@ namespace DriverScanTester.ViewModels
                 AppendBotLog($"[GameRecovery] Town teleport could not be verified: {failureReason}");
                 return false;
             }
+
+            if (memory.TryGetIsInCity(out bool alreadyInCity) && alreadyInCity)
+            {
+                AppendBotLog("[GameRecovery] The player is already in the city.");
+                return true;
+            }
+
+            var (focused, focusReason) = await FocusGameForRecoveryAsync(client, token);
+            if (focused is not { } target)
+            {
+                AppendBotLog($"[GameRecovery] Town teleport skipped because the game could not be focused. {focusReason}");
+                return false;
+            }
+
+            AppendBotLog(
+                $"[GameRecovery] Pressing the town-teleport key (vk={(byte)profile.TeleportKey}).");
+            token.ThrowIfCancellationRequested();
+            if (_attachedGameClient != client || !AresLauncherWindowService.IsInputWindowForeground(target))
+            {
+                AppendBotLog("[GameRecovery] Town teleport skipped because the selected client lost focus or disconnected.");
+                return false;
+            }
+
+            GameInput.PressKey((byte)profile.TeleportKey, (byte)profile.TeleportScanCode);
+            ScreenshotService.CaptureFullScreen(
+                ScreenshotService.TownPortalsFolder,
+                AppendBotLog,
+                "[GameRecovery]");
 
             var timer = Stopwatch.StartNew();
             while (timer.ElapsedMilliseconds < BotConstants.Connection.RecoveryTeleportTimeoutMs)
@@ -4370,9 +4566,20 @@ namespace DriverScanTester.ViewModels
 
             AppendBotLog(
                 $"[GameRecovery] The in-city flag was not observed within " +
-                $"{BotConstants.Connection.RecoveryTeleportTimeoutMs / 1000.0:F0} seconds after the teleport key. " +
-                "The map stability check still runs before the main profile starts.");
+                $"{BotConstants.Connection.RecoveryTeleportTimeoutMs / 1000.0:F0} seconds after the teleport key.");
             return false;
+        }
+
+        private static Task<(AresLauncherWindowInfo? Window, string Reason)> FocusGameForRecoveryAsync(
+            AresProcessIdentity client, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!AresLauncherWindowService.TryFindVisibleGameWindow(client, out bool found, out var window, out string reason))
+                return Task.FromResult<(AresLauncherWindowInfo?, string)>((null, reason));
+            if (!found)
+                return Task.FromResult<(AresLauncherWindowInfo?, string)>((null, "The Ares window is unavailable."));
+
+            return new AresLauncherWindowService().FocusGameWindowForInputAsync(window, client, token);
         }
 
         /// <summary>Starts the resolved main profile once the world/town is ready.</summary>
@@ -4380,39 +4587,49 @@ namespace DriverScanTester.ViewModels
             BotProfile profile,
             CancellationToken token)
         {
-            var stopTimer = Stopwatch.StartNew();
-            while ((_workflowCoordinator?.IsRunning == true || IsTaskActive(_workflowTask)) &&
-                   stopTimer.ElapsedMilliseconds < BotConstants.Connection.RecoveryWorkflowStopTimeoutMs)
+            if (!_isAttached || _attachedGameClient is not { } client)
+            {
+                AppendBotLog("[GameRecovery] Workflow startup could not begin. The client attachment was lost.");
+                return false;
+            }
+
+            var (focused, reason) = await FocusGameForRecoveryAsync(client, token);
+            if (focused is not { } target)
+            {
+                AppendBotLog($"[GameRecovery] Workflow startup could not focus Ares. {reason}");
+                return false;
+            }
+
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task? workflow = await RunOnUiThreadAsync(() =>
             {
                 token.ThrowIfCancellationRequested();
-                await Task.Delay(500, token);
-            }
+                if (!_isAttached || _attachedGameClient != client)
+                {
+                    AppendBotLog("[GameRecovery] Workflow startup could not begin. The client attachment was lost.");
+                    return Task.FromResult<Task?>(null);
+                }
+                if (HasActiveBotOperations())
+                {
+                    AppendBotLog("[GameRecovery] Workflow startup could not begin. Previous bot operations are still active.");
+                    return Task.FromResult<Task?>(null);
+                }
+                if (!AresLauncherWindowService.IsInputWindowForeground(target))
+                {
+                    AppendBotLog("[GameRecovery] Ares lost focus before the workflow could start.");
+                    return Task.FromResult<Task?>(null);
+                }
 
-            if (_workflowCoordinator?.IsRunning == true || IsTaskActive(_workflowTask))
-            {
-                AppendBotLog(
-                    "[GameRecovery] The previous workflow is still stopping; the main profile was not started. " +
-                    "Manual restart is required.");
-                return false;
-            }
-
-            if (!_isAttached)
-            {
-                AppendBotLog("[GameRecovery] The main profile was not started because the bot is not attached.");
-                return false;
-            }
-
-            return await RunOnUiThreadAsync(() =>
-            {
-                if (!_isAttached)
-                    return Task.FromResult(false);
-
-                AppendBotLog($"[GameRecovery] Starting workflow with profile '{profile.Name}' after recovery.");
-                StartWorkflowCore(profile, fromCrashRecovery: true);
-                bool started = _workflowCoordinator?.ActiveProfile?.Name == profile.Name &&
-                               IsTaskActive(_workflowTask);
-                return Task.FromResult(started);
+                StartWorkflowCore(profile, fromCrashRecovery: true, token, () => started.TrySetResult());
+                return Task.FromResult(_workflowTask);
             });
+            if (workflow == null)
+                return false;
+
+            await Task.WhenAny(started.Task, workflow).WaitAsync(token);
+            if (workflow.IsCompleted)
+                await workflow;
+            return started.Task.IsCompletedSuccessfully && !workflow.IsCompleted;
         }
 
         /// <summary>Creates a read-only memory service for the recovery readiness checks.</summary>
@@ -4480,8 +4697,12 @@ namespace DriverScanTester.ViewModels
         {
             // A manual Stop All must also abort an automatic recovery that is currently
             // waiting for internet or logging the client back in.
-            CancelGameRecovery(reason);
+            CancelGameRecovery(reason, suppressWatchdog: true);
+            StopBotOperations(reason);
+        }
 
+        private void StopBotOperations(string reason)
+        {
             try
             {
                 MovementDiagnostic.StopForGlobalStop(reason);
@@ -4499,7 +4720,6 @@ namespace DriverScanTester.ViewModels
                 {
                     _workflowCoordinator.Stop();
                     MouseOperations.ResetWindowOffset();
-                    _workflowTask = null;
                 }
             }
             catch (Exception ex)
@@ -5628,6 +5848,13 @@ namespace DriverScanTester.ViewModels
         {
             try { MovementDiagnostic?.StopForApplicationExit(); }
             catch (Exception ex) { AppendLog($"[MovementDiag] Application-exit cleanup error: {ex.Message}"); }
+        }
+
+        internal void CancelAutomaticGameOperationForShutdown()
+        {
+            lock (_gameRecoveryGate)
+                _gameAutomationShuttingDown = true;
+            CancelGameRecovery("application shutdown", suppressWatchdog: true);
         }
 
         private static class Native

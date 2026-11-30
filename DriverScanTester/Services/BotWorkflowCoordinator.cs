@@ -240,6 +240,8 @@ namespace DriverScanTester.Services
         /// <summary>Fires when the workflow stops.</summary>
         public Action? OnStopped { get; set; }
 
+        internal bool RecoverRuntimeFailures { get; init; }
+
         /// <summary>Called when the heal monitor confirms that the player has died.</summary>
         public Action? OnPlayerDeathDetected { get; set; }
 
@@ -516,8 +518,9 @@ namespace DriverScanTester.Services
         /// <summary>
         /// Starts the workflow loop.
         /// </summary>
-        public async Task StartAsync()
+        public async Task StartAsync(CancellationToken startupToken = default, Action? onStarted = null)
         {
+            startupToken.ThrowIfCancellationRequested();
             if (_isRunning)
             {
                 _log("[Coordinator] Already running.");
@@ -526,35 +529,37 @@ namespace DriverScanTester.Services
 
             _isRunning = true;
             _stopRequested = false;
-            _cts = new CancellationTokenSource();
-            var token = _cts.Token;
-            ResetWorkflowExecution();
-            StartupSelectionText = "";
-            _positionSync.Reset();
-            ResetDeathRecoveryState(createNewCancellationSource: true);
-
-            _focusGameWindow();
-            _log("[Coordinator] Workflow started.");
-            _log($"[Coordinator] Profile: {_profile.Name}");
-            LogPlayingClass();
-            LogFlowPlan();
-
-            // ── Auto potion drinking ──
-            // The workflow uses the profile's explicit thresholds, so the player-based
-            // auto detection (60% max HP / 20% max mana) is disabled for this instance.
-            var healSystem = new HealManaSystem(_memoryService, _log, usePlayerBasedThresholds: false)
-            {
-                // A confirmed death is handed to the coordinator's death recovery, never to a
-                // global shutdown. The heal monitor latches one notification per death episode.
-                PlayerDeathDetected = NotifyPlayerDeathDetected
-            };
-            HealManaSystem.Threshold1 = (short)Math.Clamp(_profile.MinHp, 0, short.MaxValue);
-            HealManaSystem.Threshold2 = (short)Math.Clamp(_profile.MinMana, 0, short.MaxValue);
-            _log($"[HealMana] Auto-drink enabled: HP < {HealManaSystem.Threshold1} → key 1, Mana < {HealManaSystem.Threshold2} → key 2.");
-
+            using var runCts = CancellationTokenSource.CreateLinkedTokenSource(startupToken);
+            _cts = runCts;
+            var token = runCts.Token;
             Task? healTask = null;
             try
             {
+                token.ThrowIfCancellationRequested();
+                ResetWorkflowExecution();
+                StartupSelectionText = "";
+                _positionSync.Reset();
+                ResetDeathRecoveryState(createNewCancellationSource: true);
+
+                _focusGameWindow();
+                _log("[Coordinator] Workflow started.");
+                _log($"[Coordinator] Profile: {_profile.Name}");
+                LogPlayingClass();
+                LogFlowPlan();
+
+                // ── Auto potion drinking ──
+                // The workflow uses the profile's explicit thresholds, so the player-based
+                // auto detection (60% max HP / 20% max mana) is disabled for this instance.
+                var healSystem = new HealManaSystem(_memoryService, _log, usePlayerBasedThresholds: false)
+                {
+                    // A confirmed death is handed to the coordinator's death recovery, never to a
+                    // global shutdown. The heal monitor latches one notification per death episode.
+                    PlayerDeathDetected = NotifyPlayerDeathDetected
+                };
+                HealManaSystem.Threshold1 = (short)Math.Clamp(_profile.MinHp, 0, short.MaxValue);
+                HealManaSystem.Threshold2 = (short)Math.Clamp(_profile.MinMana, 0, short.MaxValue);
+                _log($"[HealMana] Auto-drink enabled: HP < {HealManaSystem.Threshold1} → key 1, Mana < {HealManaSystem.Threshold2} → key 2.");
+
                 _autoBuffController = AutoBuffController.Create(_profile, _log);
                 // ── Map-based startup action detection (exactly once per explicit start) ──
                 // Only this StartAsync path runs the detection: normal loop iterations,
@@ -602,17 +607,18 @@ namespace DriverScanTester.Services
                     }
                 }, token);
 
+                token.ThrowIfCancellationRequested();
+                onStarted?.Invoke();
                 await RunWorkflowLoop(token);
             }
             catch (BotStopRequestedException ex)
             {
-                // A service requested an immediate stop (e.g. the game window is no
-                // longer the selected window during an NPC scan). Same result as the
-                // user pressing Stop — the finally block performs the cleanup.
+                // An input safety check stopped the workflow, for example when an NPC
+                // scan lost the game window. Automatic runs hand this to crash recovery.
                 _log($"[Coordinator] Bot stop requested: {ex.Message}");
-                CurrentPhase = BotPhase.Stopping;
+                CurrentPhase = RecoverRuntimeFailures ? BotPhase.Failed : BotPhase.Stopping;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 _log("[Coordinator] Workflow cancelled.");
             }
@@ -623,33 +629,41 @@ namespace DriverScanTester.Services
             }
             finally
             {
-                _autoBuffController = null;
-                _pathRunner.Stop();
-                if (healTask != null)
+                try
                 {
                     try
                     {
-                        await healTask;
+                        runCts.Cancel();
+                        _pathRunner.Stop();
                     }
-                    catch (OperationCanceledException) { }
+                    finally
+                    {
+                        _autoBuffController = null;
+                        if (healTask != null)
+                        {
+                            try { await healTask; }
+                            catch (OperationCanceledException) { }
+                        }
+                        _pathRunner.WCameraController?.EndSession();
+                    }
                 }
-                _pathRunner.WCameraController?.EndSession();
-                _isRunning = false;
-                if (IsDeathRecoveryRequested)
+                finally
                 {
-                    // A stop while the death recovery owns the workflow is authoritative: the
-                    // countdown is cancelled and nothing restarts automatically. The state is
-                    // always cleared so a later start begins from a clean latch.
-                    ResetDeathRecoveryState(createNewCancellationSource: false);
-                    if (!_stopRequested)
-                        _log("[DeathRecovery] Death recovery cancelled by the workflow stop.");
+                    _isRunning = false;
+                    if (IsDeathRecoveryRequested)
+                    {
+                        // Clear the death recovery latch so the next run starts fresh.
+                        ResetDeathRecoveryState(createNewCancellationSource: false);
+                        if (!_stopRequested)
+                            _log("[DeathRecovery] Death recovery cancelled by the workflow stop.");
+                    }
+                    if (_stopRequested)
+                        CurrentPhase = BotPhase.Stopping;
+                    else if (CurrentPhase != BotPhase.Failed && CurrentPhase != BotPhase.Stopping)
+                        CurrentPhase = BotPhase.Idle;
+                    _log("[Coordinator] Workflow stopped.");
+                    OnStopped?.Invoke();
                 }
-                if (_stopRequested)
-                    CurrentPhase = BotPhase.Stopping;
-                else if (CurrentPhase != BotPhase.Failed && CurrentPhase != BotPhase.Stopping)
-                    CurrentPhase = BotPhase.Idle;
-                _log("[Coordinator] Workflow stopped.");
-                OnStopped?.Invoke();
             }
         }
 
@@ -663,7 +677,7 @@ namespace DriverScanTester.Services
             _stopRequested = true;
             // Cancel and latch movement before logging/phase notifications can hand
             // control to another callback. Recovery input is unable to start after this point.
-            _cts?.Cancel();
+            try { _cts?.Cancel(); } catch (ObjectDisposedException) { }
             _pathRunner.Stop();
             CurrentPhase = BotPhase.Stopping;
             _log("[Coordinator] Stopping...");
@@ -813,9 +827,7 @@ namespace DriverScanTester.Services
                         extraWaits++;
                         if (extraWaits > BotConstants.DeathRecovery.MaxAdditionalDeathWaits)
                         {
-                            _log("[DeathRecovery] Revival was not observed after every bounded wait. No town teleport and no " +
-                                 "profile restart is performed while the character still reads dead; the workflow stays alive. " +
-                                 "Manual check/restart required.");
+                            _log("[DeathRecovery] Revival was not observed after every bounded wait.");
                             ResetDeathRecoveryState(createNewCancellationSource: true);
                             CurrentPhase = BotPhase.Failed;
                             return;
@@ -868,8 +880,7 @@ namespace DriverScanTester.Services
 
                 if (!arrivedInCity)
                 {
-                    _log("[DeathRecovery] Town teleport could not be verified — the profile is NOT restarted and no combat is started. " +
-                         "Manual check required.");
+                    _log("[DeathRecovery] Town teleport could not be verified, so the profile is NOT restarted on this client.");
                     ResetDeathRecoveryState(createNewCancellationSource: true);
                     CurrentPhase = BotPhase.Failed;
                     return;
@@ -937,11 +948,7 @@ namespace DriverScanTester.Services
                 }
 
                 if (CurrentPhase == BotPhase.Failed)
-                {
-                    _log("[Coordinator] Bot in Failed state. Manual restart required.");
-                    await PausableDelayAsync(BotConstants.Delays.FailedStateMs, token);
-                    continue;
-                }
+                    return;
 
                 var steps = _profile.FlowSteps;
                 if (steps == null || steps.Count == 0)
@@ -1821,6 +1828,9 @@ namespace DriverScanTester.Services
                         break;
                     }
 
+                    if (pathTask.IsCompleted || lootTask?.IsCompleted == true)
+                        break;
+
                     await (ExpPollDelayOverride?.Invoke(expToken) ?? PausableDelayAsync(500, expToken));
 
                     if (CheckExpPathTeleportAbort(pathTask, out bool isWaypointRepotAfter))
@@ -1852,6 +1862,9 @@ namespace DriverScanTester.Services
                         expCts.Cancel();
                         break;
                     }
+
+                    if (pathTask.IsCompleted || lootTask?.IsCompleted == true)
+                        break;
 
                     var snapshot = _memoryService.GetSnapshot();
 
@@ -1953,45 +1966,27 @@ namespace DriverScanTester.Services
                     }
                 }
             }
-            catch (OperationCanceledException) { }
-
-            try
+            catch (OperationCanceledException) when (expToken.IsCancellationRequested) { }
+            finally
             {
-                await pathTask;
-            }
-            catch (OperationCanceledException) { }
-
-            // Stop the loot loop with the step — it must not run during repot/teleport.
-            if (!expCts.IsCancellationRequested)
-                expCts.Cancel();
-            if (lootTask != null)
-            {
+                // Both workers must finish before the workflow changes phase or recovery
+                // releases the client attachment, including when either worker faults.
                 try
                 {
-                    await lootTask;
+                    expCts.Cancel();
+                    await Task.WhenAll(pathTask, lootTask ?? Task.CompletedTask);
                 }
-                catch (OperationCanceledException) { }
-            }
-            else
-            {
-                // Disabled loot keeps its component only for safety notifications; it is
-                // stopped at the phase boundary so no ownership can leak into Repot.
-                lootSystem?.Stop();
-            }
+                catch (OperationCanceledException) when (expToken.IsCancellationRequested) { }
+                finally
+                {
+                    if (lootTask == null)
+                        lootSystem?.Stop();
 
-            // Phase-boundary guarantee: the EXP loop may have been interrupted while
-            // the combat attack key (3) was held — MovementSystem holds it across ticks
-            // and only releases it on a later combat tick, which never runs once the
-            // loop is cancelled. Release combat-owned keys through the existing
-            // ownership mechanism BEFORE handing control to the next flow step
-            // (Repot/teleport), so the "[Key] 3 up" log always precedes the Repot
-            // phase. Idempotent: the PathRunner finally performs the same cleanup
-            // centrally for cancellation/exception paths, so a duplicate call here
-            // sends nothing when the key is already released.
-            _pathRunner.CurrentMovement?.ReleaseCombatKeys();
-
-            _pathRunner.Stop();
-            _log("[ExpLoop] Exp hunting loop ended.");
+                    _pathRunner.CurrentMovement?.ReleaseCombatKeys();
+                    _pathRunner.Stop();
+                    _log("[ExpLoop] Exp hunting loop ended.");
+                }
+            }
 
             if (token.IsCancellationRequested)
                 return false;
@@ -2073,7 +2068,7 @@ namespace DriverScanTester.Services
             }
 
             if (navigationFailureDetected ||
-                _pathRunner.LastStopReason == PathRunStopReason.NavigationFailure)
+                _pathRunner.LastStopReason is PathRunStopReason.NavigationFailure or PathRunStopReason.CityStuck)
             {
                 AdvanceRoute(step, pool);
 
@@ -2095,7 +2090,8 @@ namespace DriverScanTester.Services
             // Operation) — jump straight to Repot so it starts from its first command.
             if (reportAndGoBackDetected ||
                 _pathRunner.LastStopReason == PathRunStopReason.ReportAndGoBack ||
-                cityDetected)
+                cityDetected ||
+                (_pathRunner.LastStopReason == PathRunStopReason.ZoneBlocked && _memoryService.GetIsInCity()))
             {
                 AdvanceRoute(step, pool);
                 RedirectToRepotStep(reportAndGoBackDetected ||
@@ -2105,13 +2101,19 @@ namespace DriverScanTester.Services
                 return false;
             }
 
+            if (!repotNeeded)
+            {
+                _log($"[ExpLoop] Hunting ended unexpectedly (path: {_pathRunner.LastStopReason}).");
+                CurrentPhase = BotPhase.Failed;
+                return false;
+            }
+
             // The flow simply advances to the next step (and wraps around at the end).
             // The Repot step is responsible for returning to the city and refilling, so a
             // flow like Repot → ... → ExpLoop → Operation (after hunt) → Repot works:
             // after hunting, any following steps run, and the cycle returns to Repot.
             AdvanceRoute(step, pool);
-            if (repotNeeded)
-                _playerMarkerInterruptionsSinceFullExpCycle = 0;
+            _playerMarkerInterruptionsSinceFullExpCycle = 0;
             CompletedCycles++;
             _log($"[ExpLoop] Full repot->exp cycle #{CompletedCycles} completed. Advancing to the next flow step.");
             OnCycleCompleted?.Invoke(CompletedCycles);
@@ -2960,6 +2962,18 @@ namespace DriverScanTester.Services
             {
                 for (int attempt = 1; ; attempt++)
                 {
+                    if (attempt > 1)
+                    {
+                        if (RecoverRuntimeFailures && attempt > BotConstants.Delays.StartProtectionRecoveryMaxAttempts)
+                        {
+                            _log($"[StartProtection] Recovery exhausted {attempt - 1} attempts. Restarting the client.");
+                            CurrentPhase = BotPhase.Failed;
+                            return;
+                        }
+
+                        await WaitBeforeStartProtectionRecoveryRetryAsync(token);
+                    }
+
                     await WaitIfPausedAsync(token);
                     token.ThrowIfCancellationRequested();
                     _log($"[StartProtection] Starting recovery attempt {attempt}.");
@@ -2967,7 +2981,6 @@ namespace DriverScanTester.Services
                     if (_pathRunner.WCameraController?.TryReleaseUnresolvedW() == false)
                     {
                         _log("[StartProtection] Recovery blocked by an unresolved W release.");
-                        await WaitBeforeStartProtectionRecoveryRetryAsync(token);
                         continue;
                     }
 
@@ -3017,8 +3030,6 @@ namespace DriverScanTester.Services
                         _log($"[StartProtection] Workflow '{_profile.Name}' reset to its first step.");
                         return;
                     }
-
-                    await WaitBeforeStartProtectionRecoveryRetryAsync(token);
                 }
             }
             catch (OperationCanceledException) when (!workflowToken.IsCancellationRequested && IsDeathRecoveryRequested)

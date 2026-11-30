@@ -326,7 +326,7 @@ namespace DriverScanTester.Services
                 _log("[PathRunner] Loop exited due to cancellation request.");
                 LastStopReason = PathRunStopReason.Cancelled;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (runToken.IsCancellationRequested)
             {
                 // Expected on cancellation
                 LastStopReason = PathRunStopReason.Cancelled;
@@ -338,25 +338,25 @@ namespace DriverScanTester.Services
             }
             finally
             {
-                // Persist any pending stuck-cell data before stopping
-                movementSystem?.SaveLocalMap();
-                movementSystem?.Stop();
-                movementSystem?.CancelMobGrouping("path runner stopped");
-                movementSystem?.CancelWaypointSpecialRecovery();
-                // Centralized input cleanup for every termination path (normal
-                // completion, cancellation, exception, phase change): StopMoving
-                // releases W/A/D, ReleaseCombatKeys releases the combat-owned
-                // attack key (3) via the existing ownership flag. Both are
-                // idempotent, so an EXP → Repot interruption while 3 is held
-                // can never leak it into the Repot phase. The "[Key] 3 up"
-                // release log therefore always precedes "[PathRunner] Path stopped."
-                movementSystem?.ReleaseCombatKeys();
-                movementSystem?.ReleaseCameraOwnership();
-                movementSystem?.DisposeMobGroupingDetector();
-                lock (_runLock)
+                try
                 {
-                    if (ReferenceEquals(_activeRunCts, runCts))
-                        _activeRunCts = null;
+                    movementSystem?.SaveLocalMap();
+                    movementSystem?.Stop();
+                    movementSystem?.CancelMobGrouping("path runner stopped");
+                    movementSystem?.CancelWaypointSpecialRecovery();
+                    // Release movement and combat ownership before the caller starts
+                    // another phase, including EXP interruptions that hold attack.
+                    movementSystem?.ReleaseCombatKeys();
+                    movementSystem?.ReleaseCameraOwnership();
+                    movementSystem?.DisposeMobGroupingDetector();
+                }
+                finally
+                {
+                    lock (_runLock)
+                    {
+                        if (ReferenceEquals(_activeRunCts, runCts))
+                            _activeRunCts = null;
+                    }
                 }
                 _log($"[PathRunner] final stop reason={LastStopReason}.");
                 _log("[PathRunner] Path stopped.");
