@@ -1410,19 +1410,22 @@ namespace DriverScanTester
 
             // ── Automatic crash/disconnect recovery ──
             /// <summary>How long to wait for the game client process to disappear after a
-            /// recovery kill before the recovery is abandoned.</summary>
+            /// recovery kill before starting another recovery cycle.</summary>
             public const int RecoveryProcessStopTimeoutMs = 15_000;
+            public const int RecoveryStartupRetryDelayMs = 1_000;
+            public const int RecoveryCycleRetryDelayMs = 1_000;
+            public const int RecoveryProcessPollIntervalMs = 500;
 
             /// <summary>Retry interval while the computer has no internet connection. The
             /// recovery keeps re-checking until a connection is available or the user stops it.</summary>
-            public const int RecoveryInternetRetryDelayMs = 300_000;
+            public const int RecoveryInternetRetryDelayMs = 5_000;
 
             /// <summary>Delay after the character-selection clicks before the bot attaches to
             /// the new client and starts waiting for the world map.</summary>
             public const int RecoveryPostCharacterSelectionDelayMs = 5_000;
 
             /// <summary>Maximum time to wait for the freshly logged-in character's map and
-            /// position to become readable before the recovery is abandoned.</summary>
+            /// position to become readable before relaunching the client.</summary>
             public const int RecoveryMapLoadTimeoutMs = 180_000;
 
             /// <summary>Maximum time to wait for the town teleport to take effect.</summary>
@@ -1500,9 +1503,6 @@ namespace DriverScanTester
             /// <see cref="PathRunnerTickMs"/>.
             /// </summary>
             public const int PathRunnerOnlyMoveTickMs = 50;
-
-            /// <summary>Delay when bot is in Failed state before re-checking.</summary>
-            public const int FailedStateMs = 1000;
 
             /// <summary>Delay before the second consecutive other-player marker check.</summary>
             public const int OtherPlayerMarkerConfirmMs = 5000;
@@ -1699,6 +1699,7 @@ namespace DriverScanTester
 
             /// <summary>Delay between automatic recovery attempts after a protected route start fails.</summary>
             public const int StartProtectionRecoveryRetryDelayMs = 15_000;
+            public const int StartProtectionRecoveryMaxAttempts = 3;
 
             // ── Exp loop ──
             /// <summary>Interval in ms between repot condition checks during exp loop.</summary>

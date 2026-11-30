@@ -89,6 +89,9 @@ namespace DriverScanTester.Services
         /// unsupported characters are skipped and logged through the provided callback.
         /// </summary>
         internal static void TypeText(string text, Action<string>? log = null)
+            => TryTypeText(text, null, log);
+
+        internal static bool TryTypeText(string text, Func<bool>? canTypeCharacter, Action<string>? log = null)
         {
             bool capsLockOn = (GetKeyState(0x14) & 1) != 0;
             foreach (char c in text)
@@ -103,6 +106,9 @@ namespace DriverScanTester.Services
                 bool isAsciiLetter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
                 bool wantsUppercase = c >= 'A' && c <= 'Z';
                 bool holdShift = isAsciiLetter && (wantsUppercase ^ capsLockOn);
+                if (canTypeCharacter != null && !canTypeCharacter())
+                    return false;
+
                 if (holdShift)
                     keybd_event(0x10, 0x2A, 0, 0); // VK_SHIFT down
 
@@ -113,6 +119,8 @@ namespace DriverScanTester.Services
 
                 Thread.Sleep(BotConstants.Keyboard.PressKeyGapMs);
             }
+
+            return true;
         }
 
         /// <summary>

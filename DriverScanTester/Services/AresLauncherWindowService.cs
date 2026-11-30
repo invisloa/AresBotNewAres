@@ -5,6 +5,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace DriverScanTester.Services
 {
@@ -22,7 +24,12 @@ namespace DriverScanTester.Services
     internal sealed class AresLauncherWindowService
     {
         private const string LauncherProcessName = "Launcher";
-        private const string GameProcessName = "Ares";
+        internal AresProcessDetector ProcessDetector { get; }
+
+        public AresLauncherWindowService(AresProcessDetector? processDetector = null)
+        {
+            ProcessDetector = processDetector ?? AresProcessDetector.Instance;
+        }
         internal const int PlayButtonReferenceClientWidth = 1216;
         internal const int PlayButtonReferenceClientHeight = 699;
         internal const int PlayButtonRightOffset = 135;
@@ -31,6 +38,11 @@ namespace DriverScanTester.Services
         private const double PlayButtonAspectRatioTolerance = 0.04;
         private const int SwRestore = 9;
         private const uint GaRoot = 2;
+        private const uint WmNull = 0;
+        private const uint SmtoAbortIfHung = 0x0002;
+        private const uint ActivationMessageTimeoutMs = 100;
+        private const int GameInputFocusTimeoutMs = 2_000;
+        private const int GameInputFocusRetryMs = 100;
         private static readonly nint PerMonitorAwareV2 = new(-4);
 
         private delegate bool EnumWindowsCallback(nint hwnd, nint lParam);
@@ -82,19 +94,26 @@ namespace DriverScanTester.Services
         private static extern int GetWindowTextLength(nint hwnd);
 
         [DllImport("user32.dll")]
-        private static extern bool ShowWindow(nint hwnd, int command);
+        private static extern bool IsIconic(nint hwnd);
 
         [DllImport("user32.dll")]
-        private static extern bool BringWindowToTop(nint hwnd);
+        private static extern bool ShowWindowAsync(nint hwnd, int command);
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(nint hwnd);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+        private static extern nint SendMessageTimeout(
+            nint hwnd, uint message, nuint wParam, nint lParam, uint flags, uint timeout, out nuint result);
 
         [DllImport("user32.dll")]
         private static extern nint GetForegroundWindow();
 
         [DllImport("user32.dll")]
         private static extern nint GetAncestor(nint hwnd, uint flags);
+
+        [DllImport("user32.dll")]
+        private static extern nint WindowFromPoint(NativePoint point);
 
         private sealed class DpiAwarenessScope : IDisposable
         {
@@ -278,11 +297,7 @@ namespace DriverScanTester.Services
                     return false;
                 }
 
-                ShowWindow(window.Handle, SwRestore);
-                BringWindowToTop(window.Handle);
-                SetForegroundWindow(window.Handle);
-                nint foreground = GetForegroundWindow();
-                if (foreground != window.Handle && GetAncestor(foreground, GaRoot) != window.Handle)
+                if (!TryActivateWindow(window))
                 {
                     reason = $"Windows did not bring launcher window 0x{window.Handle.ToInt64():X} to the foreground.";
                     return false;
@@ -299,8 +314,13 @@ namespace DriverScanTester.Services
             }
         }
 
-        public bool TryFocusGameWindow(AresLauncherWindowInfo window, out string reason)
+        public bool TryFocusGameWindow(
+            AresLauncherWindowInfo window,
+            AresProcessIdentity expected,
+            out AresLauncherWindowInfo current,
+            out string reason)
         {
+            current = default;
             reason = string.Empty;
             if (!DpiAwarenessScope.TryEnter(out DpiAwarenessScope? dpiScope))
             {
@@ -310,47 +330,85 @@ namespace DriverScanTester.Services
 
             using (dpiScope)
             {
-                if (!IsWindow(window.Handle) || !IsWindowVisible(window.Handle))
+                if (!IsWindowVisible(window.Handle) ||
+                    GetWindowThreadProcessId(window.Handle, out uint pid) == 0 ||
+                    pid != window.ProcessId || pid != (uint)expected.Id)
                 {
-                    reason = "The Ares game window was closed or hidden before login input.";
+                    reason = "The Ares window was closed, hidden, or changed ownership before input.";
                     return false;
                 }
 
-                ShowWindow(window.Handle, SwRestore);
-                BringWindowToTop(window.Handle);
-                SetForegroundWindow(window.Handle);
-                nint foreground = GetForegroundWindow();
-                if (foreground != window.Handle && GetAncestor(foreground, GaRoot) != window.Handle)
+                if (!ProcessDetector.TryGetClient((int)pid, out var client, out reason))
+                    return false;
+                if (client != expected)
+                {
+                    reason = "The window no longer belongs to the selected Ares client.";
+                    return false;
+                }
+
+                if (!TryActivateWindow(window))
                 {
                     reason = "Windows did not bring the Ares game window to the foreground.";
                     return false;
                 }
 
-                if (!TryReadWindow(window.Handle, out AresLauncherWindowInfo current) ||
-                    current.ProcessId != window.ProcessId)
+                if (!TryReadWindow(window.Handle, out current) ||
+                    current.ProcessId != pid || !IsInputWindowForeground(current))
                 {
-                    reason = "The game window changed before login input.";
-                    return false;
-                }
-
-                try
-                {
-                    using Process process = Process.GetProcessById((int)current.ProcessId);
-                    if (!string.Equals(process.ProcessName, GameProcessName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        reason = "The selected foreground window no longer belongs to Ares.exe.";
-                        return false;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    reason = $"Could not verify the Ares game process before login input: {ex.Message}";
+                    reason = "The game window changed before input.";
                     return false;
                 }
 
                 return true;
             }
         }
+
+        private static bool TryActivateWindow(AresLauncherWindowInfo window)
+        {
+            if (IsInputWindowForeground(window))
+                return true;
+
+            if (IsIconic(window.Handle))
+                ShowWindowAsync(window.Handle, SwRestore);
+
+            if (SetForegroundWindow(window.Handle) && !IsInputWindowForeground(window))
+            {
+                // Cross-thread activation is asynchronous. Let the target process the
+                // activation notification before checking which window received focus.
+                SendMessageTimeout(window.Handle, WmNull, 0, 0, SmtoAbortIfHung, ActivationMessageTimeoutMs, out _);
+            }
+
+            return IsInputWindowForeground(window);
+        }
+
+        internal async Task<(AresLauncherWindowInfo? Window, string Reason)> FocusGameWindowForInputAsync(
+            AresLauncherWindowInfo window, AresProcessIdentity expected, CancellationToken token)
+        {
+            var timer = Stopwatch.StartNew();
+            string reason;
+            do
+            {
+                token.ThrowIfCancellationRequested();
+                if (TryFocusGameWindow(window, expected, out var focused, out reason))
+                    return (focused, string.Empty);
+
+                await Task.Delay(GameInputFocusRetryMs, token);
+            }
+            while (timer.ElapsedMilliseconds < GameInputFocusTimeoutMs);
+
+            return (null, reason);
+        }
+
+        internal static bool IsInputWindowForeground(AresLauncherWindowInfo window)
+        {
+            nint foreground = GetForegroundWindow();
+            return foreground != nint.Zero && IsPartOfWindow(foreground, window.Handle) &&
+                   IsWindowVisible(window.Handle) && !IsIconic(window.Handle) &&
+                   GetWindowThreadProcessId(window.Handle, out uint pid) != 0 && pid == window.ProcessId;
+        }
+
+        private static bool IsPartOfWindow(nint hwnd, nint root)
+            => hwnd == root || GetAncestor(hwnd, GaRoot) == root;
 
         public bool TryRefreshLauncherWindow(
             AresLauncherWindowInfo previous,
@@ -423,10 +481,12 @@ namespace DriverScanTester.Services
             }
         }
 
-        public bool TryLeftClick(int screenX, int screenY, int delayMs = 100)
-            => TryLeftClick(screenX, screenY, delayMs, out _);
-
-        public bool TryLeftClick(int screenX, int screenY, int delayMs, out string failureReason)
+        public bool TryLeftClick(
+            AresLauncherWindowInfo window,
+            Point screenPosition,
+            int delayMs,
+            CancellationToken token,
+            out string failureReason)
         {
             if (!DpiAwarenessScope.TryEnter(out DpiAwarenessScope? dpiScope))
             {
@@ -435,60 +495,38 @@ namespace DriverScanTester.Services
             }
 
             using (dpiScope)
-                return MouseOperations.TryMoveAndLeftClickAbsolute(screenX, screenY, delayMs, out failureReason);
-        }
+            {
+                bool CanClick()
+                {
+                    token.ThrowIfCancellationRequested();
+                    var point = new NativePoint { X = screenPosition.X, Y = screenPosition.Y };
+                    return TryReadWindow(window.Handle, out var current) &&
+                           current.ClientScreenBounds == window.ClientScreenBounds &&
+                           current.ClientScreenBounds.Contains(screenPosition) &&
+                           IsPartOfWindow(WindowFromPoint(point), window.Handle) &&
+                           IsInputWindowForeground(window);
+                }
 
-        public HashSet<int> CaptureGameProcessIds() =>
-            TryCaptureGameProcessIds(out HashSet<int> processIds, out _) ? processIds : new HashSet<int>();
+                if (!CanClick())
+                {
+                    failureReason = "The target window lost focus, moved, or is covered at the click position.";
+                    return false;
+                }
+
+                return MouseOperations.TryMoveAndLeftClickAbsolute(
+                    screenPosition.X, screenPosition.Y, delayMs, out failureReason, CanClick);
+            }
+        }
 
         public bool TryCaptureGameProcessIds(out HashSet<int> processIds, out string reason)
         {
-            processIds = new HashSet<int>();
-            reason = string.Empty;
-            try
-            {
-                foreach (Process process in Process.GetProcessesByName(GameProcessName))
-                {
-                    using (process)
-                        processIds.Add(process.Id);
-                }
-            }
-            catch (Exception ex)
-            {
-                reason = $"Could not enumerate Ares.exe processes: {ex.Message}";
-                return false;
-            }
-
-            return true;
+            bool confirmed = ProcessDetector.TryCapture(out var clients, out reason);
+            processIds = clients.Select(client => client.Id).ToHashSet();
+            return confirmed;
         }
 
-        public bool HasNewGameProcess(HashSet<int> processIdsBeforeClick) =>
-            TryHasNewGameProcess(processIdsBeforeClick, out bool found, out _) && found;
-
-        public bool TryHasNewGameProcess(
-            HashSet<int> processIdsBeforeClick,
-            out bool found,
-            out string reason)
-        {
-            found = false;
-            if (!TryCaptureGameProcessIds(out HashSet<int> processIds, out reason))
-                return false;
-
-            found = processIds.Any(processId => !processIdsBeforeClick.Contains(processId));
-            return true;
-        }
-
-        public bool HasNewVisibleGameWindow(HashSet<int> processIdsBeforeClick)
-            => TryHasNewVisibleGameWindow(processIdsBeforeClick, out bool found, out _) && found;
-
-        public bool TryHasNewVisibleGameWindow(
-            HashSet<int> processIdsBeforeClick,
-            out bool found,
-            out string reason)
-            => TryFindNewVisibleGameWindow(processIdsBeforeClick, out found, out _, out reason);
-
-        public bool TryFindNewVisibleGameWindow(
-            HashSet<int> processIdsBeforeLaunch,
+        public static bool TryFindVisibleGameWindow(
+            AresProcessIdentity client,
             out bool found,
             out AresLauncherWindowInfo foundWindow,
             out string reason)
@@ -512,24 +550,12 @@ namespace DriverScanTester.Services
                         if (!IsWindowVisible(hwnd) || !TryReadWindow(hwnd, out AresLauncherWindowInfo window))
                             return true;
 
-                        if (processIdsBeforeLaunch.Contains((int)window.ProcessId))
-                            return true;
-
-                        try
+                        if (!windowFound && window.ProcessId == (uint)client.Id &&
+                            window.ClientScreenBounds.Width >= 320 &&
+                            window.ClientScreenBounds.Height >= 200)
                         {
-                            using Process process = Process.GetProcessById((int)window.ProcessId);
-                            if (!windowFound &&
-                                string.Equals(process.ProcessName, GameProcessName, StringComparison.OrdinalIgnoreCase) &&
-                                window.ClientScreenBounds.Width >= 320 &&
-                                window.ClientScreenBounds.Height >= 200)
-                            {
-                                windowFound = true;
-                                windowFoundInfo = window;
-                            }
-                        }
-                        catch
-                        {
-                            // Process exited while its top-level windows were enumerated.
+                            windowFound = true;
+                            windowFoundInfo = window;
                         }
 
                         return true;
@@ -540,6 +566,21 @@ namespace DriverScanTester.Services
                 if (!enumSucceeded)
                     reason = $"EnumWindows failed while verifying Ares startup (Win32Error={Marshal.GetLastWin32Error()}).";
                 return enumSucceeded;
+            }
+        }
+
+        internal static Bitmap? CaptureForegroundGameWindow(AresProcessIdentity client)
+        {
+            if (!DpiAwarenessScope.TryEnter(out var dpiScope))
+                return null;
+
+            using (dpiScope)
+            {
+                if (!TryFindVisibleGameWindow(client, out bool found, out var window, out _) ||
+                    !found || GetForegroundWindow() != window.Handle)
+                    return null;
+
+                return ScreenshotService.CaptureWindowClientArea(window.Handle, out _);
             }
         }
 

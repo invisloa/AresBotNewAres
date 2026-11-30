@@ -123,6 +123,14 @@ namespace DriverScanTester.Utils
             int screenY,
             int delay,
             out string failureReason)
+            => TryMoveAndLeftClickAbsolute(screenX, screenY, delay, out failureReason, null);
+
+        internal static bool TryMoveAndLeftClickAbsolute(
+            int screenX,
+            int screenY,
+            int delay,
+            out string failureReason,
+            Func<bool>? canClick)
         {
             failureReason = string.Empty;
             Log?.Invoke($"[Mouse] TryMoveAndLeftClickAbsolute -> screen ({screenX},{screenY}) [no offset applied]");
@@ -133,6 +141,7 @@ namespace DriverScanTester.Utils
                 return false;
             }
 
+            Thread.Sleep(Math.Max(0, delay));
             if (!GetCursorPos(out POINT cursor))
             {
                 failureReason = $"GetCursorPos failed after moving the cursor (Win32Error={Marshal.GetLastWin32Error()}).";
@@ -147,7 +156,12 @@ namespace DriverScanTester.Utils
                 return false;
             }
 
-            Thread.Sleep(Math.Max(0, delay));
+            if (canClick != null && !canClick())
+            {
+                failureReason = "The target window lost focus, moved, or is covered at the click position.";
+                return false;
+            }
+
             MouseEvent(MouseEventFlags.LeftDown);
             try
             {

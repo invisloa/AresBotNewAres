@@ -15,7 +15,6 @@ namespace DriverScanTester.ViewModels
     public sealed class BotViewModel : BaseViewModel, IDisposable
     {
         private readonly MainViewModel _main;
-        private readonly GameClientStartupService _gameClientStartupService;
 
         private string _hpThresholdText = HealMana.HpThreshold.ToString();
         private string _manaThresholdText = HealMana.MpThreshold.ToString();
@@ -35,7 +34,6 @@ namespace DriverScanTester.ViewModels
         private string _workflowPhaseText = "Idle";
         private System.Threading.Timer? _statsTimer;
         private int _isDisposed;
-        private bool _isGameStartupRunning;
         private CancellationTokenSource? _gameStartupCts;
 
         // Test Method control
@@ -87,12 +85,6 @@ namespace DriverScanTester.ViewModels
         public BotViewModel(MainViewModel main)
         {
             _main = main;
-            _gameClientStartupService = new GameClientStartupService(AppendBotLog);
-            _gameClientStartupService.RunningChanged += running =>
-            {
-                _isGameStartupRunning = running;
-                CommandManager.InvalidateRequerySuggested();
-            };
             _hpThresholdText = _main.HealManaThreshold1.ToString();
             _manaThresholdText = _main.HealManaThreshold2.ToString();
 
@@ -100,9 +92,11 @@ namespace DriverScanTester.ViewModels
             // configuration/logging keeps working while detached (the whole point of the
             // offline mode). Stop/Pause/Resume deliberately never require attachment so a
             // running bot can always be stopped.
-            StartGameClientCommand = new RelayCommand(_ => StartGameClient(), _ => !_isGameStartupRunning);
+            StartGameClientCommand = new RelayCommand(_ => StartGameClient(),
+                _ => !_main.IsGameRecoveryActive && _gameStartupCts == null);
             RunBotCommand = new RelayCommand(_ => RunBot(), _ => _main.IsAttached && !_main.MovementDiagnostic.BlocksOtherRuntimes);
-            StopBotCommand = new RelayCommand(_ => StopAllBots(), _ => IsAnyRuntimeActive || _isGameStartupRunning);
+            StopBotCommand = new RelayCommand(_ => StopAllBots(),
+                _ => IsAnyRuntimeActive || _main.IsGameRecoveryActive || _gameStartupCts != null);
             PauseBotCommand = new RelayCommand(_ => PauseBots(), _ => !IsBotPaused && IsAnyRuntimeActive);
             ResumeBotCommand = new RelayCommand(_ => ResumeBots(), _ => IsBotPaused);
             ToggleHealManaBotCommand = new RelayCommand(_ => ToggleHealManaBot(), _ => (_main.IsAttached && !_main.MovementDiagnostic.BlocksOtherRuntimes) || IsHealManaBotRunning);
@@ -1162,124 +1156,70 @@ namespace DriverScanTester.ViewModels
 
         private void StartGameClient()
         {
-            if (_gameClientStartupService.IsRunning)
+            if (_main.IsGameRecoveryActive || _gameStartupCts != null)
                 return;
 
-            string characterName = _main.SelectedLoginCharacter.ToDisplayName();
-            AppendBotLog($"[Startup] Automatic game startup requested; selected login character={characterName}. Credentials are kept out of the log.");
+            LoginCharacter loginCharacter = _main.SelectedLoginCharacter;
+            AppendBotLog($"[Startup] Automatic game startup requested for {loginCharacter.ToDisplayName()}.");
             var startupCts = new CancellationTokenSource();
             _gameStartupCts = startupCts;
-            _ = StartGameClientAsync(startupCts, _main.SelectedLoginCharacter);
-        }
-
-        private async Task StartGameClientAsync(CancellationTokenSource startupCts, LoginCharacter loginCharacter)
-        {
-            GameClientStartupResult? startedResult = null;
-            try
-            {
-                GameClientStartupResult result = await _gameClientStartupService.StartAsync(loginCharacter, startupCts.Token);
-                if (result.Status == GameClientStartupStatus.Started)
-                {
-                    AppendBotLog(
-                        $"[Startup] Automatic game startup completed; game PID={result.GameProcessId}. " +
-                        "The workflow will be started automatically once the character is in the world.");
-                    startedResult = result;
-                }
-                else if (result.Status == GameClientStartupStatus.AlreadyRunning)
-                {
-                    AppendBotLog("[Startup] Automatic game startup skipped because an Ares client is already running.");
-                }
-                else if (result.Status == GameClientStartupStatus.Failed)
-                {
-                    AppendBotLog("[Startup] Automatic game startup did not complete; see the launcher log above.");
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                AppendBotLog("[Launcher] Startup automation cancelled by Stop All.");
-            }
-            catch (Exception ex)
-            {
-                AppendBotLog($"[Launcher] Startup automation failed: {ex.Message}");
-            }
-            finally
-            {
-                // The automatic attach/world-ready wait/profile start belongs to the same
-                // run: keep the startup token alive and Stop All usable until it finishes.
-                if (startedResult != null)
-                {
-                    _isGameStartupRunning = true;
-                    CommandManager.InvalidateRequerySuggested();
-                    try
-                    {
-                        await AutoStartWorkflowAfterStartupAsync(startedResult, startupCts.Token);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        AppendBotLog("[Startup] Automatic profile start cancelled by Stop All.");
-                    }
-                    catch (Exception ex)
-                    {
-                        AppendBotLog($"[Startup] Automatic profile start failed: {ex.Message}");
-                    }
-                }
-
-                FinishGameStartup(startupCts);
-            }
+            _ = StartGameClientAsync(startupCts, loginCharacter);
         }
 
         /// <summary>
-        /// After the login/character-selection sequence the bot attaches to the new client by
-        /// itself and starts the profile selected in this window. When nothing is selected the
-        /// default profile (MainCOT) is started instead.
+        /// Starts and attaches to the client automatically, using the profile selected in
+        /// this window. When nothing is selected the default profile (MainCOT) is used.
         /// </summary>
-        private async Task AutoStartWorkflowAfterStartupAsync(
-            GameClientStartupResult startedResult,
-            CancellationToken token)
+        private async Task StartGameClientAsync(CancellationTokenSource startupCts, LoginCharacter loginCharacter)
         {
-            string profileName = ResolveStartupProfileName(out bool isDefaultProfile);
-            if (string.IsNullOrEmpty(profileName))
-                return;
-
-            var profile = _main.LoadProfile(profileName);
-            if (profile == null)
+            try
             {
-                AppendBotLog(
-                    $"[Startup] Profile '{profileName}' could not be loaded; the workflow was not started automatically.");
-                return;
-            }
+                string profileName = ResolveStartupProfileName(out bool isDefaultProfile);
+                if (string.IsNullOrEmpty(profileName))
+                    return;
 
-            var errors = _main.ValidateProfile(profile);
-            if (errors.Count > 0)
+                BotProfile? profile = _main.LoadProfile(profileName);
+                if (profile == null)
+                {
+                    AppendBotLog($"[Startup] Terminal configuration error. Profile '{profileName}' could not be loaded.");
+                    return;
+                }
+
+                var errors = _main.ValidateProfile(profile);
+                if (errors.Count > 0)
+                {
+                    AppendBotLog($"[Startup] Terminal configuration error. Profile '{profile.Name}' failed validation.");
+                    foreach (string error in errors)
+                        AppendBotLog(" - " + error);
+                    return;
+                }
+
+                // Mirror the automatic choice in the window so the user sees which profile runs.
+                SelectedProfileName = profileName;
+                AppendBotLog(isDefaultProfile
+                    ? $"[Startup] Using default profile '{profile.Name}'."
+                    : $"[Startup] Using selected profile '{profile.Name}'.");
+
+                if (!await _main.StartAutomaticGameAsync(profile, loginCharacter, startupCts.Token))
+                    return;
+
+                startupCts.Token.ThrowIfCancellationRequested();
+                double runMinutes = ParseRunDurationMinutes();
+                if (runMinutes > 0 && _main.IsAttached)
+                    _main.StartAutoStopTimer(runMinutes, "Workflow");
+            }
+            catch (OperationCanceledException)
             {
-                AppendBotLog($"[Startup] Profile '{profile.Name}' validation failed; the workflow was not started automatically.");
-                foreach (string error in errors)
-                    AppendBotLog(" - " + error);
-                return;
+                AppendBotLog("[Startup] Automatic startup cancelled.");
             }
-
-            // Mirror the automatic choice in the window so the user sees which profile runs.
-            SelectedProfileName = profileName;
-
-            string source = isDefaultProfile
-                ? $"no profile was selected, using the default '{profileName}'"
-                : $"selected in this window";
-            AppendBotLog($"[Startup] Starting profile '{profile.Name}' ({source}) after the automatic login.");
-
-            bool started = await _main.AutoStartWorkflowAfterStartupAsync(
-                startedResult.GameProcessId,
-                profile,
-                token);
-            if (!started)
+            catch (Exception ex)
             {
-                AppendBotLog("[Startup] The workflow was not started automatically; start it manually once the character is in the world.");
-                return;
+                AppendBotLog($"[Startup] Automatic startup could not continue. {ex.Message}");
             }
-
-            AppendBotLog($"[Startup] Workflow running with profile '{profile.Name}'.");
-            double runMinutes = ParseRunDurationMinutes();
-            if (runMinutes > 0 && _main.IsAttached)
-                _main.StartAutoStopTimer(runMinutes, "Workflow");
+            finally
+            {
+                FinishGameStartup(startupCts);
+            }
         }
 
         /// <summary>
@@ -1310,7 +1250,7 @@ namespace DriverScanTester.ViewModels
             }
 
             AppendBotLog(
-                $"[Startup] No profile can be started automatically: nothing is selected in this window and " +
+                $"[Startup] Terminal configuration error. No loadable profile is selected and " +
                 $"the default profile '{defaultName}' could not be loaded.");
             return string.Empty;
         }
@@ -1321,7 +1261,6 @@ namespace DriverScanTester.ViewModels
             if (ReferenceEquals(_gameStartupCts, startupCts))
                 _gameStartupCts = null;
             startupCts.Dispose();
-            _isGameStartupRunning = false;
             CommandManager.InvalidateRequerySuggested();
         }
 

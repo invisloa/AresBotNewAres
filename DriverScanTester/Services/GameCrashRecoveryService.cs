@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DriverScanTester.Models;
@@ -11,7 +10,7 @@ namespace DriverScanTester.Services
     internal enum GameCrashRecoveryOutcome
     {
         Completed,
-        Failed,
+        ConfigurationError,
         Cancelled
     }
 
@@ -19,7 +18,7 @@ namespace DriverScanTester.Services
     /// Ordered recovery after the game client crashes or loses its server connection:
     ///
     ///   1. Make sure the old Ares client process is gone (kill it when it is still alive).
-    ///   2. Check the COMPUTER's internet connection; retry every five minutes until it
+    ///   2. Check the computer's internet connection; keep checking until it
     ///      is available (the game itself is already stopped at this point).
     ///   3. Launch the client and run the normal login → realm → character-selection
     ///      sequence through <see cref="GameClientStartupService"/>.
@@ -35,28 +34,36 @@ namespace DriverScanTester.Services
     {
         private const int MaxStartupAttempts = 3;
 
+        internal delegate bool TerminateClient(AresProcessIdentity client, out string reason);
+
         private readonly Action<string> _log;
         private readonly Func<CancellationToken, Task<bool>> _hasInternetConnectionAsync;
-        private readonly Func<LoginCharacter, CancellationToken, Task<GameClientStartupResult>> _startGameClientAsync;
-        private readonly Func<int, CancellationToken, Task<bool>> _attachToGameAsync;
+        private readonly Func<LoginCharacter, CancellationToken, Action?, Task<GameClientStartupResult>> _startGameClientAsync;
+        private readonly Func<AresProcessIdentity, CancellationToken, Task<bool>> _attachToGameAsync;
         private readonly Func<int, CancellationToken, Task<bool>> _waitForMapLoadedAsync;
         private readonly Func<BotProfile, CancellationToken, Task<bool>> _teleportToCityAsync;
         private readonly Func<BotProfile, CancellationToken, Task<bool>> _startMainProfileAsync;
-
-        /// <summary>Returns the PIDs of all running Ares.exe client processes.</summary>
-        public Func<IReadOnlyCollection<int>> GetGameProcessIds { get; set; }
-
-        /// <summary>True when the process is still running (or cannot be proven exited).</summary>
-        public Func<int, bool> IsProcessRunning { get; set; }
-
-        /// <summary>Requests a process kill; returns false when the kill request failed.</summary>
-        public Func<int, bool> KillProcess { get; set; }
+        private readonly Func<CancellationToken, Task<bool>> _releaseAttachmentAsync;
+        private readonly AresProcessDetector _processes;
+        private readonly TerminateClient _terminateClient;
 
         public int InternetRetryDelayMs { get; set; } =
             BotConstants.Connection.RecoveryInternetRetryDelayMs;
 
         public int ProcessStopTimeoutMs { get; set; } =
             BotConstants.Connection.RecoveryProcessStopTimeoutMs;
+
+        public int ProcessPollIntervalMs { get; set; } =
+            BotConstants.Connection.RecoveryProcessPollIntervalMs;
+
+        public int StartupRetryDelayMs { get; set; } =
+            BotConstants.Connection.RecoveryStartupRetryDelayMs;
+
+        public int AttachRetryDelayMs { get; set; } =
+            BotConstants.Connection.StartupAttachRetryDelayMs;
+
+        public int CycleRetryDelayMs { get; set; } =
+            BotConstants.Connection.RecoveryCycleRetryDelayMs;
 
         public int PostCharacterSelectionDelayMs { get; set; } =
             BotConstants.Connection.RecoveryPostCharacterSelectionDelayMs;
@@ -70,143 +77,398 @@ namespace DriverScanTester.Services
         public GameCrashRecoveryService(
             Action<string> log,
             Func<CancellationToken, Task<bool>> hasInternetConnectionAsync,
-            Func<LoginCharacter, CancellationToken, Task<GameClientStartupResult>> startGameClientAsync,
-            Func<int, CancellationToken, Task<bool>> attachToGameAsync,
+            Func<LoginCharacter, CancellationToken, Action?, Task<GameClientStartupResult>> startGameClientAsync,
+            Func<AresProcessIdentity, CancellationToken, Task<bool>> attachToGameAsync,
             Func<int, CancellationToken, Task<bool>> waitForMapLoadedAsync,
             Func<BotProfile, CancellationToken, Task<bool>> teleportToCityAsync,
-            Func<BotProfile, CancellationToken, Task<bool>> startMainProfileAsync)
+            Func<BotProfile, CancellationToken, Task<bool>> startMainProfileAsync,
+            Func<CancellationToken, Task<bool>> releaseAttachmentAsync,
+            AresProcessDetector? processes = null,
+            TerminateClient? terminateClient = null)
         {
-            _log = log ?? throw new ArgumentNullException(nameof(log));
-            _hasInternetConnectionAsync = hasInternetConnectionAsync ?? throw new ArgumentNullException(nameof(hasInternetConnectionAsync));
-            _startGameClientAsync = startGameClientAsync ?? throw new ArgumentNullException(nameof(startGameClientAsync));
-            _attachToGameAsync = attachToGameAsync ?? throw new ArgumentNullException(nameof(attachToGameAsync));
-            _waitForMapLoadedAsync = waitForMapLoadedAsync ?? throw new ArgumentNullException(nameof(waitForMapLoadedAsync));
-            _teleportToCityAsync = teleportToCityAsync ?? throw new ArgumentNullException(nameof(teleportToCityAsync));
-            _startMainProfileAsync = startMainProfileAsync ?? throw new ArgumentNullException(nameof(startMainProfileAsync));
-
-            GetGameProcessIds = GetAresProcessIds;
-            IsProcessRunning = IsAresProcessRunning;
-            KillProcess = TryKillAresProcess;
+            _log = log;
+            _hasInternetConnectionAsync = hasInternetConnectionAsync;
+            _startGameClientAsync = startGameClientAsync;
+            _attachToGameAsync = attachToGameAsync;
+            _waitForMapLoadedAsync = waitForMapLoadedAsync;
+            _teleportToCityAsync = teleportToCityAsync;
+            _startMainProfileAsync = startMainProfileAsync;
+            _releaseAttachmentAsync = releaseAttachmentAsync;
+            _processes = processes ?? AresProcessDetector.Instance;
+            _terminateClient = terminateClient ?? AresProcessDetector.TryTerminate;
         }
 
-        /// <summary>
-        /// Runs the complete recovery. Returns <see cref="GameCrashRecoveryOutcome.Failed"/>
-        /// for every expected failure (a clear log line is written for each step); the
-        /// caller can then require a manual restart.
-        /// </summary>
-        public async Task<GameCrashRecoveryOutcome> RecoverAsync(
+        // Retain the identity across failed cycles. A bare PID cannot authorize termination.
+        private sealed class RecoveryClient(uint pid, AresProcessIdentity? identity)
+        {
+            public uint Pid { get; private set; } = pid;
+            public AresProcessIdentity? Identity { get; set; } = identity;
+            public AresLaunchRequest? LaunchRequest { get; private set; }
+            public bool Started { get; private set; }
+
+            public void SetFromStartup(GameClientStartupResult startup)
+            {
+                Pid = (uint)Math.Max(0, startup.GameProcessId);
+                Identity = startup.Client;
+                LaunchRequest = startup.LaunchRequest;
+                Started = startup.Started;
+            }
+
+            public void SetExistingClient(AresProcessIdentity client)
+            {
+                Pid = (uint)client.Id;
+                Identity = client;
+                LaunchRequest = null;
+                Started = false;
+            }
+        }
+
+        private enum InitialStartupOutcome { Completed, PreflightBlocked, NeedsRecovery }
+
+        public Task<GameCrashRecoveryOutcome> RecoverAsync(
             uint crashedGameProcessId,
-            BotProfile profile,
+            AresProcessIdentity? crashedClient,
+            BotProfile? profile,
             LoginCharacter loginCharacter,
             CancellationToken token)
+            => RunAsync(new RecoveryClient(crashedGameProcessId, crashedClient), profile, loginCharacter, false, token);
+
+        public Task<GameCrashRecoveryOutcome> StartAutomaticallyAsync(
+            BotProfile? profile, LoginCharacter loginCharacter, CancellationToken token)
+            => RunAsync(new RecoveryClient(0, null), profile, loginCharacter, true, token);
+
+        private async Task<GameCrashRecoveryOutcome> RunAsync(
+            RecoveryClient target, BotProfile? profile, LoginCharacter loginCharacter,
+            bool tryInitialStartup, CancellationToken token)
         {
             if (profile == null)
             {
-                _log("[GameRecovery] Recovery failed: no profile is available to start after re-login.");
-                return GameCrashRecoveryOutcome.Failed;
+                _log("[GameRecovery] Terminal configuration error. No profile is available after re-login.");
+                return GameCrashRecoveryOutcome.ConfigurationError;
             }
 
             try
             {
-                _log($"[GameRecovery] Automatic game recovery started (profile '{profile.Name}').");
+                token.ThrowIfCancellationRequested();
+                var initial = tryInitialStartup
+                    ? await TryInitialStartupAsync(target, profile, loginCharacter, token)
+                    : InitialStartupOutcome.NeedsRecovery;
+                if (initial == InitialStartupOutcome.Completed)
+                    return GameCrashRecoveryOutcome.Completed;
+                if (initial == InitialStartupOutcome.PreflightBlocked)
+                    await WaitForNextCycleAsync(token);
 
-                if (!await EnsureGameClientStoppedAsync(crashedGameProcessId, token))
-                    return GameCrashRecoveryOutcome.Failed;
-
-                await WaitForInternetAsync(token);
-
-                GameClientStartupResult startup = await StartGameClientWithRetryAsync(loginCharacter, token);
-                if (startup.Status == GameClientStartupStatus.Cancelled)
+                for (int cycle = 1; ; cycle++)
                 {
-                    _log("[GameRecovery] Client startup cancelled; recovery stopped.");
-                    return GameCrashRecoveryOutcome.Cancelled;
-                }
-                if (!startup.Started)
-                {
-                    _log($"[GameRecovery] Client startup failed: {startup.Message} Manual restart is required.");
-                    return GameCrashRecoveryOutcome.Failed;
-                }
+                    token.ThrowIfCancellationRequested();
+                    _log($"[GameRecovery] Recovery cycle {cycle} started.");
 
-                int gameProcessId = startup.GameProcessId > 0
-                    ? startup.GameProcessId
-                    : GetGameProcessIds().FirstOrDefault();
-                if (gameProcessId == 0)
-                {
-                    _log("[GameRecovery] The client was started but no Ares process could be resolved. Manual restart is required.");
-                    return GameCrashRecoveryOutcome.Failed;
+                    if (initial == InitialStartupOutcome.PreflightBlocked)
+                        initial = await VerifyInitialPreflightAsync(target, profile, token);
+
+                    if (initial == InitialStartupOutcome.Completed ||
+                        (initial == InitialStartupOutcome.NeedsRecovery &&
+                         await TryRecoveryCycleAsync(target, profile, loginCharacter, cycle, token)))
+                        return GameCrashRecoveryOutcome.Completed;
+
+                    await WaitForNextCycleAsync(token);
                 }
-
-                _log(
-                    $"[GameRecovery] Character selection sequence completed (PID={gameProcessId}). " +
-                    $"Waiting {PostCharacterSelectionDelayMs / 1000.0:F0} seconds for the world to load...");
-                await Task.Delay(PostCharacterSelectionDelayMs, token);
-
-                _log($"[GameRecovery] Attaching to the new game process (PID={gameProcessId})...");
-                if (!await _attachToGameAsync(gameProcessId, token))
-                {
-                    _log("[GameRecovery] Could not attach to the new game process. Manual restart is required.");
-                    return GameCrashRecoveryOutcome.Failed;
-                }
-
-                _log("[GameRecovery] Waiting until the logged-in character's map and position are readable...");
-                if (!await _waitForMapLoadedAsync(MapLoadTimeoutMs, token))
-                {
-                    _log("[GameRecovery] The game world did not become readable in time. Manual restart is required.");
-                    return GameCrashRecoveryOutcome.Failed;
-                }
-
-                _log("[GameRecovery] The map is loaded. Teleporting to the city before starting the main profile...");
-                bool teleported = await _teleportToCityAsync(profile, token);
-                if (!teleported)
-                {
-                    _log("[GameRecovery] The town teleport could not be verified; continuing only after checking that the map is stable again.");
-                }
-
-                _log("[GameRecovery] Waiting for the town map to load...");
-                if (!await _waitForMapLoadedAsync(PostTeleportMapLoadTimeoutMs, token))
-                {
-                    _log("[GameRecovery] The town map did not become readable after the teleport. Manual restart is required.");
-                    return GameCrashRecoveryOutcome.Failed;
-                }
-
-                _log($"[GameRecovery] Starting the main profile '{profile.Name}'...");
-                if (!await _startMainProfileAsync(profile, token))
-                {
-                    _log("[GameRecovery] The main profile could not be started. Manual restart is required.");
-                    return GameCrashRecoveryOutcome.Failed;
-                }
-
-                _log("[GameRecovery] Recovery complete — the main profile is running again.");
-                return GameCrashRecoveryOutcome.Completed;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                _log("[GameRecovery] Recovery cancelled.");
+                _log("[GameRecovery] Automatic operation cancelled.");
+                try
+                {
+                    await ReleaseAttachmentAsync(token);
+                }
+                catch (OperationCanceledException) { }
                 return GameCrashRecoveryOutcome.Cancelled;
-            }
-            catch (Exception ex)
-            {
-                _log($"[GameRecovery] Unexpected recovery error: {ex.Message}. Manual restart is required.");
-                return GameCrashRecoveryOutcome.Failed;
             }
         }
 
-        private async Task<GameClientStartupResult> StartGameClientWithRetryAsync(
-            LoginCharacter loginCharacter,
-            CancellationToken token)
+        private Task WaitForNextCycleAsync(CancellationToken token)
         {
-            for (int attempt = 1; ; attempt++)
+            _log($"[GameRecovery] Recovery remains active. Retrying in {CycleRetryDelayMs / 1000.0:g} seconds.");
+            return Task.Delay(CycleRetryDelayMs, token);
+        }
+
+        private async Task<InitialStartupOutcome> TryInitialStartupAsync(
+            RecoveryClient target, BotProfile profile, LoginCharacter loginCharacter, CancellationToken token)
+        {
+            try
+            {
+                GameClientStartupResult startup = await _startGameClientAsync(loginCharacter, token, null);
+                token.ThrowIfCancellationRequested();
+                target.SetFromStartup(startup);
+                if (startup.Status == GameClientStartupStatus.PreflightBlocked ||
+                    (startup.Status == GameClientStartupStatus.AlreadyRunning && startup.Client == null))
+                {
+                    _log($"[Startup] Startup preflight blocked. {startup.Message}");
+                    return InitialStartupOutcome.PreflightBlocked;
+                }
+
+                if (startup.Status == GameClientStartupStatus.AlreadyRunning)
+                {
+                    _log($"[Startup] Existing Ares client detected. PID={target.Pid}. Attempting to attach.");
+                }
+                if (startup.Started || startup.Status == GameClientStartupStatus.AlreadyRunning)
+                {
+                    if (await CompleteStartupAsync(target, profile, runRecoveryTeleport: false, token))
+                        return InitialStartupOutcome.Completed;
+                }
+                else
+                {
+                    _log($"[Startup] Client startup did not complete. {startup.Message}");
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+            {
+                _log($"[Startup] Automatic startup failed. {ex.Message}");
+            }
+
+            _log("[GameRecovery] Automatic startup could not make the client usable. Starting full recovery.");
+            return InitialStartupOutcome.NeedsRecovery;
+        }
+
+        private async Task<InitialStartupOutcome> VerifyInitialPreflightAsync(
+            RecoveryClient target, BotProfile profile, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!_processes.TryCapture(out var clients, out string reason))
+            {
+                _log($"[Startup] Startup preflight remains blocked. {reason}");
+                return InitialStartupOutcome.PreflightBlocked;
+            }
+            if (clients.Count == 0)
+                return InitialStartupOutcome.NeedsRecovery;
+
+            var existing = AresProcessDetector.FindSingleLocalClient(clients);
+            if (existing == null)
+            {
+                _log("[Startup] Ares is running. Waiting for a single client in this Windows session.");
+                return InitialStartupOutcome.PreflightBlocked;
+            }
+
+            target.SetExistingClient(existing);
+            _log($"[Startup] Existing Ares client detected. PID={existing.Id}. Attempting to attach.");
+            return await CompleteStartupAsync(target, profile, runRecoveryTeleport: false, token)
+                ? InitialStartupOutcome.Completed
+                : InitialStartupOutcome.NeedsRecovery;
+        }
+
+        private async Task<bool> TryRecoveryCycleAsync(
+            RecoveryClient target, BotProfile profile, LoginCharacter loginCharacter, int cycle, CancellationToken token)
+        {
+            string stage = "release previous attachment";
+            try
+            {
+                if (!await ReleaseAttachmentAsync(token))
+                    return false;
+
+                stage = "stop old client";
+                if (target.Pid != 0)
+                    _log($"[GameRecovery] Checking previous client PID={target.Pid} before relaunch.");
+                if (!await EnsureGameClientStoppedAsync(target, ProcessStopTimeoutMs, token))
+                    return false;
+
+                stage = "check internet availability";
+                await WaitForInternetAsync(token);
+
+                stage = "launch and log in";
+                if (!await StartGameClientWithRetryAsync(target, loginCharacter, cycle, token))
+                    return false;
+
+                if (await CompleteStartupAsync(target, profile, runRecoveryTeleport: true, token))
+                    return true;
+
+                stage = "clean up failed replacement client";
+                if (await ReleaseAttachmentAsync(token))
+                    await EnsureGameClientStoppedAsync(target, ProcessStopTimeoutMs, token);
+                return false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+            {
+                _log($"[GameRecovery] Recovery cycle {cycle} failed at stage '{stage}'. {ex.Message}");
+                return false;
+            }
+        }
+
+        private async Task<bool> CompleteStartupAsync(
+            RecoveryClient target, BotProfile profile, bool runRecoveryTeleport, CancellationToken token)
+        {
+            string prefix = runRecoveryTeleport ? "[GameRecovery]" : "[Startup]";
+            string stage = "resolve the Ares client";
+
+            bool Fail(string reason)
+            {
+                _log($"{prefix} Could not {stage}. {reason}");
+                return false;
+            }
+
+            try
             {
                 token.ThrowIfCancellationRequested();
-                _log($"[GameRecovery] Starting the game client and logging in (attempt {attempt}/{MaxStartupAttempts})...");
-                GameClientStartupResult startup = await _startGameClientAsync(loginCharacter, token);
-                if (startup.Status != GameClientStartupStatus.AlreadyRunning || attempt == MaxStartupAttempts)
-                    return startup;
+                if (target.Identity is not { } client)
+                    return Fail("The client identity is unavailable.");
+                if (!_processes.TryGetClient(client.Id, out var current, out string reason))
+                    return Fail(reason);
+                if (current != client)
+                    return Fail($"PID={client.Id} is no longer the same running Ares client.");
 
-                _log("[GameRecovery] Startup detected an existing Ares client. Checking that it exits before retrying.");
-                uint existingGameProcessId = startup.GameProcessId > 0 ? (uint)startup.GameProcessId : 0;
-                if (!await EnsureGameClientStoppedAsync(existingGameProcessId, token))
-                    return startup;
+                if (target.Started)
+                {
+                    _log($"{prefix} Login and character selection completed. PID={client.Id}.");
+                    await Task.Delay(PostCharacterSelectionDelayMs, token);
+                }
+
+                stage = "attach to the Ares client";
+                token.ThrowIfCancellationRequested();
+                _log($"{prefix} Attaching to Ares PID={client.Id}.");
+                if (!await AttachWithRetryAsync(client, prefix, token))
+                    return Fail($"Attachment attempts exhausted for PID={client.Id}.");
+                _log($"{prefix} Attachment successful. PID={client.Id}.");
+
+                stage = "read the game world";
+                token.ThrowIfCancellationRequested();
+                if (!await _waitForMapLoadedAsync(MapLoadTimeoutMs, token))
+                    return Fail("The game world did not become readable.");
+
+                if (runRecoveryTeleport)
+                {
+                    stage = "teleport to the city";
+                    token.ThrowIfCancellationRequested();
+                    if (!await _teleportToCityAsync(profile, token))
+                        return Fail("The town teleport could not be verified. Restarting the client.");
+
+                    stage = "read the game world after teleport";
+                    token.ThrowIfCancellationRequested();
+                    if (!await _waitForMapLoadedAsync(PostTeleportMapLoadTimeoutMs, token))
+                        return Fail("The post-teleport readiness check timed out.");
+                }
+
+                stage = $"start profile '{profile.Name}'";
+                token.ThrowIfCancellationRequested();
+                if (!await _startMainProfileAsync(profile, token))
+                    return Fail("The workflow did not start.");
+                token.ThrowIfCancellationRequested();
+
+                _log(runRecoveryTeleport
+                    ? $"[GameRecovery] Recovery complete — {profile.Name} is running again."
+                    : $"[Startup] Workflow started successfully with profile '{profile.Name}'.");
+                return true;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+            {
+                return Fail(ex.Message);
+            }
+        }
+
+        private async Task<bool> AttachWithRetryAsync(
+            AresProcessIdentity client, string prefix, CancellationToken token)
+        {
+            const int maxAttempts = BotConstants.Connection.StartupAttachAttempts;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!_processes.TryGetClient(client.Id, out var current, out string reason))
+                {
+                    _log($"{prefix} {reason}");
+                }
+                else if (current != client)
+                {
+                    _log($"{prefix} Ares PID={client.Id} exited or changed identity before attach.");
+                    return false;
+                }
+                else
+                {
+                    try
+                    {
+                        if (await _attachToGameAsync(client, token))
+                            return true;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+                    {
+                        _log($"{prefix} Attach to PID={client.Id} failed. {ex.Message}");
+                    }
+                }
+
+                if (attempt < maxAttempts)
+                {
+                    _log($"{prefix} Attach attempt {attempt}/{maxAttempts} failed. Retrying in {AttachRetryDelayMs / 1000.0:g} seconds.");
+                    await Task.Delay(AttachRetryDelayMs, token);
+                }
+            }
+
+            return false;
+        }
+
+        private async Task<bool> StartGameClientWithRetryAsync(
+            RecoveryClient target, LoginCharacter loginCharacter, int cycle, CancellationToken token)
+        {
+            int attempt = 0;
+            Stopwatch? preflightTimer = null;
+            while (attempt < MaxStartupAttempts)
+            {
+                token.ThrowIfCancellationRequested();
+                GameClientStartupResult startup = await _startGameClientAsync(loginCharacter, token, () =>
+                {
+                    attempt++;
+                    _log($"[GameRecovery] Starting game client (attempt {attempt}/{MaxStartupAttempts}, cycle {cycle}).");
+                });
+
+                token.ThrowIfCancellationRequested();
+                if (startup.Status is GameClientStartupStatus.AlreadyRunning or GameClientStartupStatus.PreflightBlocked)
+                {
+                    _log($"[GameRecovery] Startup preflight blocked. {startup.Message} Startup attempt not consumed.");
+                    preflightTimer ??= Stopwatch.StartNew();
+                    int remainingMs = ProcessStopTimeoutMs - (int)preflightTimer.ElapsedMilliseconds;
+                    if (remainingMs <= 0)
+                    {
+                        _log("[GameRecovery] Startup preflight conflicts persisted through the process-stop window.");
+                        return false;
+                    }
+                    if (!await EnsureGameClientStoppedAsync(target, remainingMs, token))
+                        return false;
+                }
+                else
+                {
+                    preflightTimer = null;
+                    target.SetFromStartup(startup);
+                    if (startup.Started)
+                        return true;
+
+                    _log($"[GameRecovery] Startup attempt {attempt}/{MaxStartupAttempts} failed. {startup.Message}");
+                    bool stopped = await EnsureGameClientStoppedAsync(target, ProcessStopTimeoutMs, token);
+                    if (attempt == MaxStartupAttempts)
+                    {
+                        _log($"[GameRecovery] All {MaxStartupAttempts} startup attempts failed in cycle {cycle}.");
+                        return false;
+                    }
+                    if (!stopped)
+                        return false;
+                }
+
+                _log($"[GameRecovery] Waiting {StartupRetryDelayMs / 1000.0:g} seconds before retrying startup.");
+                await Task.Delay(StartupRetryDelayMs, token);
+            }
+
+            return false;
+        }
+
+        private async Task<bool> ReleaseAttachmentAsync(CancellationToken token)
+        {
+            try
+            {
+                if (await _releaseAttachmentAsync(token))
+                    return true;
+
+                _log("[GameRecovery] Could not release the previous attachment. Bot operations are still stopping.");
+                return false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+            {
+                _log($"[GameRecovery] Could not release the previous attachment. {ex.Message}");
+                return false;
             }
         }
 
@@ -214,69 +476,96 @@ namespace DriverScanTester.Services
         /// Step 1: the old client must be gone before a new one may be launched. When the
         /// process is still active it is killed; when it already exited the step is a no-op.
         /// </summary>
-        private async Task<bool> EnsureGameClientStoppedAsync(
-            uint crashedGameProcessId,
-            CancellationToken token)
+        private async Task<bool> EnsureGameClientStoppedAsync(RecoveryClient target, int timeoutMs, CancellationToken token)
         {
-            var candidates = new HashSet<int>();
-            foreach (int pid in GetGameProcessIds())
-                candidates.Add(pid);
-            if (crashedGameProcessId > 0 && crashedGameProcessId <= int.MaxValue)
-                candidates.Add((int)crashedGameProcessId);
+            var timer = Stopwatch.StartNew();
+            var reportedInactive = new HashSet<int>();
+            bool killRequested = false;
+            bool exitReported = false;
+            int emptyChecks = 0;
+            string lastState = "No successful process check.";
+            string? lastReportedUnknown = null;
+            string? lastKillError = null;
 
-            List<int> running = candidates.Where(IsProcessRunning).ToList();
-            if (running.Count == 0)
-            {
-                _log("[GameRecovery] The game client process is not active — nothing to kill.");
-                return true;
-            }
-
-            foreach (int pid in running)
+            while (timer.ElapsedMilliseconds < timeoutMs)
             {
                 token.ThrowIfCancellationRequested();
-                _log($"[GameRecovery] The game client process is still active (PID={pid}); killing it.");
-                if (!KillProcess(pid))
-                    _log($"[GameRecovery] Kill request for PID={pid} failed; waiting for the process to exit anyway.");
-            }
-
-            var stopTimer = Stopwatch.StartNew();
-            while (stopTimer.ElapsedMilliseconds < ProcessStopTimeoutMs)
-            {
-                token.ThrowIfCancellationRequested();
-                List<int> stillRunning = GetGameProcessIds().Where(IsProcessRunning).ToList();
-                if (crashedGameProcessId > 0 && crashedGameProcessId <= int.MaxValue &&
-                    IsProcessRunning((int)crashedGameProcessId) &&
-                    !stillRunning.Contains((int)crashedGameProcessId))
+                bool enumerated = _processes.TryCapture(out var clients, out string reason, pid =>
                 {
-                    stillRunning.Add((int)crashedGameProcessId);
+                    if (reportedInactive.Add(pid))
+                        _log($"[GameRecovery] Ignoring inactive Ares process entry. PID={pid}.");
+                });
+                AresProcessIdentity? current = null;
+                if (enumerated)
+                {
+                    if (target.Identity == null && target.LaunchRequest is { } request && clients.Count == 1)
+                    {
+                        enumerated = _processes.TryMatchLaunch(clients[0], request, out bool matches, out reason);
+                        if (matches)
+                            target.Identity = clients[0];
+                    }
+
+                    int previousPid = target.Identity?.Id ??
+                        (target.Pid <= int.MaxValue ? (int)target.Pid : 0);
+                    if (enumerated && previousPid > 0)
+                        enumerated = _processes.TryGetClient(previousPid, out current, out reason);
                 }
 
-                if (stillRunning.Count == 0)
+                if (!enumerated)
                 {
-                    _log("[GameRecovery] The game client process has exited.");
-                    return true;
+                    lastState = $"Ares process state is unknown. {reason}";
+                    if (lastReportedUnknown != lastState)
+                        _log($"[GameRecovery] {lastState}");
+                    lastReportedUnknown = lastState;
+                    emptyChecks = 0;
+                }
+                else if (current != null && current == target.Identity)
+                {
+                    emptyChecks = 0;
+                    lastState = $"The old client PID={current.Id} is still alive.";
+                    if (!killRequested)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        killRequested = _terminateClient(current, out string killError);
+                        if (killRequested)
+                            _log($"[GameRecovery] Termination requested for unusable Ares client PID={current.Id}.");
+                        else if (lastKillError != killError)
+                            _log($"[GameRecovery] Termination request failed for PID={current.Id}. {killError}");
+                        lastKillError = killError;
+                    }
+                }
+                else
+                {
+                    if (!exitReported && target.Identity is { } previous && !clients.Contains(previous))
+                    {
+                        _log($"[GameRecovery] Old client PID={previous.Id} has exited.");
+                        exitReported = true;
+                    }
+
+                    if (clients.Count == 0 && current == null)
+                    {
+                        if (++emptyChecks == 2)
+                        {
+                            _log("[GameRecovery] No active Ares client confirmed.");
+                            return true;
+                        }
+
+                        lastState = "Waiting for a second successful check confirming no active client.";
+                    }
+                    else
+                    {
+                        emptyChecks = 0;
+                        lastState = "An Ares process is still visible or belongs to a different session.";
+                    }
                 }
 
-                await Task.Delay(500, token);
+                int remainingMs = timeoutMs - (int)timer.ElapsedMilliseconds;
+                if (remainingMs < ProcessPollIntervalMs)
+                    break;
+                await Task.Delay(ProcessPollIntervalMs, token);
             }
 
-            List<int> remaining = GetGameProcessIds().Where(IsProcessRunning).ToList();
-            if (crashedGameProcessId > 0 && crashedGameProcessId <= int.MaxValue &&
-                IsProcessRunning((int)crashedGameProcessId) &&
-                !remaining.Contains((int)crashedGameProcessId))
-            {
-                remaining.Add((int)crashedGameProcessId);
-            }
-
-            if (remaining.Count == 0)
-            {
-                _log("[GameRecovery] The game client process has exited.");
-                return true;
-            }
-
-            _log(
-                $"[GameRecovery] The game client process is still alive after {ProcessStopTimeoutMs / 1000.0:F0} seconds " +
-                $"(PID(s) {string.Join(", ", remaining)}). A new client cannot be launched safely.");
+            _log($"[GameRecovery] Could not confirm the old client stopped within {timeoutMs / 1000.0:g} seconds. {lastState}");
             return false;
         }
 
@@ -289,7 +578,17 @@ namespace DriverScanTester.Services
                 token.ThrowIfCancellationRequested();
                 attempt++;
 
-                if (await _hasInternetConnectionAsync(token))
+                bool available = false;
+                try
+                {
+                    available = await _hasInternetConnectionAsync(token);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+                {
+                    _log($"[GameRecovery] Internet availability check {attempt} failed. {ex.Message}");
+                }
+
+                if (available)
                 {
                     _log(attempt == 1
                         ? "[GameRecovery] Internet connection is available."
@@ -299,82 +598,8 @@ namespace DriverScanTester.Services
 
                 _log(
                     $"[GameRecovery] No internet connection (check {attempt}). " +
-                    $"Waiting {InternetRetryDelayMs / 60000.0:F1} minutes before checking again...");
+                    $"Checking again in {InternetRetryDelayMs / 1000.0:g} seconds.");
                 await Task.Delay(InternetRetryDelayMs, token);
-            }
-        }
-
-        private static IReadOnlyCollection<int> GetAresProcessIds()
-        {
-            var result = new List<int>();
-            try
-            {
-                foreach (Process process in Process.GetProcessesByName("Ares"))
-                {
-                    using (process)
-                        result.Add(process.Id);
-                }
-            }
-            catch
-            {
-                // An enumeration failure is surfaced by the "no process" path.
-            }
-
-            return result;
-        }
-
-        private static bool IsAresProcessRunning(int pid)
-        {
-            if (pid <= 0)
-                return false;
-
-            try
-            {
-                using Process process = Process.GetProcessById(pid);
-                return !process.HasExited && string.Equals(process.ProcessName, "Ares", StringComparison.OrdinalIgnoreCase);
-            }
-            catch (ArgumentException)
-            {
-                // The process no longer exists.
-                return false;
-            }
-            catch (InvalidOperationException)
-            {
-                return false;
-            }
-            catch
-            {
-                // Access denied / transient failures must not be mistaken for "exited":
-                // launching a second client is worse than waiting for the kill timeout.
-                return true;
-            }
-        }
-
-        private static bool TryKillAresProcess(int pid)
-        {
-            if (pid <= 0)
-                return true;
-
-            try
-            {
-                using Process process = Process.GetProcessById(pid);
-                if (process.HasExited || !string.Equals(process.ProcessName, "Ares", StringComparison.OrdinalIgnoreCase))
-                    return true;
-
-                process.Kill(entireProcessTree: true);
-                return true;
-            }
-            catch (ArgumentException)
-            {
-                return true;
-            }
-            catch (InvalidOperationException)
-            {
-                return true;
-            }
-            catch
-            {
-                return false;
             }
         }
     }

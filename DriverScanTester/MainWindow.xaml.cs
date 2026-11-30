@@ -28,6 +28,7 @@ namespace DriverScanTester
 
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
+            _viewModel.CancelAutomaticGameOperationForShutdown();
             // Bounded diagnostic cleanup even when the application itself terminates.
             // The service logs if it could not finish rather than claiming success.
             try { _viewModel.StopMovementDiagnosticForApplicationExit(); }

@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -22,6 +23,9 @@ namespace DriverScanTester.Services
         /// <summary>An Ares client was already running; no duplicate instance was launched.</summary>
         AlreadyRunning,
 
+        /// <summary>The launch sequence could not begin because preflight was unavailable.</summary>
+        PreflightBlocked,
+
         /// <summary>The caller cancelled the startup (Stop All / recovery cancelled).</summary>
         Cancelled
     }
@@ -29,7 +33,9 @@ namespace DriverScanTester.Services
     internal sealed record GameClientStartupResult(
         GameClientStartupStatus Status,
         int GameProcessId,
-        string Message)
+        string Message,
+        AresProcessIdentity? Client = null,
+        AresLaunchRequest? LaunchRequest = null)
     {
         public bool Started => Status == GameClientStartupStatus.Started;
     }
@@ -73,16 +79,23 @@ namespace DriverScanTester.Services
         private const string GameLoginPassword = "Jankoza8712";
 
         private readonly Action<string> _log;
-        private readonly AresLauncherWindowService _aresLauncherWindowService = new();
+        private readonly AresLauncherWindowService _aresLauncherWindowService;
+        private readonly Func<LoginCharacter, CancellationToken, Task<GameClientStartupResult>> _launchAndLoginAsync;
 
         private int _startupGuard;
-        private int _startedGameProcessId;
+        private AresProcessIdentity? _startedGameClient;
+        private AresLaunchRequest? _launchRequest;
         private AresLauncherWindowInfo? _lastDetectedLauncherWindow;
         private bool _launcherFailureScreenshotAttempted;
 
-        public GameClientStartupService(Action<string> log)
+        public GameClientStartupService(
+            Action<string> log,
+            AresProcessDetector? processDetector = null,
+            Func<LoginCharacter, CancellationToken, Task<GameClientStartupResult>>? launchAndLoginAsync = null)
         {
             _log = log ?? throw new ArgumentNullException(nameof(log));
+            _aresLauncherWindowService = new AresLauncherWindowService(processDetector);
+            _launchAndLoginAsync = launchAndLoginAsync ?? LaunchAndLoginAsync;
         }
 
         /// <summary>Raised when a startup begins and after its cleanup finishes.</summary>
@@ -93,7 +106,7 @@ namespace DriverScanTester.Services
 
         /// <summary>Process ID of the Ares client detected by the last successful startup
         /// (0 while no client was found).</summary>
-        public int StartedGameProcessId => Volatile.Read(ref _startedGameProcessId);
+        private int StartedGameProcessId => _startedGameClient?.Id ?? 0;
 
         /// <summary>
         /// Launches/reuses the launcher, clicks PLAY, waits for the client window, logs in,
@@ -101,26 +114,28 @@ namespace DriverScanTester.Services
         /// throwing for expected failures; cancellation is reported as
         /// <see cref="GameClientStartupStatus.Cancelled"/>.
         /// </summary>
-        public async Task<GameClientStartupResult> StartAsync(LoginCharacter loginCharacter, CancellationToken token)
+        public async Task<GameClientStartupResult> StartAsync(
+            LoginCharacter loginCharacter, CancellationToken token, Action? onStarting = null)
         {
             if (Interlocked.CompareExchange(ref _startupGuard, 1, 0) != 0)
             {
                 return new GameClientStartupResult(
-                    GameClientStartupStatus.Failed,
+                    GameClientStartupStatus.PreflightBlocked,
                     0,
                     "Automatic game startup is already running.");
             }
 
-            Interlocked.Exchange(ref _startedGameProcessId, 0);
+            _startedGameClient = null;
+            _launchRequest = null;
             _lastDetectedLauncherWindow = null;
             _launcherFailureScreenshotAttempted = false;
 
             try
             {
                 RunningChanged?.Invoke(true);
-                return await StartCoreAsync(loginCharacter, token);
+                return await StartCoreAsync(loginCharacter, token, onStarting);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 _log("[Launcher] Startup automation cancelled by Stop All.");
                 return new GameClientStartupResult(GameClientStartupStatus.Cancelled, 0, "Startup automation cancelled.");
@@ -140,27 +155,42 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task<GameClientStartupResult> StartCoreAsync(LoginCharacter loginCharacter, CancellationToken token)
+        private Task<GameClientStartupResult> StartCoreAsync(
+            LoginCharacter loginCharacter, CancellationToken token, Action? onStarting)
         {
-            var overallTimer = Stopwatch.StartNew();
-
-            if (!_aresLauncherWindowService.TryCaptureGameProcessIds(
-                    out HashSet<int> gameProcessIdsBeforeLaunch,
+            token.ThrowIfCancellationRequested();
+            if (!_aresLauncherWindowService.ProcessDetector.TryCapture(
+                    out var clients,
                     out string gameProcessError))
             {
-                return Fail($"Could not check for an existing Ares process; launch aborted to avoid a duplicate instance. {gameProcessError}");
+                _log($"[Launcher] Ares process state is unknown. {gameProcessError}");
+                return Task.FromResult(new GameClientStartupResult(
+                    GameClientStartupStatus.PreflightBlocked, 0, gameProcessError));
             }
-            if (gameProcessIdsBeforeLaunch.Count > 0)
+            if (clients.Count > 0)
             {
                 _log(
-                    $"[Launcher] Ares is already running (PID(s) {string.Join(", ", gameProcessIdsBeforeLaunch)}). " +
+                    $"[Launcher] Ares is already running (PID(s) {string.Join(", ", clients.Select(client => client.Id))}). " +
                     "No duplicate client launch or PLAY click was made.");
-                return new GameClientStartupResult(
+                AresProcessIdentity? client = AresProcessDetector.FindSingleLocalClient(clients);
+                return Task.FromResult(new GameClientStartupResult(
                     GameClientStartupStatus.AlreadyRunning,
-                    gameProcessIdsBeforeLaunch.First(),
-                    "An Ares client was already running.");
+                    client?.Id ?? 0,
+                    client == null
+                        ? "Ares is running, but no single client in this Windows session could be selected."
+                        : "An Ares client was already running.",
+                    client));
             }
 
+            token.ThrowIfCancellationRequested();
+            onStarting?.Invoke();
+            return _launchAndLoginAsync(loginCharacter, token);
+        }
+
+        private async Task<GameClientStartupResult> LaunchAndLoginAsync(LoginCharacter loginCharacter, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var overallTimer = Stopwatch.StartNew();
             HashSet<int> launcherProcessIdsBeforeLaunch = _aresLauncherWindowService.CaptureLauncherProcessIds();
             int shortcutProcessId = 0;
             string shortcutProcessName = "unknown";
@@ -187,6 +217,14 @@ namespace DriverScanTester.Services
                 if (string.Equals(Path.GetExtension(gameClientShortcutPath), ".exe", StringComparison.OrdinalIgnoreCase))
                     launchInfo.WorkingDirectory = Path.GetDirectoryName(gameClientShortcutPath) ?? string.Empty;
 
+                token.ThrowIfCancellationRequested();
+                if (!_aresLauncherWindowService.TryCaptureGameProcessIds(out var runningClients, out string processError))
+                    return Fail("Ares process state became unknown before launching. " + processError);
+                if (runningClients.Count != 0)
+                    return Fail("An independent Ares client appeared before the launcher could be started.");
+
+                token.ThrowIfCancellationRequested();
+                DateTime launchRequestedAtUtc = DateTime.UtcNow;
                 using (Process? shortcutProcess = Process.Start(launchInfo))
                 {
                     if (shortcutProcess != null)
@@ -202,6 +240,13 @@ namespace DriverScanTester.Services
                         }
                     }
                 }
+                if (string.Equals(shortcutProcessName, "Launcher", StringComparison.OrdinalIgnoreCase))
+                    _launchRequest = new AresLaunchRequest(shortcutProcessId, launchRequestedAtUtc);
+                else if (shortcutProcessId > 0 &&
+                         _aresLauncherWindowService.ProcessDetector.TryGetClient(shortcutProcessId, out var direct, out _) &&
+                         direct != null && direct.StartedAtUtc >= launchRequestedAtUtc &&
+                         direct.SessionId == AresProcessDetector.CurrentSessionId)
+                    _startedGameClient = direct;
 
                 _log(
                     $"[Startup] Launched the game launcher entry point '{gameClientShortcutPath}'" +
@@ -260,12 +305,11 @@ namespace DriverScanTester.Services
             LogLauncherWindow(launcherWindow, launcherProcessId);
 
             GameStartupObservation startupObservation = await WaitForGameStartupAsync(
-                gameProcessIdsBeforeLaunch,
                 initialWaitMs: 0,
                 overallTimer,
                 token);
             if (startupObservation == GameStartupObservation.WindowDetected)
-                return await CompleteLoginResultAsync(gameProcessIdsBeforeLaunch, loginCharacter, token);
+                return await CompleteLoginResultAsync(loginCharacter, token);
             if (startupObservation == GameStartupObservation.ProcessStartedWithoutWindow)
             {
                 return Fail("The Ares process started, but its visible game window did not appear within the startup grace period.");
@@ -294,6 +338,7 @@ namespace DriverScanTester.Services
                     $"PID={launcherWindow.ProcessId}, client origin=({launcherWindow.ClientScreenBounds.X},{launcherWindow.ClientScreenBounds.Y}), " +
                     $"size={launcherWindow.ClientScreenBounds.Width}x{launcherWindow.ClientScreenBounds.Height}.");
 
+                bool playClicked = false;
                 if (!_aresLauncherWindowService.TryFocusLauncherWindow(launcherWindow, out string focusReason))
                 {
                     _log($"[Launcher] PLAY attempt {attempt} skipped because the launcher could not be activated: {focusReason}");
@@ -316,12 +361,11 @@ namespace DriverScanTester.Services
                 {
                     _lastDetectedLauncherWindow = currentWindow;
                     GameStartupObservation beforeClickObservation = await WaitForGameStartupAsync(
-                        gameProcessIdsBeforeLaunch,
                         initialWaitMs: 0,
                         overallTimer,
                         token);
                     if (beforeClickObservation == GameStartupObservation.WindowDetected)
-                        return await CompleteLoginResultAsync(gameProcessIdsBeforeLaunch, loginCharacter, token);
+                        return await CompleteLoginResultAsync(loginCharacter, token);
                     if (beforeClickObservation == GameStartupObservation.ProcessStartedWithoutWindow)
                     {
                         return Fail("The Ares process started before the next PLAY click, but its visible game window did not appear within the startup grace period. No duplicate click was made.");
@@ -336,23 +380,34 @@ namespace DriverScanTester.Services
                         $"edge offsets right={scaledRightOffset}, bottom={scaledBottomOffset}, attempt={attempt}.");
 
                     token.ThrowIfCancellationRequested();
-                    bool clickExecuted = await Task.Run(
-                        () => _aresLauncherWindowService.TryLeftClick(playPosition.X, playPosition.Y),
-                        token);
-                    if (clickExecuted)
+                    if (_launchRequest?.LauncherPid != launcherProcessId)
+                        _launchRequest = new AresLaunchRequest(launcherProcessId, DateTime.UtcNow);
+                    string? clickFailure = await Task.Run(() =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (!_aresLauncherWindowService.TryFocusLauncherWindow(currentWindow, out string reason) ||
+                            !_aresLauncherWindowService.TryRefreshLauncherWindow(currentWindow, out var focusedWindow, out reason) ||
+                            !AresLauncherWindowService.TryCalculatePlayButtonPosition(
+                                focusedWindow.ClientScreenBounds, out Point position, out reason))
+                            return reason;
+
+                        return _aresLauncherWindowService.TryLeftClick(focusedWindow, position, 100, token, out reason)
+                            ? null : reason;
+                    }, token);
+                    playClicked = clickFailure == null;
+                    if (playClicked)
                         _log("[Launcher] Left click executed.");
                     else
-                        _log($"[Launcher] PLAY attempt {attempt} could not move/click the mouse; checking game startup before retrying.");
+                        _log($"[Launcher] PLAY attempt {attempt} skipped or interrupted. {clickFailure}");
                 }
 
                 _log("[Launcher] Waiting for the actual Ares game process/window to appear.");
                 startupObservation = await WaitForGameStartupAsync(
-                    gameProcessIdsBeforeLaunch,
-                    GameStartupWaitAfterClickMs,
+                    playClicked ? GameStartupWaitAfterClickMs : 0,
                     overallTimer,
                     token);
                 if (startupObservation == GameStartupObservation.WindowDetected)
-                    return await CompleteLoginResultAsync(gameProcessIdsBeforeLaunch, loginCharacter, token);
+                    return await CompleteLoginResultAsync(loginCharacter, token);
                 if (startupObservation == GameStartupObservation.ProcessStartedWithoutWindow)
                 {
                     return Fail("The Ares process started, but its visible game window did not appear within the startup grace period. No duplicate PLAY click was made.");
@@ -384,11 +439,14 @@ namespace DriverScanTester.Services
             return Fail($"Ares did not start after {MaxPlayClickAttempts} PLAY click attempts.");
         }
 
-        private async Task<GameClientStartupResult> CompleteLoginResultAsync(            HashSet<int> gameProcessIdsBeforeLaunch,
+        private async Task<GameClientStartupResult> CompleteLoginResultAsync(
             LoginCharacter loginCharacter,
             CancellationToken token)
         {
-            bool completed = await CompleteGameStartupLoginAsync(gameProcessIdsBeforeLaunch, loginCharacter, token);
+            if (_startedGameClient is not { } client)
+                return Fail("The Ares client could not be resolved before login.");
+
+            bool completed = await CompleteGameStartupLoginAsync(client, loginCharacter, token);
             if (!completed)
             {
                 return Fail("The automatic login/character selection sequence did not complete.");
@@ -397,7 +455,9 @@ namespace DriverScanTester.Services
             return new GameClientStartupResult(
                 GameClientStartupStatus.Started,
                 StartedGameProcessId,
-                "The game client was started and the login/character selection inputs were dispatched.");
+                "The game client was started and the login/character selection inputs were dispatched.",
+                _startedGameClient,
+                _launchRequest);
         }
 
         /// <summary>Account username for the selected login character (password is shared).</summary>
@@ -417,7 +477,6 @@ namespace DriverScanTester.Services
         }
 
         private async Task<GameStartupObservation> WaitForGameStartupAsync(
-            HashSet<int> gameProcessIdsBeforeLaunch,
             int initialWaitMs,
             Stopwatch overallTimer,
             CancellationToken token)
@@ -430,27 +489,40 @@ namespace DriverScanTester.Services
                 token.ThrowIfCancellationRequested();
                 EnsureGameStartupHasTime(overallTimer);
 
-                if (!_aresLauncherWindowService.TryHasNewVisibleGameWindow(
-                        gameProcessIdsBeforeLaunch,
-                        out bool gameWindowDetected,
-                        out string windowDetectionError))
-                {
-                    throw new InvalidOperationException($"Could not inspect Ares windows: {windowDetectionError}");
-                }
-                if (gameWindowDetected)
-                    return GameStartupObservation.WindowDetected;
-
-                if (!_aresLauncherWindowService.TryHasNewGameProcess(
-                        gameProcessIdsBeforeLaunch,
-                        out bool gameProcessDetected,
-                        out string processDetectionError))
+                if (!_aresLauncherWindowService.ProcessDetector.TryCapture(out var clients, out string processDetectionError))
                 {
                     throw new InvalidOperationException($"Could not inspect Ares processes: {processDetectionError}");
                 }
-                if (firstNewProcessAtMs == null && gameProcessDetected)
+
+                if (_startedGameClient == null && clients.Count > 0)
                 {
-                    firstNewProcessAtMs = phaseTimer.ElapsedMilliseconds;
-                    _log("[Launcher] A new Ares game process appeared; suppressing further PLAY clicks while its window initializes.");
+                    if (clients.Count != 1)
+                        throw new InvalidOperationException("Multiple Ares clients were detected. No further PLAY click was made.");
+
+                    if (_launchRequest == null)
+                        throw new InvalidOperationException("An independent Ares client appeared before PLAY.");
+                    if (!_aresLauncherWindowService.ProcessDetector.TryMatchLaunch(
+                            clients[0], _launchRequest, out bool matches, out string matchError))
+                        throw new InvalidOperationException(matchError);
+                    if (!matches)
+                        throw new InvalidOperationException("The detected Ares client could not be attributed to the launcher. No further PLAY click was made.");
+                    _startedGameClient = clients[0];
+                }
+
+                if (_startedGameClient is { } client)
+                {
+                    if (!clients.Contains(client))
+                        throw new InvalidOperationException($"The Ares client PID={client.Id} disappeared during startup.");
+                    if (!AresLauncherWindowService.TryFindVisibleGameWindow(client, out bool found, out _, out string windowError))
+                        throw new InvalidOperationException($"Could not inspect Ares windows: {windowError}");
+                    if (found)
+                        return GameStartupObservation.WindowDetected;
+
+                    if (firstNewProcessAtMs == null)
+                    {
+                        firstNewProcessAtMs = phaseTimer.ElapsedMilliseconds;
+                        _log("[Launcher] A new Ares game process appeared; suppressing further PLAY clicks while its window initializes.");
+                    }
                 }
 
                 if (firstNewProcessAtMs.HasValue)
@@ -497,21 +569,41 @@ namespace DriverScanTester.Services
                 $"window bounds={window.WindowScreenBounds}.");
         }
 
+        private bool TryFindGameWindow(
+            AresProcessIdentity client, out bool found, out AresLauncherWindowInfo window, out string reason)
+        {
+            found = false;
+            window = default;
+            if (!_aresLauncherWindowService.ProcessDetector.TryGetClient(client.Id, out var current, out reason))
+                return false;
+            if (current != client)
+            {
+                reason = $"The Ares client PID={client.Id} disappeared during login.";
+                return false;
+            }
+
+            return AresLauncherWindowService.TryFindVisibleGameWindow(client, out found, out window, out reason);
+        }
+
         private async Task<bool> CompleteGameStartupLoginAsync(
-            HashSet<int> gameProcessIdsBeforeLaunch,
+            AresProcessIdentity client,
             LoginCharacter loginCharacter,
             CancellationToken token)
         {
             string characterName = loginCharacter.ToDisplayName();
             string username = ResolveLoginUsername(loginCharacter);
             _log($"[Login] Step 1/8: selected {characterName}; username configured (password will not be logged).");
+            token.ThrowIfCancellationRequested();
+            if (TryFindGameWindow(client, out bool appeared, out var initialWindow, out _) && appeared)
+                _aresLauncherWindowService.TryFocusGameWindow(initialWindow, client, out _, out _);
+
             _log("[Login] Step 2/8: waiting 15 seconds for the login screen.");
             await Task.Delay(GameLoginDelayMs, token);
             _log("[Login] Step 2/8 complete.");
 
             _log("[Login] Step 3/8: locating the new Ares game window.");
-            if (!_aresLauncherWindowService.TryFindNewVisibleGameWindow(
-                    gameProcessIdsBeforeLaunch,
+            if (!TryFindGameWindow(
+                    client,
                     out bool gameWindowFound,
                     out AresLauncherWindowInfo gameWindow,
                     out string findReason))
@@ -526,51 +618,50 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            Interlocked.Exchange(ref _startedGameProcessId, (int)gameWindow.ProcessId);
             _log(
                 $"[Login] Step 3/8 complete: HWND=0x{gameWindow.Handle.ToInt64():X}, PID={gameWindow.ProcessId}, " +
                 $"title='{gameWindow.Title}', client origin=({gameWindow.ClientScreenBounds.X},{gameWindow.ClientScreenBounds.Y}), " +
                 $"size={gameWindow.ClientScreenBounds.Width}x{gameWindow.ClientScreenBounds.Height}.");
 
-            _log("[Login] Step 4/8: waiting 500 ms, then focusing the game window.");
+            _log("[Login] Step 4/8: waiting 500 ms before starting keyboard input.");
             await Task.Delay(500, token);
-            if (!_aresLauncherWindowService.TryFocusGameWindow(gameWindow, out string focusReason))
-            {
-                _log($"[Login] Could not focus the Ares game window; automatic login skipped. {focusReason}");
-                return false;
-            }
-            _log("[Login] Step 4/8 complete: game window is foreground.");
 
             _log("[Login] Step 5/8: typing the selected username.");
-            await Task.Run(() => GameInput.TypeText(username), token);
+            if (!await TrySendGameInputAsync(gameWindow, client, "username", window =>
+                    TypeLoginText(window, client, username, token), token))
+                return false;
             _log("[Login] Step 5/8 complete: username typed.");
 
             _log("[Login] Step 6/8: pressing Tab.");
-            await Task.Run(() => GameInput.PressKey(GameInput.VK_TAB, GameInput.SCAN_TAB), token);
+            if (!await TrySendGameInputAsync(gameWindow, client, "Tab", window =>
+                    PressStartupKey(window, client, GameInput.VK_TAB, GameInput.SCAN_TAB, token), token))
+                return false;
             _log("[Login] Step 6/8 complete: Tab pressed.");
 
             _log("[Login] Step 7/8: typing the password (value hidden).");
-            await Task.Run(() => GameInput.TypeText(GameLoginPassword), token);
+            if (!await TrySendGameInputAsync(gameWindow, client, "password", window =>
+                    TypeLoginText(window, client, GameLoginPassword, token), token))
+                return false;
             _log("[Login] Step 7/8 complete: password typed.");
 
             _log("[Login] Step 8/8: pressing Enter.");
-            await Task.Run(() => GameInput.PressKey(GameInput.VK_ENTER, GameInput.SCAN_ENTER), token);
+            if (!await TrySendGameInputAsync(gameWindow, client, "login Enter", window =>
+                    PressStartupKey(window, client, GameInput.VK_ENTER, GameInput.SCAN_ENTER, token), token))
+                return false;
             _log("[Login] Step 8/8 complete: Enter pressed.");
 
-            return await ClickPhoenixSelectionAsync(gameProcessIdsBeforeLaunch, token);
+            return await ClickPhoenixSelectionAsync(client, token);
         }
 
         private async Task<bool> ClickPhoenixSelectionAsync(
-            HashSet<int> gameProcessIdsBeforeLaunch,
+            AresProcessIdentity process,
             CancellationToken token)
         {
-            _log("[Login][Phoenix] Step 1/5: waiting 5 seconds for the selection screen.");
+            _log("[Login][Phoenix] Waiting 5 seconds for the selection screen.");
             await Task.Delay(PhoenixSelectionDelayMs, token);
-            _log("[Login][Phoenix] Step 1/5 complete.");
 
-            _log("[Login][Phoenix] Step 2/5: locating the Ares game window.");
-            if (!_aresLauncherWindowService.TryFindNewVisibleGameWindow(
-                    gameProcessIdsBeforeLaunch,
+            if (!TryFindGameWindow(
+                    process,
                     out bool gameWindowFound,
                     out AresLauncherWindowInfo gameWindow,
                     out string findReason))
@@ -585,49 +676,28 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            Interlocked.Exchange(ref _startedGameProcessId, (int)gameWindow.ProcessId);
             _log(
-                $"[Login][Phoenix] Step 2/5 complete: HWND=0x{gameWindow.Handle.ToInt64():X}, PID={gameWindow.ProcessId}, " +
+                $"[Login][Phoenix] Window HWND=0x{gameWindow.Handle.ToInt64():X}, PID={gameWindow.ProcessId}, " +
                 $"title='{gameWindow.Title}', client origin=({gameWindow.ClientScreenBounds.X},{gameWindow.ClientScreenBounds.Y}), " +
                 $"size={gameWindow.ClientScreenBounds.Width}x{gameWindow.ClientScreenBounds.Height}.");
 
-            _log("[Login][Phoenix] Step 3/5: activating the game window.");
-            if (!_aresLauncherWindowService.TryFocusGameWindow(gameWindow, out string focusReason))
-            {
-                _log($"[Login] Could not focus the Ares window for Phoenix selection; five-click sequence skipped. {focusReason}");
-                return false;
-            }
-            _log("[Login][Phoenix] Step 3/5 complete: game window is foreground.");
-
-            System.Drawing.Rectangle client = gameWindow.ClientScreenBounds;
-            int relativeX = (int)Math.Round(PhoenixSelectionOffsetX * (double)client.Width / LoginReferenceClientWidth);
-            int relativeY = (int)Math.Round(PhoenixSelectionOffsetY * (double)client.Height / LoginReferenceClientHeight);
-            int screenX = client.Left + relativeX;
-            int screenY = client.Top + relativeY;
-            _log(
-                $"[Login][Phoenix] Step 4/5: offset=({relativeX},{relativeY}) scaled from " +
-                $"{LoginReferenceClientWidth}x{LoginReferenceClientHeight}; current client origin=({client.Left},{client.Top}), " +
-                $"size={client.Width}x{client.Height}; desktop target=({screenX},{screenY}).");
-
-            if (!await TryStartupClickSequenceAsync(screenX, screenY, "Phoenix", token))
+            if (!await TryStartupClickSequenceAsync(
+                    gameWindow, process, PhoenixSelectionOffsetX, PhoenixSelectionOffsetY, "Phoenix", token))
                 return false;
 
-            _log($"[Login][Phoenix] Step 4/5 complete: all {StartupClickCount} click inputs were dispatched; game response is not directly observable.");
-            _log("[Login][Phoenix] Step 5/5: continuing to the character selection screen.");
-            return await DoubleClickCharacterSelectionPointAsync(gameProcessIdsBeforeLaunch, token);
+            _log($"[Login][Phoenix] All {StartupClickCount} clicks dispatched. Waiting for the character selection screen.");
+            return await DoubleClickCharacterSelectionPointAsync(process, token);
         }
 
         private async Task<bool> DoubleClickCharacterSelectionPointAsync(
-            HashSet<int> gameProcessIdsBeforeLaunch,
+            AresProcessIdentity process,
             CancellationToken token)
         {
-            _log("[Login][Character] Step 1/5: waiting 10 seconds for the character selection screen.");
+            _log("[Login][Character] Waiting 10 seconds for the character selection screen.");
             await Task.Delay(CharacterSelectionDelayMs, token);
-            _log("[Login][Character] Step 1/5 complete.");
 
-            _log("[Login][Character] Step 2/5: locating the Ares game window.");
-            if (!_aresLauncherWindowService.TryFindNewVisibleGameWindow(
-                    gameProcessIdsBeforeLaunch,
+            if (!TryFindGameWindow(
+                    process,
                     out bool gameWindowFound,
                     out AresLauncherWindowInfo gameWindow,
                     out string findReason))
@@ -642,80 +712,44 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            Interlocked.Exchange(ref _startedGameProcessId, (int)gameWindow.ProcessId);
             _log(
-                $"[Login][Character] Step 2/5 complete: HWND=0x{gameWindow.Handle.ToInt64():X}, PID={gameWindow.ProcessId}, " +
+                $"[Login][Character] Window HWND=0x{gameWindow.Handle.ToInt64():X}, PID={gameWindow.ProcessId}, " +
                 $"client origin=({gameWindow.ClientScreenBounds.X},{gameWindow.ClientScreenBounds.Y}), " +
                 $"size={gameWindow.ClientScreenBounds.Width}x{gameWindow.ClientScreenBounds.Height}.");
 
-            _log("[Login][Character] Step 3/5: activating the game window.");
-            if (!_aresLauncherWindowService.TryFocusGameWindow(gameWindow, out string focusReason))
-            {
-                _log($"[Login] Could not focus the Ares window for character selection; five-click sequence skipped. {focusReason}");
+            token.ThrowIfCancellationRequested();
+            if (_aresLauncherWindowService.TryFocusGameWindow(gameWindow, process, out _, out _))
+                SaveLoginStageScreenshot(process, "Character selection screen");
+
+            if (!await TryStartupClickSequenceAsync(
+                    gameWindow, process, CharacterSelectionOffsetX, CharacterSelectionOffsetY, "Character", token))
                 return false;
-            }
-            _log("[Login][Character] Step 3/5 complete: game window is foreground.");
 
-            SaveLoginStageScreenshot(gameWindow, "Character selection screen");
-
-            System.Drawing.Rectangle client = gameWindow.ClientScreenBounds;
-            if (client.Width <= 0 || client.Height <= 0)
-            {
-                _log("[Login] Character selection skipped because the game client has an empty size.");
+            _log($"[Login][Character] All {StartupClickCount} clicks dispatched. Waiting {CharacterEnterDelayMs} ms before Enter.");
+            await Task.Delay(CharacterEnterDelayMs, token);
+            if (!await TrySendGameInputAsync(gameWindow, process, "character Enter", window =>
+                    PressStartupKey(window, process, GameInput.VK_ENTER, GameInput.SCAN_ENTER, token), token))
                 return false;
-            }
 
-            int relativeX = (int)Math.Round(CharacterSelectionOffsetX * (double)client.Width / LoginReferenceClientWidth);
-            int relativeY = (int)Math.Round(CharacterSelectionOffsetY * (double)client.Height / LoginReferenceClientHeight);
-            if (relativeX < 0 || relativeX >= client.Width || relativeY < 0 || relativeY >= client.Height)
-            {
-                _log(
-                    $"[Login] Character selection offset ({relativeX},{relativeY}) is outside the game client " +
-                    $"({client.Width}x{client.Height}); five-click sequence skipped.");
-                return false;
-            }
-
-            int screenX = client.Left + relativeX;
-            int screenY = client.Top + relativeY;
-            _log(
-                $"[Login][Character] Step 4/5: calibrated offset=({relativeX},{relativeY}) scaled from " +
-                $"({CharacterSelectionOffsetX},{CharacterSelectionOffsetY}) at {LoginReferenceClientWidth}x{LoginReferenceClientHeight}; " +
-                $"current client origin=({client.Left},{client.Top}), size={client.Width}x{client.Height}; " +
-                $"desktop target=({screenX},{screenY}).");
-
-            bool clicked = await TryStartupClickSequenceAsync(screenX, screenY, "Character", token);
-            if (clicked)
-            {
-                _log($"[Login][Character] Step 5/5 complete: all {StartupClickCount} click inputs were dispatched.");
-                _log($"[Login][Character] Waiting {CharacterEnterDelayMs} ms, then pressing Enter to confirm the character selection.");
-                await Task.Delay(CharacterEnterDelayMs, token);
-                await Task.Run(() => GameInput.PressKey(GameInput.VK_ENTER, GameInput.SCAN_ENTER), token);
-                _log("[Login][Character] Enter pressed after the character clicks.");
-                _log("[Login][Character] Waiting 1 second for the game screen to respond before saving a result screenshot.");
-                await Task.Delay(1_000, token);
-                SaveLoginStageScreenshot(gameWindow, "After character selection click");
-                _log("[Login] Startup input sequence complete. The game does not expose a reliable confirmation that a character entered the world.");
-            }
-
-            return clicked;
+            _log("[Login][Character] Enter pressed. Waiting 1 second before saving a result screenshot.");
+            await Task.Delay(1_000, token);
+            SaveLoginStageScreenshot(process, "After character selection click");
+            _log("[Login] Startup input sequence complete.");
+            return true;
         }
 
-        private void SaveLoginStageScreenshot(AresLauncherWindowInfo gameWindow, string stage)
+        private void SaveLoginStageScreenshot(AresProcessIdentity client, string stage)
         {
             try
             {
-                System.Drawing.Bitmap? frame = _aresLauncherWindowService.CaptureClientArea(
-                    gameWindow,
-                    out _,
-                    out string captureReason);
+                using Bitmap? frame = AresLauncherWindowService.CaptureForegroundGameWindow(client);
                 if (frame == null)
                 {
-                    _log($"[Login] Could not capture the {stage} for diagnosis: {captureReason}");
+                    _log($"[Login] Could not capture the foreground game window for the {stage} screenshot.");
                     return;
                 }
 
-                using (frame)
-                    ScreenshotService.SaveLoginDiagnosticScreenshot(frame, stage, _log);
+                ScreenshotService.SaveLoginDiagnosticScreenshot(frame, stage, _log);
             }
             catch (Exception ex)
             {
@@ -724,45 +758,88 @@ namespace DriverScanTester.Services
         }
 
         private async Task<bool> TryStartupClickSequenceAsync(
-            int screenX,
-            int screenY,
+            AresLauncherWindowInfo gameWindow,
+            AresProcessIdentity client,
+            int referenceX,
+            int referenceY,
             string stepName,
             CancellationToken token)
         {
-            _log($"[Login][{stepName}] Sending {StartupClickCount} consecutive clicks at desktop position ({screenX},{screenY}) using DPI-aware input.");
-            bool allClicksSucceeded = true;
             for (int clickNumber = 1; clickNumber <= StartupClickCount; clickNumber++)
             {
                 if (clickNumber > 1)
-                {
-                    _log($"[Login][{stepName}] Waiting {StartupClickIntervalMs} ms before click {clickNumber}/{StartupClickCount}.");
                     await Task.Delay(StartupClickIntervalMs, token);
-                }
 
-                _log($"[Login][{stepName}] Sending click {clickNumber}/{StartupClickCount} at desktop position ({screenX},{screenY}) using DPI-aware input.");
-                (bool Succeeded, string FailureReason) click = await Task.Run(() =>
+                string action = $"{stepName} click {clickNumber}/{StartupClickCount}";
+                if (!await TrySendGameInputAsync(gameWindow, client, action, window =>
                 {
-                    bool succeeded = _aresLauncherWindowService.TryLeftClick(screenX, screenY, 0, out string failureReason);
-                    return (succeeded, failureReason);
-                }, token);
-                if (!click.Succeeded)
-                {
-                    _log($"[Login][{stepName}] Click {clickNumber}/{StartupClickCount} failed: {click.FailureReason}");
-                    allClicksSucceeded = false;
-                    continue;
-                }
-
-                _log($"[Login][{stepName}] Click {clickNumber}/{StartupClickCount} dispatched; cursor position verified.");
+                    Rectangle bounds = window.ClientScreenBounds;
+                    var position = new Point(
+                        bounds.Left + (int)Math.Round(referenceX * (double)bounds.Width / LoginReferenceClientWidth),
+                        bounds.Top + (int)Math.Round(referenceY * (double)bounds.Height / LoginReferenceClientHeight));
+                    _log($"[Login][{stepName}] Click target ({position.X},{position.Y}), client bounds {bounds}.");
+                    return _aresLauncherWindowService.TryLeftClick(window, position, 0, token, out string reason)
+                        ? null : reason;
+                }, token))
+                    return false;
             }
 
-            return allClicksSucceeded;
+            return true;
+        }
+
+        private Task<bool> TrySendGameInputAsync(
+            AresLauncherWindowInfo window,
+            AresProcessIdentity client,
+            string action,
+            Func<AresLauncherWindowInfo, string?> sendInput,
+            CancellationToken token)
+            => Task.Run(async () =>
+            {
+                var (focused, reason) = await _aresLauncherWindowService.FocusGameWindowForInputAsync(window, client, token);
+                if (focused is not { } target)
+                {
+                    _log($"[Login] Could not send {action}. {reason}");
+                    return false;
+                }
+
+                string? inputFailure = sendInput(target);
+                if (inputFailure == null)
+                    return true;
+
+                _log($"[Login] {action} interrupted. {inputFailure}");
+                return false;
+            }, token);
+
+        private string? TypeLoginText(
+            AresLauncherWindowInfo window, AresProcessIdentity client, string text, CancellationToken token)
+            => GameInput.TryTypeText(text, () => CanSendLoginKey(window, client, token))
+                ? null : "The game window lost focus while typing.";
+
+        private string? PressStartupKey(
+            AresLauncherWindowInfo window, AresProcessIdentity client,
+            byte key, byte scan, CancellationToken token)
+        {
+            if (!CanSendLoginKey(window, client, token))
+                return "The game window lost focus before the key press.";
+
+            GameInput.PressKey(key, scan);
+            return null;
+        }
+
+        private bool CanSendLoginKey(
+            AresLauncherWindowInfo window, AresProcessIdentity client, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return AresLauncherWindowService.IsInputWindowForeground(window) ||
+                   _aresLauncherWindowService.TryFocusGameWindow(window, client, out _, out _);
         }
 
         private GameClientStartupResult Fail(string reason)
         {
             _log($"[Launcher] Startup failed: {reason}");
             SaveLauncherFailureScreenshot(reason);
-            return new GameClientStartupResult(GameClientStartupStatus.Failed, 0, reason);
+            return new GameClientStartupResult(
+                GameClientStartupStatus.Failed, StartedGameProcessId, reason, _startedGameClient, _launchRequest);
         }
 
         private void SaveLauncherFailureScreenshot(string reason)
