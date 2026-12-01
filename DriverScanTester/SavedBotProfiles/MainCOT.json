@@ -195,7 +195,7 @@
   "DotOpeningByClass": {
     "Archer": {
       "Enabled": true,
-      "AttackIntervalMs": 1500,
+      "AttackIntervalMs": 1000,
       "IsValid": true
     }
   },
@@ -212,7 +212,7 @@
       ]
     },
     "Archer": {
-      "Enabled": false,
+      "Enabled": true,
       "Buffs": [
         {
           "Id": "560ca900-aa8e-4de1-8d69-0a109711525d",

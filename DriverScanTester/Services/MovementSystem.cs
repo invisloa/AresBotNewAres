@@ -4948,6 +4948,8 @@ namespace DriverScanTester.Services
             CombatTargetValidation targetValidation = targetId > 0
                 ? ValidateCurrentTarget()
                 : default;
+            if (targetId <= 0)
+                AutoBuffController?.IsCastSelection(_currentMapId, targetId);
             bool confirmedMonsterTarget = targetValidation.IsConfirmedMonster;
             if (_manaRegenActive)
             {
@@ -5248,7 +5250,7 @@ namespace DriverScanTester.Services
                 _isUnstuckRoutineActive,
                 currX,
                 currY,
-                _targetSafety,
+                () => ValidateCurrentTarget(),
                 dotOpeningCapable,
                 _dotOpeningController.IsOpeningActive);
             if (combatAction == CombatAction.Unstuck || combatAction == CombatAction.RepositionAndRetry)
@@ -10644,11 +10646,11 @@ namespace DriverScanTester.Services
         /// other-player marker scan/capture can run while OnlyMove is active.
         /// </summary>
         private CombatTargetValidation ValidateCurrentTarget(bool forcePlayerScan = false)
-            => _targetSafety.Validate(forcePlayerScan, IsOtherPlayerDetectionEnabled);
+            => _targetSafety.Validate(forcePlayerScan, IsOtherPlayerDetectionEnabled,
+                AutoBuffController == null ? null : targetId => AutoBuffController.IsCastSelection(_currentMapId, targetId));
 
         private bool IsCurrentTargetConfirmedMonster()
-            => _targetSafety.IsConfirmedMonster(
-                playerDetectionEnabled: IsOtherPlayerDetectionEnabled);
+            => ValidateCurrentTarget().IsConfirmedMonster;
 
         /// <summary>
         /// Central reaction to a target that is not a confirmed monster (player, NPC,

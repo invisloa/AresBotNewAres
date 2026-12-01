@@ -237,6 +237,18 @@ namespace DriverScanTester.Services
             float currY,
             CombatTargetSafety? targetSafety = null,
             bool dotOpeningCapable = false,
+            bool dotOpeningActive = false) =>
+            EvaluateCombatAction(memoryService, currentMode, isUnstuckActive, currX, currY,
+                targetSafety == null ? null : () => targetSafety.Validate(), dotOpeningCapable, dotOpeningActive);
+
+        internal CombatAction EvaluateCombatAction(
+            GameMemoryService memoryService,
+            BotMode currentMode,
+            bool isUnstuckActive,
+            float currX,
+            float currY,
+            Func<CombatTargetValidation>? validateTarget,
+            bool dotOpeningCapable,
             bool dotOpeningActive = false)
         {
             if (_externallySuspended)
@@ -268,9 +280,16 @@ namespace DriverScanTester.Services
                 // selected with TargetId=718 on 2026-10-29). The independent other-player
                 // marker scan is mandatory, and an unreadable/stale answer means "unknown",
                 // which never authorizes an attack.
-                if (targetSafety != null)
+                if (validateTarget != null)
                 {
-                    CombatTargetValidation validation = targetSafety.Validate();
+                    CombatTargetValidation validation = validateTarget();
+                    if (validation.IsAutoBuffCastSelection)
+                    {
+                        // The client can leave the buff recipient selected until TAB finds
+                        // a monster. Clear attack progress and let ordinary movement continue.
+                        ClearAttackEpisode();
+                        return EvaluateTargetCycle();
+                    }
                     if (!validation.AttackAllowed)
                     {
                         if (validation.Kind == TargetEntityKind.OtherPlayer &&
@@ -499,34 +518,24 @@ namespace DriverScanTester.Services
                 // Skill 3 is held by MovementSystem — skip movement, keep waiting in combat
                 return CombatAction.CombatWait;
             }
-            else
-            {
-                // ── Not attacking — cycle target periodically ──
-                // If a target was being attacked and vanished since the previous
-                // evaluation, report TabAfterKill so MoveAndAttack SOD/SOP mode can
-                // perform its close-camera target check before scanning for loot.
-                bool killedSinceLastEvaluation = _wasAttacking;
-                ClearAttackEpisode();
 
-                // Loot mode (MoveAndAttackAndLoot) with no mob selected: keep cycling
-                // targets on the normal interval. Attacking always has priority — the
-                // loot system runs in a parallel task and cancels itself the moment a
-                // mob gets selected, and the post-combat loot pause in MovementSystem
-                // gives the loot scan its window after a kill. Suppressing TAB here
-                // entirely would leave the bot with no way to ever acquire a target.
-                // A kill must be handled immediately, even when the normal target-cycle
-                // cooldown has not elapsed. Otherwise the kill signal is lost on this
-                // no-target tick and the later TAB cannot run the post-kill close check.
-                if (killedSinceLastEvaluation ||
-                    (DateTime.Now - _lastMoveModeTabTime).TotalSeconds >= MOVE_MODE_TAB_INTERVAL_SECONDS)
-                {
-                    _log("[Combat] TAB target-cycle requested (move mode).");
-                    _lastMoveModeTabTime = DateTime.Now;
-                    return killedSinceLastEvaluation ? CombatAction.TabAfterKill : CombatAction.TabTarget;
-                }
-            }
+            return EvaluateTargetCycle();
+        }
 
-            return CombatAction.None;
+        private CombatAction EvaluateTargetCycle()
+        {
+            bool killedSinceLastEvaluation = _wasAttacking;
+            ClearAttackEpisode();
+
+            // Handle a lost combat target immediately so that the post-kill close check
+            // and loot do not have to wait for the ordinary target-cycle interval.
+            if (!killedSinceLastEvaluation &&
+                (DateTime.Now - _lastMoveModeTabTime).TotalSeconds < MOVE_MODE_TAB_INTERVAL_SECONDS)
+                return CombatAction.None;
+
+            _log("[Combat] TAB target-cycle requested (move mode).");
+            _lastMoveModeTabTime = DateTime.Now;
+            return killedSinceLastEvaluation ? CombatAction.TabAfterKill : CombatAction.TabTarget;
         }
 
         /// <summary>

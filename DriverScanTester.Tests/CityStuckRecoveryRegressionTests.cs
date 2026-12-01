@@ -1293,6 +1293,7 @@ namespace DriverScanTester.Tests
                 var profile = new BotProfile
                 {
                     Name = "shop-closed-no-walk",
+                    SavedProfilePath = Path.ChangeExtension(fullPath, ".profile.json"),
                     // The simulator has no potion counts. A positive White target
                     // exercises the outcome after the in-shop retry budget is spent.
                     HpBuyTarget = 0,
@@ -1316,10 +1317,19 @@ namespace DriverScanTester.Tests
                     RepotPaths = new List<BotRouteStep> { new() { PathFile = pathFile } }
                 };
                 profile.FlowSteps = new List<BotFlowStep> { repotStep };
+                var buffSettings = profile.GetOrCreateAutoBuffSettings(PlayerClass.Archer);
+                buffSettings.Enabled = true;
+                buffSettings.Buffs.Add(new AutoBuffEntry { Name = "ms", VirtualKey = '5' });
+                var autoBuff = Assert.IsType<AutoBuffController>(AutoBuffController.Create(profile, lines.Add));
+                var buff = Assert.Single(autoBuff.GetBuffs(PlayerClass.Archer));
+                buff.LearningAttempted = true;
+                typeof(BotWorkflowCoordinator).GetField("_autoBuffController", PrivateInstance)!
+                    .SetValue(coordinator, autoBuff);
 
                 // 1st run: the walk completes, then the shop window closes mid sequence.
                 Assert.False(await RunRepotStepAsync(coordinator, repotStep));
                 Assert.Equal(1, repotSystem.Calls);
+                Assert.True(buff.LearningAttempted);
                 int routeRuns = lines.Count(line => line.Contains("[Coordinator] Repot path — loading path"));
                 Assert.Equal(1, routeRuns);
                 Assert.DoesNotContain(lines, line => line.Contains("still at the repot point"));
@@ -1330,6 +1340,7 @@ namespace DriverScanTester.Tests
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 Assert.Equal(whiteTarget == 0, await RunRepotStepAsync(coordinator, repotStep, timeout.Token));
                 Assert.Equal(2, repotSystem.Calls);
+                Assert.Equal(whiteTarget > 0, buff.LearningAttempted);
                 Assert.Contains(lines, line => line.Contains("still at the repot point") && line.Contains("skipping repot path"));
                 Assert.Equal(routeRuns, lines.Count(line => line.Contains("[Coordinator] Repot path — loading path")));
                 Assert.Contains(lines, line => line.Contains("[Repot] Repot completed."));

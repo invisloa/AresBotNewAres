@@ -240,15 +240,14 @@ namespace DriverScanTester
             public static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(5);
             public static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(30);
             public static readonly TimeSpan SpeedPotionSettle = TimeSpan.FromMilliseconds(2000);
+            public static readonly TimeSpan LogoutConfirmation = TimeSpan.FromSeconds(5);
 
             public const int StopMovementSettleMs = 200;
-            public const int InitialTapCount = 3;
-            public const int InitialTapIntervalMs = 100;
-            public const int FallbackTapCount = 5;
-            public const int FallbackTapIntervalMs = 50;
-            public const int CastSettleMs = 2000;
-            public const int LearningConfirmationMs = 100;
+            public const int TapCount = 3;
+            public const int TapIntervalMs = 100;
+            public const int CastSettleMs = 5000;
             public const int InterruptionCheckMs = 100;
+            public const byte CastAction = 138;
         }
 
         // ════════════════════════════════════════════════════════════════
