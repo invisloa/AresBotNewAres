@@ -12,14 +12,11 @@ namespace DriverScanTester.Services
 
     internal sealed class DotOpeningController(Action<string> log)
     {
-        internal const int CastStallTimeoutMs = 3000;
-
-        private DateTime? _lastCastProgressAt;
         private DateTime? _timedHoldStartedAt;
         private TimeSpan _remaining;
         private bool _castConfirmed;
         private short? _lastMana;
-        private (float X, float Y)? _movementAnchor;
+        private bool _isHoldingSkillFour;
 
         public DotOpeningPhase Phase { get; private set; }
         public int ActiveTargetId { get; private set; }
@@ -27,7 +24,7 @@ namespace DriverScanTester.Services
         public bool IsOpeningActive => Phase == DotOpeningPhase.OpeningWithSkill4;
         public bool IsMainAttackActive => Phase == DotOpeningPhase.MainAttackWithSkill3;
         public bool OwnsAttackSequence => Phase != DotOpeningPhase.Inactive;
-        public bool IsWaitingForManaDrop => !_castConfirmed && _lastCastProgressAt.HasValue;
+        public bool IsWaitingForManaDrop => !_castConfirmed && _isHoldingSkillFour;
 
         public void BeginEncounter(int targetId, PlayerClass playerClass, int durationMs)
         {
@@ -45,50 +42,29 @@ namespace DriverScanTester.Services
                 log($"[DoT] New target={targetId}, starting opening sequence");
         }
 
-        public void StartHold(DateTime now, short? manaBeforeKeyDown, (float X, float Y)? position)
+        public void StartHold(DateTime now, short? manaBeforeKeyDown)
         {
-            _lastCastProgressAt = now;
+            _isHoldingSkillFour = true;
             _lastMana = manaBeforeKeyDown;
-            _movementAnchor = position;
             _timedHoldStartedAt = _castConfirmed ? now : null;
         }
 
-        public void ObserveCastProgress(DateTime now, short? sampledMana, (float X, float Y)? position = null)
+        public void ObserveMana(DateTime now, short? sampledMana)
         {
-            if (!IsWaitingForManaDrop)
+            if (!IsWaitingForManaDrop || sampledMana is not short mana)
                 return;
 
-            if (sampledMana is short mana)
+            if (_lastMana is short previous && mana < previous)
             {
-                if (_lastMana is short previous && mana < previous)
-                {
-                    _castConfirmed = true;
-                    _timedHoldStartedAt = now;
-                    log($"[DoT] Target={ActiveTargetId}, mana dropped {previous} -> {mana}; holding skill 4 for {_remaining.TotalMilliseconds:F0} ms");
-                    return;
-                }
-
-                // Compare with the last valid sample so regeneration before the cast
-                // cannot hide a subsequent drop that stays above the initial mana.
-                _lastMana = mana;
-            }
-
-            if (position is not { } current)
+                _castConfirmed = true;
+                _timedHoldStartedAt = now;
+                log($"[DoT] Target={ActiveTargetId}, mana dropped {previous} -> {mana}; holding skill 4 for {_remaining.TotalMilliseconds:F0} ms");
                 return;
-
-            if (_movementAnchor is { } anchor &&
-                GeometryUtils.Distance(current.X, current.Y, anchor.X, anchor.Y) >=
-                BotConstants.Combat.CombatManaStuckMoveProgressUnits)
-            {
-                _lastCastProgressAt = now;
-                _movementAnchor = current;
             }
-            _movementAnchor ??= current;
+
+            // Use the previous valid sample so regeneration does not hide a later drop.
+            _lastMana = mana;
         }
-
-        public bool CastStalled(DateTime now) =>
-            !_castConfirmed && _lastCastProgressAt is DateTime lastProgress &&
-            now - lastProgress >= TimeSpan.FromMilliseconds(CastStallTimeoutMs);
 
         public bool CanSwitchToMainAttack(DateTime now) =>
             _remaining <= TimeSpan.Zero ||
@@ -125,10 +101,9 @@ namespace DriverScanTester.Services
 
         private void ResetHold()
         {
-            _lastCastProgressAt = null;
+            _isHoldingSkillFour = false;
             _timedHoldStartedAt = null;
             _lastMana = null;
-            _movementAnchor = null;
         }
     }
 }

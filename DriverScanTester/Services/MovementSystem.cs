@@ -5499,21 +5499,8 @@ namespace DriverScanTester.Services
                     return;
 
                 case CombatAction.Unstuck:
-                    // The selected mob is unreachable/not dying (combat watchdog fired).
-                    // Perform the STANDARD unstuck action so the player really walks away
-                    // from the stuck spot. Combat is suppressed while the recovery is
-                    // active (_isUnstuckRoutineActive), so TAB/attack cannot interrupt it.
-                    BlockDotOpeningForRecovery("combat unstuck recovery");
-                    StartCombatUnstuck(currX, currY);
-                    return;
-
                 case CombatAction.RepositionAndRetry:
-                    // The attack animation plays but mana is not consumed (attack not
-                    // connecting — phantom/unreachable target, mob HP never drops).
-                    // Walk toward the next waypoint for a short time, then TAB and
-                    // attack the (re-selected) target again.
-                    BlockDotOpeningForRecovery("attack reposition recovery");
-                    await RepositionAndRetryAttack(currX, currY, token);
+                    await RunCombatRecoveryAsync(combatAction, currX, currY, token);
                     return;
 
                 case CombatAction.TargetRejected:
@@ -9192,6 +9179,19 @@ namespace DriverScanTester.Services
             ResumePostKillLootAfterEmptyCombatRetry(token);
         }
 
+        private async Task RunCombatRecoveryAsync(CombatAction action, float currX, float currY, CancellationToken token)
+        {
+            if (action == CombatAction.Unstuck)
+            {
+                BlockDotOpeningForRecovery("combat unstuck recovery");
+                StartCombatUnstuck(currX, currY);
+                return;
+            }
+
+            BlockDotOpeningForRecovery("attack reposition recovery");
+            await RepositionAndRetryAttack(currX, currY, token);
+        }
+
         private void ResumePostKillLootAfterEmptyCombatRetry(CancellationToken token)
         {
             if (!_postKillNormalLootWithheld || token.IsCancellationRequested ||
@@ -10069,7 +10069,7 @@ namespace DriverScanTester.Services
                 ReleaseSkillThree();
                 if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
                     return true;
-                DriveDotOpening(currentMode, token);
+                await DriveDotOpeningAsync(currentMode, token);
                 return true;
             }
 
@@ -10104,7 +10104,7 @@ namespace DriverScanTester.Services
                 resolvedClass,
                 resolvedSettings.AttackDurationMs);
 
-            DriveDotOpening(currentMode, token);
+            await DriveDotOpeningAsync(currentMode, token);
             return true;
         }
 
@@ -10195,7 +10195,7 @@ namespace DriverScanTester.Services
 
                 if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
                     return true;
-                DriveDotOpening(currentMode, token);
+                await DriveDotOpeningAsync(currentMode, token);
                 return true;
             }
 
@@ -10254,11 +10254,11 @@ namespace DriverScanTester.Services
                 resolvedClass,
                 resolvedSettings.AttackDurationMs);
 
-            DriveDotOpening(currentMode, token);
+            await DriveDotOpeningAsync(currentMode, token);
             return true;
         }
 
-        private void DriveDotOpening(BotMode currentMode, CancellationToken token)
+        private async Task DriveDotOpeningAsync(BotMode currentMode, CancellationToken token)
         {
             if (!_dotOpeningController.IsOpeningActive)
                 return;
@@ -10332,6 +10332,8 @@ namespace DriverScanTester.Services
                 return;
             }
 
+            CombatAction recoveryAction = CombatAction.None;
+            (float X, float Y)? position = null;
             lock (_inputLock)
             {
                 if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0 ||
@@ -10343,37 +10345,35 @@ namespace DriverScanTester.Services
                 }
 
                 DateTime now = DotOpeningNowProvider();
-                if (_isSkillFourHeld && _dotOpeningController.IsWaitingForManaDrop)
+                if (_isSkillFourHeld)
                 {
                     short? mana = _memoryService.TryGetMana(out short value) ? value : null;
-                    _dotOpeningController.ObserveCastProgress(now, mana, ReadDotOpeningPosition());
+                    _dotOpeningController.ObserveMana(now, mana);
+                    position = ReadDotOpeningPosition();
+                    recoveryAction = _combatHandler.CheckAttackProgress(mana, position,
+                        _memoryService.GetCurrentAction(), now.ToLocalTime(), dotOpening: true);
                 }
 
-                if (_dotOpeningController.CanSwitchToMainAttack(now))
+                if (recoveryAction == CombatAction.None && _dotOpeningController.CanSwitchToMainAttack(now))
                 {
                     ReleaseSkillFour();
                     _dotOpeningController.CompleteOpening();
                     _resumeCombatSkillAfterGrouping = false;
                     HoldSkillThreeForTarget(targetId);
                 }
-                else if (_dotOpeningController.CastStalled(now))
-                {
-                    string timeoutReason = $"no skill 4 mana drop or movement progress for {DotOpeningController.CastStallTimeoutMs} ms";
-                    CancelDotOpeningForRemainderOfEncounter(timeoutReason);
-                    LogDotOpeningFallback(targetId, timeoutReason);
-                    HoldSkillThreeForTarget(targetId);
-                }
                 else if (!_isSkillFourHeld)
                 {
                     ReleaseSkillThree();
-                    var position = ReadDotOpeningPosition();
+                    position = ReadDotOpeningPosition();
                     short? manaBeforePress = _memoryService.TryGetMana(out short mana) ? mana : null;
                     _log("[Key] 4 down (DoT opening)");
                     _isSkillFourHeld = true;
                     try
                     {
                         SendSkillFourKeyEvent(keyUp: false);
-                        _dotOpeningController.StartHold(DotOpeningNowProvider(), manaBeforePress, position);
+                        DateTime pressedAt = DotOpeningNowProvider();
+                        _dotOpeningController.StartHold(pressedAt, manaBeforePress);
+                        _combatHandler.NotifyDotAttackInputPressed(manaBeforePress, position, pressedAt.ToLocalTime());
                     }
                     catch
                     {
@@ -10381,6 +10381,12 @@ namespace DriverScanTester.Services
                         throw;
                     }
                 }
+            }
+
+            if (recoveryAction != CombatAction.None && position is { } recoveryPosition)
+            {
+                _log($"[Tick {_tickCount}] Combat: {recoveryAction} (DoT opening)");
+                await RunCombatRecoveryAsync(recoveryAction, recoveryPosition.X, recoveryPosition.Y, token);
             }
         }
 
@@ -10445,6 +10451,7 @@ namespace DriverScanTester.Services
                 }
                 _isSkillFourHeld = false;
                 _dotOpeningController.Suspend(DotOpeningNowProvider());
+                _combatHandler.ResetAttackProgress();
             }
         }
 
