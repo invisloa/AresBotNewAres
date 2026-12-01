@@ -7,13 +7,24 @@ namespace DriverScanTester.Services
     /// <summary>
     /// Central pause switch for every bot loop. Pause never cancels anything — it only
     /// suspends the update loops in place, so Resume continues exactly where the bot
-    /// was paused (same flow step, same waypoint, same retry counters). Backed by a
-    /// simple volatile flag polled by the loops; no thread blocking, so the UI stays
-    /// responsive while paused.
+    /// was paused (same flow step, same waypoint, same retry counters).
     /// </summary>
     public sealed class BotPauseController
     {
+        private readonly object _timingGate = new();
+        private readonly TimeProvider _timeProvider;
+        private readonly long _startedAt;
         private volatile bool _isPaused;
+        private long _pausedAt;
+        private TimeSpan _pausedDuration;
+
+        public BotPauseController() : this(TimeProvider.System) { }
+
+        internal BotPauseController(TimeProvider timeProvider)
+        {
+            _timeProvider = timeProvider;
+            _startedAt = timeProvider.GetTimestamp();
+        }
 
         /// <summary>True while the bot is paused.</summary>
         public bool IsPaused => _isPaused;
@@ -24,17 +35,32 @@ namespace DriverScanTester.Services
         /// <summary>Freeze all bot loops at their next pause checkpoint.</summary>
         public void Pause()
         {
-            if (_isPaused) return;
-            _isPaused = true;
+            lock (_timingGate)
+            {
+                if (_isPaused) return;
+                _pausedAt = _timeProvider.GetTimestamp();
+                _isPaused = true;
+            }
             PauseChanged?.Invoke(true);
         }
 
         /// <summary>Resume all bot loops where they were paused.</summary>
         public void Resume()
         {
-            if (!_isPaused) return;
-            _isPaused = false;
+            lock (_timingGate)
+            {
+                if (!_isPaused) return;
+                _pausedDuration += _timeProvider.GetElapsedTime(_pausedAt);
+                _isPaused = false;
+            }
             PauseChanged?.Invoke(false);
+        }
+
+        /// <summary>Returns elapsed running time, or null while the bot is paused.</summary>
+        internal TimeSpan? GetActiveElapsedTime()
+        {
+            lock (_timingGate)
+                return _isPaused ? null : _timeProvider.GetElapsedTime(_startedAt) - _pausedDuration;
         }
 
         /// <summary>

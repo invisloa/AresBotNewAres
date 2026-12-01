@@ -272,6 +272,7 @@ namespace DriverScanTester.Services
         private bool _mobGroupingDisposed;
 
         public WaypointRecoveryExecutor? WaypointRecoveryExecutor { get; set; }
+        internal BotPauseController? PauseController { get; init; }
         /// <summary>Set by the host so grouping cannot start while its shared pause switch is active.</summary>
         public Func<bool>? MobGroupingPausePredicate { get; set; }
 
@@ -1662,7 +1663,7 @@ namespace DriverScanTester.Services
         private readonly StuckDetector _stuckDetector;
         private readonly GameConnectionWatchdog _connectionWatchdog = new();
         private bool _gameUnresponsiveDetected;
-        private DateTime _positionReadFailureSince = DateTime.MinValue;
+        private TimeSpan? _positionReadFailureSince;
 
         /// <summary>Called once when active movement makes no position progress for the connection watchdog timeout.</summary>
         public Action<string>? OnGameUnresponsiveDetected { get; set; }
@@ -4874,28 +4875,34 @@ namespace DriverScanTester.Services
                 return;
 
             var (currX, currY, success) = _memoryService.GetPlayerPosition();
+            TimeSpan? connectionTime = PauseController is { } pauseController
+                ? pauseController.GetActiveElapsedTime()
+                : TimeSpan.FromMilliseconds(Environment.TickCount64);
+            if (connectionTime is not { } activeTime)
+                return;
+
             if (!success)
             {
                 _connectionWatchdog.Reset();
-                if (_positionReadFailureSince == DateTime.MinValue)
+                if (_positionReadFailureSince is not { } readFailureStartedAt)
                 {
-                    _positionReadFailureSince = DateTime.UtcNow;
+                    _positionReadFailureSince = activeTime;
                     _log($"[Tick {_tickCount}] [Pos] Read failed; starting connection-safety timeout.");
                 }
-                else if ((DateTime.UtcNow - _positionReadFailureSince).TotalMilliseconds >=
+                else if ((activeTime - readFailureStartedAt).TotalMilliseconds >=
                          BotConstants.Connection.PositionReadFailureTimeoutMs)
                 {
                     StopForUnresponsiveGame($"Player position memory reads have failed for {BotConstants.Connection.PositionReadFailureTimeoutMs / 1000.0:F0} seconds; the game may be disconnected or no longer in a playable state.");
                 }
                 return;
             }
-            _positionReadFailureSince = DateTime.MinValue;
+            _positionReadFailureSince = null;
 
             // If movement/recovery input has been active but the server-side position
             // has not changed for a sustained period, the client may be disconnected.
             // Stop before running another combat, loot, or recovery action.
             bool movementExpected = _isMovingForward || _isUnstuckRoutineActive || _reverseDiagonalRecovery.IsActive;
-            if (_connectionWatchdog.Observe(movementExpected, currX, currY, DateTime.UtcNow))
+            if (_connectionWatchdog.Observe(movementExpected, currX, currY, activeTime))
             {
                 string reason = $"Player position did not advance for {BotConstants.Connection.NoMovementTimeoutMs / 1000.0:F0} seconds while movement was being requested; the game may be disconnected or unresponsive.";
                 StopForUnresponsiveGame(reason);

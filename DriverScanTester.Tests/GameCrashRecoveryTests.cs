@@ -44,7 +44,7 @@ namespace DriverScanTester.Tests
             public Func<int, GameClientStartupResult>? Launch;
             public Func<AresProcessIdentity, CancellationToken, Task<bool>>? Attach;
             public Func<int, int, bool>? MapReady;
-            public Func<bool>? StartProfile;
+            public Func<ProfileStartupOutcome>? StartProfile;
             public Action<string>? OnLog;
             public LoginCharacter? StartupLoginCharacter;
             public BotProfile? TeleportProfile;
@@ -122,7 +122,7 @@ namespace DriverScanTester.Tests
                         StartedProfile = profile;
                         Events.Enqueue("start-profile");
                         ++ProfileStarts;
-                        return Task.FromResult(StartProfile?.Invoke() ?? true);
+                        return Task.FromResult(StartProfile?.Invoke() ?? ProfileStartupOutcome.Started);
                     },
                     releaseAttachmentAsync: _ =>
                     {
@@ -174,6 +174,18 @@ namespace DriverScanTester.Tests
         {
             using var timeout = new CancellationTokenSource(TestTimeout);
             return await service.StartAutomaticallyAsync(profile, LoginCharacter.Mage, timeout.Token);
+        }
+
+        [Fact]
+        public void RecoveryUsesTheActiveProfileWithoutLoadingTheDefaultProfile()
+        {
+            var vm = new MainViewModel(startHotkeyListener: false);
+            BotProfile activeProfile = Profile("4KharonWolvesRight");
+
+            var resolved = MainViewModelTestHarness.InvokePrivate(vm, "ResolveCrashRecoveryProfile", activeProfile);
+
+            Assert.Same(activeProfile, resolved);
+            Assert.Null(MainViewModelTestHarness.GetFieldOrNull<BotProfileLoader>(vm, "_profileLoader"));
         }
 
         [Fact]
@@ -417,12 +429,29 @@ namespace DriverScanTester.Tests
         public async Task RecoverableWorkflowStartupFailureTriggersCleanupAndAnotherCycle()
         {
             var rig = new Rig();
-            rig.StartProfile = () => rig.ProfileStarts > 1;
+            rig.StartProfile = () => rig.ProfileStarts > 1
+                ? ProfileStartupOutcome.Started
+                : ProfileStartupOutcome.RetryableFailure;
 
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
             Assert.Equal(2, rig.Launches);
             Assert.Equal(2, rig.ProfileStarts);
             Assert.Contains("kill:456", rig.Events);
+        }
+
+        [Fact]
+        public async Task RejectedRecoveryProfileLeavesReplacementClientOpenAndAttached()
+        {
+            var rig = new Rig { StartProfile = () => ProfileStartupOutcome.Rejected };
+            var oldClient = rig.AddProcess(123);
+
+            Assert.Equal(GameCrashRecoveryOutcome.ProfileStartupRejected, await RecoverAsync(rig.CreateService(), oldClient));
+
+            Assert.Equal(new[] { "kill:123" }, rig.Events.Where(e => e.StartsWith("kill:")));
+            Assert.Equal(1, rig.Launches);
+            Assert.Equal(1, rig.ProfileStarts);
+            Assert.True(rig.HandlesOpen);
+            Assert.Contains(456, rig.RunningProcesses.Keys);
         }
 
         [Fact]
@@ -502,6 +531,27 @@ namespace DriverScanTester.Tests
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), selected));
             Assert.Same(selected, rig.StartedProfile);
             Assert.Equal(new[] { "attach:123", "map", "start-profile" }, rig.Actions);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RejectedAutomaticProfileLeavesExistingClientOpenAndAttached(bool retryPreflight)
+        {
+            var rig = new Rig { StartProfile = () => ProfileStartupOutcome.Rejected };
+            rig.AddProcess(123);
+            if (retryPreflight)
+            {
+                rig.Enumerate = () => rig.ProcessChecks == 1
+                    ? throw new UnauthorizedAccessException("access denied")
+                    : rig.RunningProcesses.Keys.ToArray();
+            }
+
+            Assert.Equal(GameCrashRecoveryOutcome.ProfileStartupRejected, await StartAsync(rig.CreateService(), Profile("Selected")));
+
+            Assert.Equal(new[] { "attach:123", "map", "start-profile" }, rig.Actions);
+            Assert.True(rig.HandlesOpen);
+            Assert.Contains(123, rig.RunningProcesses.Keys);
         }
 
         [Fact]

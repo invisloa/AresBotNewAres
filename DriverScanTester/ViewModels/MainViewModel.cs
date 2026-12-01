@@ -778,6 +778,7 @@ namespace DriverScanTester.ViewModels
                 waypointRecoveryExecutor: waypointRecoveryExecutor,
                 wKeyCameraController: _wKeyCameraController)
             {
+                PauseController = PauseController,
                 MobGroupingPausePredicate = () => PauseController.IsPaused,
                 OnGameUnresponsiveDetected = reason => HandleGameConnectionFailure(reason, movementDerived: true),
                 // "Run This Path" is a standalone run: the path's own waypoints carry the
@@ -3610,7 +3611,7 @@ namespace DriverScanTester.ViewModels
         public void StartWorkflow(BotProfile profile) =>
             StartWorkflowCore(profile, fromCrashRecovery: false);
 
-        private void StartWorkflowCore(
+        private (BotWorkflowCoordinator Coordinator, Task Workflow)? StartWorkflowCore(
             BotProfile profile, bool fromCrashRecovery,
             CancellationToken startupToken = default, Action? onStarted = null)
         {
@@ -3624,20 +3625,20 @@ namespace DriverScanTester.ViewModels
                 if (automaticOperationActive)
                 {
                     AppendBotLog("[Startup] Automatic game operation is stopping. Wait for attachment cleanup before starting manually.");
-                    return;
+                    return null;
                 }
             }
 
             startupToken.ThrowIfCancellationRequested();
 
-            if (!_isAttached) { AppendLog("Attach first."); return; }
-            if (_workflowCoordinator?.IsRunning == true) { AppendLog("Workflow already running."); return; }
+            if (!_isAttached) { AppendLog("Attach first."); return null; }
+            if (_workflowCoordinator?.IsRunning == true) { AppendLog("Workflow already running."); return null; }
             if (BlockNormalActionForMovementDiagnostic("Start Workflow"))
-                return;
+                return null;
             // Fast-fail before touching window focus; the startup gate re-checks this
             // atomically before the camera session is registered.
             if (!TryEnsureNoActiveCameraRuntime("Start Workflow"))
-                return;
+                return null;
 
             FocusGameWindow();
 
@@ -3653,7 +3654,7 @@ namespace DriverScanTester.ViewModels
             lock (_cameraRuntimeStartupGate)
             {
                 if (!TryEnsureNoActiveCameraRuntime("Start Workflow"))
-                    return;
+                    return null;
 
                 baseAddr = FindModuleInScanner("Ares.exe", false);
                 if (baseAddr == 0)
@@ -3664,14 +3665,14 @@ namespace DriverScanTester.ViewModels
                 if (baseAddr == 0)
                 {
                     AppendLog("Failed to resolve module base for GameMemoryService.");
-                    return;
+                    return null;
                 }
 
                 memoryService = new GameMemoryService(_attachedPid, DriverRead, DriverWrite, baseAddr, GetPointerSize(), AppendBotLog);
                 if (WKeyCameraController.HasActiveSession(_attachedPid, baseAddr))
                 {
                     AppendBotLog("[Coordinator] Start Workflow rejected: another camera session is still active. Retry after its cleanup finishes.");
-                    return;
+                    return null;
                 }
                 try
                 {
@@ -3680,7 +3681,7 @@ namespace DriverScanTester.ViewModels
                 catch (InvalidOperationException ex)
                 {
                     AppendBotLog($"[Coordinator] Start Workflow rejected: {ex.Message}");
-                    return;
+                    return null;
                 }
             }
             // Money ("segel") zero point: the first profile of the session fixes the
@@ -3809,6 +3810,7 @@ namespace DriverScanTester.ViewModels
             OnPropertyChanged(nameof(IsWorkflowRunning));
             OnPropertyChanged(nameof(WorkflowPhaseText));
             OnPropertyChanged(nameof(WorkflowCycleCount));
+            return (coordinator, workflow);
         }
 
         public void StopWorkflow()
@@ -4062,7 +4064,7 @@ namespace DriverScanTester.ViewModels
         /// <summary>
         /// Latches a suspected game crash/disconnect, stops every bot task and starts the
         /// automatic recovery (kill the old client if needed → wait for internet →
-        /// relaunch/login → teleport to city → start the main COT profile).
+        /// relaunch/login → teleport to city → restart the active profile).
         ///
         /// A CONFIRMED character death is NOT a connection failure and never reaches this method:
         /// the workflow coordinator owns death recovery (wait → town teleport → profile restart).
@@ -4078,10 +4080,10 @@ namespace DriverScanTester.ViewModels
                 return false;
             }
 
-            // Capture the profile BEFORE stopping the workflow: the recovery restarts
-            // the main COT profile (falling back to this active profile when MainCOT
-            // cannot be loaded).
-            BotProfile? activeProfile = _workflowCoordinator?.ActiveProfile;
+            // Capture the active profile before stopping the workflow.
+            BotProfile? activeProfile = _workflowCoordinator is { IsRunning: true } coordinator
+                ? coordinator.ActiveProfile
+                : null;
 
             return StartGameCrashRecovery(activeProfile, reason);
         }
@@ -4274,6 +4276,9 @@ namespace DriverScanTester.ViewModels
                 reason += $" {ex.Message}";
             }
 
+            if (coordinator.StartupEntryRejected)
+                return;
+
             try
             {
                 await RunOnUiThreadAsync(() =>
@@ -4293,27 +4298,24 @@ namespace DriverScanTester.ViewModels
 
         private BotProfile? ResolveCrashRecoveryProfile(BotProfile? activeProfile)
         {
-            BotProfile? mainCot = LoadProfile(BotConstants.Connection.RecoveryMainProfileName);
-            if (mainCot != null)
-            {
-                AppendBotLog(
-                    $"[GameRecovery] Main profile resolved: '{mainCot.Name}' " +
-                    $"(configured recovery profile '{BotConstants.Connection.RecoveryMainProfileName}').");
-                return mainCot;
-            }
-
             if (activeProfile != null)
             {
-                AppendBotLog(
-                    $"[GameRecovery] The configured recovery profile '{BotConstants.Connection.RecoveryMainProfileName}' could not be loaded; " +
-                    $"falling back to the previously active profile '{activeProfile.Name}'.");
+                AppendBotLog($"[GameRecovery] Restarting the previously active profile '{activeProfile.Name}'.");
                 return activeProfile;
             }
 
-            AppendBotLog(
-                $"[GameRecovery] No recovery profile is available: '{BotConstants.Connection.RecoveryMainProfileName}' could not be loaded " +
-                "and no workflow profile was active.");
-            return null;
+            string fallbackName = BotConstants.Connection.RecoveryMainProfileName;
+            BotProfile? fallbackProfile = LoadProfile(fallbackName);
+            if (fallbackProfile != null)
+            {
+                AppendBotLog($"[GameRecovery] No workflow profile was active. Using the default recovery profile '{fallbackProfile.Name}'.");
+            }
+            else
+            {
+                AppendBotLog($"[GameRecovery] No workflow profile was active and the default recovery profile '{fallbackName}' could not be loaded.");
+            }
+
+            return fallbackProfile;
         }
 
         /// <summary>Runs an action on the WPF UI thread (the VM mutates UI-bound state).</summary>
@@ -4584,53 +4586,60 @@ namespace DriverScanTester.ViewModels
         }
 
         /// <summary>Starts the resolved main profile once the world/town is ready.</summary>
-        private async Task<bool> StartMainProfileForRecoveryAsync(
+        private async Task<ProfileStartupOutcome> StartMainProfileForRecoveryAsync(
             BotProfile profile,
             CancellationToken token)
         {
             if (!_isAttached || _attachedGameClient is not { } client)
             {
                 AppendBotLog("[GameRecovery] Workflow startup could not begin. The client attachment was lost.");
-                return false;
+                return ProfileStartupOutcome.RetryableFailure;
             }
 
             var (focused, reason) = await FocusGameForRecoveryAsync(client, token);
             if (focused is not { } target)
             {
                 AppendBotLog($"[GameRecovery] Workflow startup could not focus Ares. {reason}");
-                return false;
+                return ProfileStartupOutcome.RetryableFailure;
             }
 
             var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            Task? workflow = await RunOnUiThreadAsync(() =>
+            var noWorkflow = Task.FromResult<(BotWorkflowCoordinator Coordinator, Task Workflow)?>(null);
+            var startup = await RunOnUiThreadAsync(() =>
             {
                 token.ThrowIfCancellationRequested();
                 if (!_isAttached || _attachedGameClient != client)
                 {
                     AppendBotLog("[GameRecovery] Workflow startup could not begin. The client attachment was lost.");
-                    return Task.FromResult<Task?>(null);
+                    return noWorkflow;
                 }
                 if (HasActiveBotOperations())
                 {
                     AppendBotLog("[GameRecovery] Workflow startup could not begin. Previous bot operations are still active.");
-                    return Task.FromResult<Task?>(null);
+                    return noWorkflow;
                 }
                 if (!AresLauncherWindowService.IsInputWindowForeground(target))
                 {
                     AppendBotLog("[GameRecovery] Ares lost focus before the workflow could start.");
-                    return Task.FromResult<Task?>(null);
+                    return noWorkflow;
                 }
 
-                StartWorkflowCore(profile, fromCrashRecovery: true, token, () => started.TrySetResult());
-                return Task.FromResult(_workflowTask);
+                return Task.FromResult(StartWorkflowCore(profile, fromCrashRecovery: true, token, () => started.TrySetResult()));
             });
-            if (workflow == null)
-                return false;
+            if (startup is not { } run)
+                return ProfileStartupOutcome.RetryableFailure;
 
+            var (coordinator, workflow) = run;
             await Task.WhenAny(started.Task, workflow).WaitAsync(token);
             if (workflow.IsCompleted)
+            {
+                if (coordinator.StartupEntryRejected)
+                    return ProfileStartupOutcome.Rejected;
                 await workflow;
-            return started.Task.IsCompletedSuccessfully && !workflow.IsCompleted;
+            }
+            return started.Task.IsCompletedSuccessfully && !workflow.IsCompleted
+                ? ProfileStartupOutcome.Started
+                : ProfileStartupOutcome.RetryableFailure;
         }
 
         /// <summary>Creates a read-only memory service for the recovery readiness checks.</summary>
@@ -5343,6 +5352,7 @@ namespace DriverScanTester.ViewModels
                             memoryService, AppendBotLog, tx, ty, SelectedPrecision, null, SelectedBotMode,
                             wKeyCameraController: _wKeyCameraController)
                         {
+                            PauseController = PauseController,
                             MobGroupingPausePredicate = () => PauseController.IsPaused,
                             OnGameUnresponsiveDetected = reason => HandleGameConnectionFailure(reason, movementDerived: true)
                         };

@@ -12,7 +12,7 @@ namespace DriverScanTester.Services
         private readonly int _timeoutMs;
         private readonly float _minimumProgress;
         private (float X, float Y)? _lastProgressPosition;
-        private DateTime _lastProgressAt;
+        private TimeSpan _lastProgressAt;
         private bool _failureReported;
 
         public GameConnectionWatchdog(
@@ -32,7 +32,10 @@ namespace DriverScanTester.Services
         /// Observe one game position. Returns true once when movement was expected but
         /// no meaningful position change occurred for the configured timeout.
         /// </summary>
-        public bool Observe(bool movementExpected, float x, float y, DateTime now)
+        public bool Observe(bool movementExpected, float x, float y, DateTime now) =>
+            Observe(movementExpected, x, y, TimeSpan.FromTicks(now.Ticks));
+
+        internal bool Observe(bool movementExpected, float x, float y, TimeSpan activeTime)
         {
             if (_failureReported)
                 return false;
@@ -46,7 +49,7 @@ namespace DriverScanTester.Services
             if (!_lastProgressPosition.HasValue)
             {
                 _lastProgressPosition = (x, y);
-                _lastProgressAt = now;
+                _lastProgressAt = activeTime;
                 return false;
             }
 
@@ -56,11 +59,11 @@ namespace DriverScanTester.Services
             if (MathF.Sqrt(dx * dx + dy * dy) >= _minimumProgress)
             {
                 _lastProgressPosition = (x, y);
-                _lastProgressAt = now;
+                _lastProgressAt = activeTime;
                 return false;
             }
 
-            if ((now - _lastProgressAt).TotalMilliseconds < _timeoutMs)
+            if ((activeTime - _lastProgressAt).TotalMilliseconds < _timeoutMs)
                 return false;
 
             _failureReported = true;
@@ -77,7 +80,7 @@ namespace DriverScanTester.Services
         private void ResetTracking()
         {
             _lastProgressPosition = null;
-            _lastProgressAt = DateTime.MinValue;
+            _lastProgressAt = TimeSpan.Zero;
         }
     }
 }

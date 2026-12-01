@@ -119,6 +119,8 @@ namespace DriverScanTester.Services
         /// </summary>
         public string StartupSelectionText { get; private set; } = "";
 
+        internal bool StartupEntryRejected { get; private set; }
+
         /// <summary>
         /// The one flow step / route selected by the map-based startup detection.
         /// </summary>
@@ -540,6 +542,7 @@ namespace DriverScanTester.Services
                 token.ThrowIfCancellationRequested();
                 ResetWorkflowExecution();
                 StartupSelectionText = "";
+                StartupEntryRejected = false;
                 _positionSync.Reset();
                 ResetDeathRecoveryState(createNewCancellationSource: true);
 
@@ -566,8 +569,9 @@ namespace DriverScanTester.Services
                 StartupEntryOutcome startupEntry = await ApplyStartupSelectionAsync(token);
                 if (startupEntry != StartupEntryOutcome.Selected)
                 {
-                    if (!token.IsCancellationRequested)
+                    if (!token.IsCancellationRequested && !_stopRequested)
                     {
+                        StartupEntryRejected = true;
                         _log("[Startup] The bot will not start: the startup action selection did not resolve a safe entry.");
                         CurrentPhase = BotPhase.Failed;
                     }

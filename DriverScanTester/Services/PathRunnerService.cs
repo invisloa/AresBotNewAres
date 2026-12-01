@@ -181,6 +181,7 @@ namespace DriverScanTester.Services
                 {
                     InternalRepotEnabled = false, // External coordinator handles repot
                     WaypointRecoveryExecutor = WaypointRecoveryExecutor,
+                    PauseController = PauseController,
                     MobGroupingPausePredicate = () => PauseController?.IsPaused == true,
                     OnGameUnresponsiveDetected = reason => OnGameUnresponsiveDetected?.Invoke(reason),
                     // Route map invariant: a route with an expected map must never keep

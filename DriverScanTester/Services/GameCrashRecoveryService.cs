@@ -11,7 +11,15 @@ namespace DriverScanTester.Services
     {
         Completed,
         ConfigurationError,
+        ProfileStartupRejected,
         Cancelled
+    }
+
+    internal enum ProfileStartupOutcome
+    {
+        Started,
+        RetryableFailure,
+        Rejected
     }
 
     /// <summary>
@@ -25,7 +33,7 @@ namespace DriverScanTester.Services
     ///   4. Wait five seconds after the character selection, attach to the new client
     ///      and wait until the world map/position are readable.
     ///   5. Press the profile's town-teleport key and wait for the town map to load.
-    ///   6. Start the main COT profile.
+    ///   6. Start the resolved recovery profile.
     ///
     /// All game/browser I/O is injected so the ordering and retry behaviour can be tested
     /// without a real game, without killing processes and without sleeping for minutes.
@@ -42,7 +50,7 @@ namespace DriverScanTester.Services
         private readonly Func<AresProcessIdentity, CancellationToken, Task<bool>> _attachToGameAsync;
         private readonly Func<int, CancellationToken, Task<bool>> _waitForMapLoadedAsync;
         private readonly Func<BotProfile, CancellationToken, Task<bool>> _teleportToCityAsync;
-        private readonly Func<BotProfile, CancellationToken, Task<bool>> _startMainProfileAsync;
+        private readonly Func<BotProfile, CancellationToken, Task<ProfileStartupOutcome>> _startMainProfileAsync;
         private readonly Func<CancellationToken, Task<bool>> _releaseAttachmentAsync;
         private readonly AresProcessDetector _processes;
         private readonly TerminateClient _terminateClient;
@@ -81,7 +89,7 @@ namespace DriverScanTester.Services
             Func<AresProcessIdentity, CancellationToken, Task<bool>> attachToGameAsync,
             Func<int, CancellationToken, Task<bool>> waitForMapLoadedAsync,
             Func<BotProfile, CancellationToken, Task<bool>> teleportToCityAsync,
-            Func<BotProfile, CancellationToken, Task<bool>> startMainProfileAsync,
+            Func<BotProfile, CancellationToken, Task<ProfileStartupOutcome>> startMainProfileAsync,
             Func<CancellationToken, Task<bool>> releaseAttachmentAsync,
             AresProcessDetector? processes = null,
             TerminateClient? terminateClient = null)
@@ -123,7 +131,7 @@ namespace DriverScanTester.Services
             }
         }
 
-        private enum InitialStartupOutcome { Completed, PreflightBlocked, NeedsRecovery }
+        private enum StartupAttemptOutcome { Completed, PreflightBlocked, NeedsRecovery, ProfileStartupRejected }
 
         public Task<GameCrashRecoveryOutcome> RecoverAsync(
             uint crashedGameProcessId,
@@ -150,29 +158,30 @@ namespace DriverScanTester.Services
             try
             {
                 token.ThrowIfCancellationRequested();
-                var initial = tryInitialStartup
+                var outcome = tryInitialStartup
                     ? await TryInitialStartupAsync(target, profile, loginCharacter, token)
-                    : InitialStartupOutcome.NeedsRecovery;
-                if (initial == InitialStartupOutcome.Completed)
-                    return GameCrashRecoveryOutcome.Completed;
-                if (initial == InitialStartupOutcome.PreflightBlocked)
+                    : StartupAttemptOutcome.NeedsRecovery;
+                if (outcome == StartupAttemptOutcome.PreflightBlocked)
                     await WaitForNextCycleAsync(token);
 
-                for (int cycle = 1; ; cycle++)
+                for (int cycle = 1; outcome is StartupAttemptOutcome.PreflightBlocked or StartupAttemptOutcome.NeedsRecovery; cycle++)
                 {
                     token.ThrowIfCancellationRequested();
                     _log($"[GameRecovery] Recovery cycle {cycle} started.");
 
-                    if (initial == InitialStartupOutcome.PreflightBlocked)
-                        initial = await VerifyInitialPreflightAsync(target, profile, token);
+                    if (outcome == StartupAttemptOutcome.PreflightBlocked)
+                        outcome = await VerifyInitialPreflightAsync(target, profile, token);
 
-                    if (initial == InitialStartupOutcome.Completed ||
-                        (initial == InitialStartupOutcome.NeedsRecovery &&
-                         await TryRecoveryCycleAsync(target, profile, loginCharacter, cycle, token)))
-                        return GameCrashRecoveryOutcome.Completed;
+                    if (outcome == StartupAttemptOutcome.NeedsRecovery)
+                        outcome = await TryRecoveryCycleAsync(target, profile, loginCharacter, cycle, token);
 
-                    await WaitForNextCycleAsync(token);
+                    if (outcome is StartupAttemptOutcome.PreflightBlocked or StartupAttemptOutcome.NeedsRecovery)
+                        await WaitForNextCycleAsync(token);
                 }
+
+                return outcome == StartupAttemptOutcome.Completed
+                    ? GameCrashRecoveryOutcome.Completed
+                    : GameCrashRecoveryOutcome.ProfileStartupRejected;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -192,7 +201,7 @@ namespace DriverScanTester.Services
             return Task.Delay(CycleRetryDelayMs, token);
         }
 
-        private async Task<InitialStartupOutcome> TryInitialStartupAsync(
+        private async Task<StartupAttemptOutcome> TryInitialStartupAsync(
             RecoveryClient target, BotProfile profile, LoginCharacter loginCharacter, CancellationToken token)
         {
             try
@@ -204,7 +213,7 @@ namespace DriverScanTester.Services
                     (startup.Status == GameClientStartupStatus.AlreadyRunning && startup.Client == null))
                 {
                     _log($"[Startup] Startup preflight blocked. {startup.Message}");
-                    return InitialStartupOutcome.PreflightBlocked;
+                    return StartupAttemptOutcome.PreflightBlocked;
                 }
 
                 if (startup.Status == GameClientStartupStatus.AlreadyRunning)
@@ -213,8 +222,9 @@ namespace DriverScanTester.Services
                 }
                 if (startup.Started || startup.Status == GameClientStartupStatus.AlreadyRunning)
                 {
-                    if (await CompleteStartupAsync(target, profile, runRecoveryTeleport: false, token))
-                        return InitialStartupOutcome.Completed;
+                    var result = await CompleteStartupAsync(target, profile, runRecoveryTeleport: false, token);
+                    if (result != StartupAttemptOutcome.NeedsRecovery)
+                        return result;
                 }
                 else
                 {
@@ -227,82 +237,81 @@ namespace DriverScanTester.Services
             }
 
             _log("[GameRecovery] Automatic startup could not make the client usable. Starting full recovery.");
-            return InitialStartupOutcome.NeedsRecovery;
+            return StartupAttemptOutcome.NeedsRecovery;
         }
 
-        private async Task<InitialStartupOutcome> VerifyInitialPreflightAsync(
+        private async Task<StartupAttemptOutcome> VerifyInitialPreflightAsync(
             RecoveryClient target, BotProfile profile, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (!_processes.TryCapture(out var clients, out string reason))
             {
                 _log($"[Startup] Startup preflight remains blocked. {reason}");
-                return InitialStartupOutcome.PreflightBlocked;
+                return StartupAttemptOutcome.PreflightBlocked;
             }
             if (clients.Count == 0)
-                return InitialStartupOutcome.NeedsRecovery;
+                return StartupAttemptOutcome.NeedsRecovery;
 
             var existing = AresProcessDetector.FindSingleLocalClient(clients);
             if (existing == null)
             {
                 _log("[Startup] Ares is running. Waiting for a single client in this Windows session.");
-                return InitialStartupOutcome.PreflightBlocked;
+                return StartupAttemptOutcome.PreflightBlocked;
             }
 
             target.SetExistingClient(existing);
             _log($"[Startup] Existing Ares client detected. PID={existing.Id}. Attempting to attach.");
-            return await CompleteStartupAsync(target, profile, runRecoveryTeleport: false, token)
-                ? InitialStartupOutcome.Completed
-                : InitialStartupOutcome.NeedsRecovery;
+            return await CompleteStartupAsync(target, profile, runRecoveryTeleport: false, token);
         }
 
-        private async Task<bool> TryRecoveryCycleAsync(
+        private async Task<StartupAttemptOutcome> TryRecoveryCycleAsync(
             RecoveryClient target, BotProfile profile, LoginCharacter loginCharacter, int cycle, CancellationToken token)
         {
             string stage = "release previous attachment";
             try
             {
                 if (!await ReleaseAttachmentAsync(token))
-                    return false;
+                    return StartupAttemptOutcome.NeedsRecovery;
 
                 stage = "stop old client";
                 if (target.Pid != 0)
                     _log($"[GameRecovery] Checking previous client PID={target.Pid} before relaunch.");
                 if (!await EnsureGameClientStoppedAsync(target, ProcessStopTimeoutMs, token))
-                    return false;
+                    return StartupAttemptOutcome.NeedsRecovery;
 
                 stage = "check internet availability";
                 await WaitForInternetAsync(token);
 
                 stage = "launch and log in";
                 if (!await StartGameClientWithRetryAsync(target, loginCharacter, cycle, token))
-                    return false;
+                    return StartupAttemptOutcome.NeedsRecovery;
 
-                if (await CompleteStartupAsync(target, profile, runRecoveryTeleport: true, token))
-                    return true;
+                var result = await CompleteStartupAsync(target, profile, runRecoveryTeleport: true, token);
+                if (result != StartupAttemptOutcome.NeedsRecovery)
+                    return result;
 
                 stage = "clean up failed replacement client";
                 if (await ReleaseAttachmentAsync(token))
                     await EnsureGameClientStoppedAsync(target, ProcessStopTimeoutMs, token);
-                return false;
+                return StartupAttemptOutcome.NeedsRecovery;
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
             {
                 _log($"[GameRecovery] Recovery cycle {cycle} failed at stage '{stage}'. {ex.Message}");
-                return false;
+                return StartupAttemptOutcome.NeedsRecovery;
             }
         }
 
-        private async Task<bool> CompleteStartupAsync(
+        private async Task<StartupAttemptOutcome> CompleteStartupAsync(
             RecoveryClient target, BotProfile profile, bool runRecoveryTeleport, CancellationToken token)
         {
             string prefix = runRecoveryTeleport ? "[GameRecovery]" : "[Startup]";
             string stage = "resolve the Ares client";
 
-            bool Fail(string reason)
+            StartupAttemptOutcome Fail(string reason)
             {
                 _log($"{prefix} Could not {stage}. {reason}");
-                return false;
+                return StartupAttemptOutcome.NeedsRecovery;
             }
 
             try
@@ -348,14 +357,20 @@ namespace DriverScanTester.Services
 
                 stage = $"start profile '{profile.Name}'";
                 token.ThrowIfCancellationRequested();
-                if (!await _startMainProfileAsync(profile, token))
-                    return Fail("The workflow did not start.");
+                var result = await _startMainProfileAsync(profile, token);
                 token.ThrowIfCancellationRequested();
+                if (result == ProfileStartupOutcome.Rejected)
+                {
+                    _log($"{prefix} Profile '{profile.Name}' declined startup. Leaving Ares open and attached.");
+                    return StartupAttemptOutcome.ProfileStartupRejected;
+                }
+                if (result == ProfileStartupOutcome.RetryableFailure)
+                    return Fail("The workflow did not start.");
 
                 _log(runRecoveryTeleport
                     ? $"[GameRecovery] Recovery complete — {profile.Name} is running again."
                     : $"[Startup] Workflow started successfully with profile '{profile.Name}'.");
-                return true;
+                return StartupAttemptOutcome.Completed;
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
             {

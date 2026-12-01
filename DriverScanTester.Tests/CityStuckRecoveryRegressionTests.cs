@@ -751,6 +751,46 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task PauseDuringReverseDiagonalDoesNotCountTowardTheConnectionTimeout()
+        {
+            var lines = new List<string>();
+            var clock = new ManualTimeProvider();
+            var pause = new BotPauseController(clock);
+            var simulation = new SimulatedGameMemory { InCity = false };
+            var target = new Waypoint(265, 196, MovementPrecision.Accurate, BotMode.OnlyMove,
+                zoneRestriction: ZoneRestriction.Both);
+            var movement = new InputRecordingMovementSystem(
+                simulation.CreateMemory(lines.Add), lines.Add, target)
+            {
+                PauseController = pause,
+                AllowSpeedPotionBuff = false
+            };
+            var failures = new List<string>();
+            movement.OnGameUnresponsiveDetected = failures.Add;
+
+            await DispatchStuckAsync(movement, target);
+            await TickRecoveryUpdateAsync(movement);
+            Assert.Contains("W-down", movement.InputEvents);
+            clock.Advance(TimeSpan.FromSeconds(2));
+            pause.Pause();
+            movement.StopMoving();
+            clock.Advance(TimeSpan.FromSeconds(83));
+            pause.Resume();
+            Assert.True(IsRecoveryActive(movement));
+
+            await movement.Update(CancellationToken.None);
+            Assert.Empty(failures);
+
+            clock.Advance(TimeSpan.FromMilliseconds(27_999));
+            await movement.Update(CancellationToken.None);
+            Assert.Empty(failures);
+
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            await movement.Update(CancellationToken.None);
+            Assert.Contains("30 seconds", Assert.Single(failures));
+        }
+
+        [Fact]
         public async Task ManualStopDuringReverseDiagonalReleasesInputsAndPreventsAnotherWDown()
         {
             var lines = new List<string>();
@@ -1732,6 +1772,15 @@ namespace DriverScanTester.Tests
             {
                 // Regression tests must not capture the desktop.
             }
+        }
+
+        private sealed class ManualTimeProvider : TimeProvider
+        {
+            private long _timestamp;
+
+            public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+            public override long GetTimestamp() => _timestamp;
+            public void Advance(TimeSpan duration) => _timestamp += duration.Ticks;
         }
 
         private sealed class TestMovementSystem : MovementSystem

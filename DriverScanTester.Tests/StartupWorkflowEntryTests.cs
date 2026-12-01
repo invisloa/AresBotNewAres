@@ -903,18 +903,29 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task AStartupFailurePreventsTheWorkflowFromEnteringTheLoop()
+        public async Task UnconfirmedStartupPositionStopsWorkflowWithoutTriggeringGameRecovery()
         {
             // The stale post-portal coordinates never refresh, so the startup resolution must
             // fail and the workflow must never enter the loop, navigate or teleport.
             var memory = new FakeMemory { Map = 36, X = 335, Y = 146, InCity = false };
-            var rig = CreateRig(CotProfile("startup-unused-exp.json"), memory, getAttachedHpThreshold: static () => 1297);
+            var rig = CreateRig(CotProfile("startup-unused-exp.json"), memory,
+                recoverRuntimeFailures: true, getAttachedHpThreshold: static () => 1297);
 
-            await WaitForTaskAsync(rig.Coordinator.StartAsync(), TimeSpan.FromSeconds(20));
+            var vm = MainViewModelTestHarness.CreateAttached();
+            var client = new AresProcessIdentity(123, DateTime.UnixEpoch, AresProcessDetector.CurrentSessionId);
+            MainViewModelTestHarness.SetField(vm, "_workflowCoordinator", rig.Coordinator);
+            MainViewModelTestHarness.SetField(vm, "_attachedGameClient", client);
+            Task workflow = rig.Coordinator.StartAsync();
+            MainViewModelTestHarness.SetField(vm, "_workflowTask", workflow);
+            var observer = (Task)MainViewModelTestHarness.InvokePrivate(
+                vm, "ObserveWorkflowFailureAsync", rig.Coordinator, workflow, client)!;
+            await WaitForTaskAsync(observer, TimeSpan.FromSeconds(20));
 
             Assert.Contains(rig.Log, line => line.Contains("Auto-drink enabled: HP < 1297"));
             Assert.False(rig.Coordinator.IsRunning);
             Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
+            Assert.True(rig.Coordinator.StartupEntryRejected);
+            Assert.Equal(0, MainViewModelTestHarness.GetField<int>(vm, "_gameFailureStopHandled"));
             Assert.Equal(string.Empty, rig.Coordinator.StartupSelectionText);
             Assert.Null(StartupRouteEntryField.GetValue(rig.Coordinator));
             Assert.Equal(0, rig.TownTeleports);
