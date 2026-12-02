@@ -429,7 +429,7 @@ namespace DriverScanTester.Tests
             Assert.True(rig.WUps > 0);
             Assert.True(rig.SUps > 0);
             Assert.True(rig.TurnUps > 0);
-            Assert.Equal(19950, client.Distance);
+            Assert.Equal(16910, client.Distance);
             Assert.Equal(BotConstants.Camera.StationaryVerticalLock, client.Vertical);
             Assert.False(rig.TryMoveForward());
             Assert.False(rig.Camera!.TryAcquireExternalCameraOwner(new object()));
@@ -439,7 +439,7 @@ namespace DriverScanTester.Tests
             client.Mana--;
             await rig.Tick(100);
             await rig.Tick(500);
-            Assert.Equal(19950, client.Distance);
+            Assert.Equal(16910, client.Distance);
             Assert.Equal(BotConstants.Camera.StationaryVerticalLock, client.Vertical);
             await rig.SettleTab();
             Assert.False(rig.IsSweeping);
@@ -568,7 +568,7 @@ namespace DriverScanTester.Tests
 
             Assert.Equal(useDot ? 1 : 0, rig.SkillFourTargets.Count);
             Assert.Equal(useNormal ? 1 : 0, rig.SkillThreeTargets.Count);
-            Assert.Equal(useDot, client.Distance == 19950);
+            Assert.Equal(useDot, client.Distance == 16910);
         }
 
         private static Dictionary<PlayerClass, DotOpeningSettings> Settings(bool enabled = true, int durationMs = 500) => new()
