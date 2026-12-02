@@ -12,6 +12,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -352,12 +353,11 @@ namespace DriverScanTester.ViewModels
         private string CurrentElementLabel => IsByte ? "byte" : (IsShort ? "short" : (IsCLong ? "int32" : "long64"));
         private bool UseManagedBaseline => IsCLong && !_driverSupportsCLong;
 
-        public MainViewModel() : this(startHotkeyListener: true)
+        public MainViewModel() : this(recoveryFactory: null)
         {
         }
 
-        internal MainViewModel(
-            bool startHotkeyListener, Func<GameCrashRecoveryService>? recoveryFactory = null)
+        internal MainViewModel(Func<GameCrashRecoveryService>? recoveryFactory)
         {
             GameAccess = new BotGameAccess(
                 isAttached: () => _isAttached,
@@ -431,9 +431,6 @@ namespace DriverScanTester.ViewModels
             BotStatisticsService.Instance.Configure(
                 () => _isMovementBotRunning || _isLootBotRunning || _isHealManaBotRunning || IsWorkflowRunning,
                 () => PauseController.IsPaused);
-
-            if (startHotkeyListener)
-                StartHotkeyListener();
         }
 
         /// <summary>
@@ -657,6 +654,15 @@ namespace DriverScanTester.ViewModels
         {
             try
             {
+                var existingEditor = Application.Current?.Windows.OfType<PathEditorWindow>().FirstOrDefault();
+                if (existingEditor != null)
+                {
+                    if (existingEditor.WindowState == WindowState.Minimized)
+                        existingEditor.WindowState = WindowState.Normal;
+                    existingEditor.Activate();
+                    return;
+                }
+
                 // Paths/profiles are plain JSON files: the editor opens without a game
                 // session. Its live reads (capture position, camera test) are late-bound
                 // through GameAccess and simply report "attach first" while detached.
@@ -1201,23 +1207,7 @@ namespace DriverScanTester.ViewModels
                     ShowsNavigationUI = false
                 };
 
-                // Global F1 hotkey – unlocks all entries regardless of window focus.
-                // Use MainWindow (not NavigationWindow) for the HWND so that the HwndSource
-                // hook reliably intercepts WM_HOTKEY even when the lock window is not focused.
-                var globalF1 = new GlobalHotKey(
-                    Application.Current?.MainWindow ?? (Window)nav,
-                    key: 0x70 /* F1 */, modifiers: 0, id: 9000);
-                globalF1.HotKeyPressed += () =>
-                {
-                    if (lockVm.UnlockAllCommand.CanExecute(null))
-                        Application.Current?.Dispatcher.Invoke(() => lockVm.UnlockAllCommand.Execute(null));
-                };
-
-                nav.Closed += (_, _) =>
-                {
-                    lockVm.IsAttached = false;
-                    globalF1.Dispose();
-                };
+                nav.Closed += (_, _) => lockVm.IsAttached = false;
                 nav.Show();
             }
             catch (Exception ex)
@@ -3302,9 +3292,6 @@ namespace DriverScanTester.ViewModels
 
 
         [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
-
-        [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(nint hWnd);
 
         [DllImport("user32.dll")]
@@ -3317,9 +3304,6 @@ namespace DriverScanTester.ViewModels
         private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
 
 
-        private const int VK_PRIOR = 0x21; // Page Up
-        private const int VK_HOME = 0x24;  // Home
-        private const int VK_END = 0x23;   // End
         private const int SW_RESTORE = 9;
 
         private bool _isMovementBotRunning;
@@ -4971,37 +4955,6 @@ namespace DriverScanTester.ViewModels
             }
         }
         
-                private void StartHotkeyListener()
-                {
-                    Task.Run(async () =>
-                    {
-                        while (true)
-                        {
-                            // Check Home (VK_HOME) - Toggles Movement Bot
-                            if ((GetAsyncKeyState(VK_HOME) & 0x8000) != 0)
-                            {
-                                Application.Current?.Dispatcher?.Invoke(() => ToggleMovementBot());
-                                while ((GetAsyncKeyState(VK_HOME) & 0x8000) != 0) await Task.Delay(50);
-                            }
-
-                            // Check Page Up (VK_PRIOR) - Toggles Heal/Mana Bot
-                            if ((GetAsyncKeyState(VK_PRIOR) & 0x8000) != 0)
-                            {
-                                Application.Current?.Dispatcher?.Invoke(() => ToggleHealManaBot());
-                                while ((GetAsyncKeyState(VK_PRIOR) & 0x8000) != 0) await Task.Delay(50);
-                            }
-
-                            // Check End (VK_END) - Toggles Loot Bot
-                            if ((GetAsyncKeyState(VK_END) & 0x8000) != 0)
-                            {
-                                Application.Current?.Dispatcher?.Invoke(() => ToggleLootBot());
-                                while ((GetAsyncKeyState(VK_END) & 0x8000) != 0) await Task.Delay(50);
-                            }
-                            await Task.Delay(50);
-                        }
-                    });
-                }
-
                 private void FocusGameWindow()
                 {
                     try

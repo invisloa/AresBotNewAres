@@ -136,7 +136,7 @@
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
                                     <Button Grid.Row="0" Grid.ColumnSpan="2" Content="Capture Position" Command="{Binding CapturePositionCommand}"
-                                            Style="{StaticResource SecondaryActionButtonStyle}" ToolTip="Capture the current player position as a path point."/>
+                                            Style="{StaticResource SecondaryActionButtonStyle}" ToolTip="Capture the current player position as a path point. Press Home while the Path Editor is open."/>
                                     <Button Grid.Row="1" Grid.Column="0" Content="Add Point (0,0)" Command="{Binding AddPointCommand}"
                                             Style="{StaticResource SecondaryActionButtonStyle}"/>
                                     <Button Grid.Row="1" Grid.Column="1" Content="Add Method Step" Command="{Binding AddMethodStepCommand}"
@@ -636,18 +636,18 @@
                             </GroupBox>
 
                             <!-- ─────────── DOT OPENING ATTACK (EXP LOOP) ─────────── -->
-                            <GroupBox Header="DoT Opening Attack" Margin="0,0,0,10" BorderBrush="#FF99CCFF" BorderThickness="1" Padding="4">
+                            <GroupBox Header="Multi-Target DoT" Margin="0,0,0,10" BorderBrush="#FF99CCFF" BorderThickness="1" Padding="4">
                                 <StackPanel Margin="3">
                                     <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
                                         <TextBlock Text="Class:" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                         <ComboBox ItemsSource="{Binding DotOpeningClassOptions}" DisplayMemberPath="Value" SelectedValuePath="Key"
                                                   SelectedValue="{Binding SelectedDotOpeningClass}" Width="180" HorizontalAlignment="Left"
-                                                  ToolTip="Sorcerer and Archer have independent DoT opening settings. This selection only affects the DoT opening section."/>
+                                                  ToolTip="Sorcerer and Archer have independent DoT settings."/>
                                     </StackPanel>
-                                    <CheckBox Content="Enable DoT Opening (Skill 4 → Skill 3)"
+                                    <CheckBox Content="Enable multi-target DoT"
                                               IsChecked="{Binding DotOpeningEnabled, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                               Margin="2" VerticalAlignment="Center"
-                                              ToolTip="Hold skill 4 when a new monster is acquired, then switch to skill 3 after the configured attack duration."/>
+                                              ToolTip="Apply skill 4 to each eligible monster in the Tab cycle before starting normal attacks with skill 3."/>
                                     <Grid Margin="0,6,0,0">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto"/>

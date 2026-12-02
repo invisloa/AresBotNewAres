@@ -219,6 +219,10 @@ namespace DriverScanTester.Services
                 return false;
 
             bool learning = !buff.Value.HasValue;
+            // A delayed known buff could otherwise appear in an unknown buff's learning snapshot.
+            if (learning && controller.HasPendingRebuffVerification(playerClass))
+                return true;
+
             var potionCounts = learning ? _memoryService.ReadSpeedPotionCounts() : null;
             if (learning && (potionCounts == null || !CanLearnAutoBuff(AutoBuffNow)))
             {
@@ -292,8 +296,8 @@ namespace DriverScanTester.Services
                     }
                 }
 
-                DateTime until = AutoBuffNow.AddMilliseconds(BotConstants.AutoBuff.CastSettleMs);
-                while (AutoBuffNow < until)
+                DateTime until = AutoBuffNow.AddMilliseconds(BotConstants.AutoBuff.LearningSettleMs);
+                while (learning && AutoBuffNow < until)
                 {
                     int delay = (int)Math.Ceiling(Math.Min((until - AutoBuffNow).TotalMilliseconds,
                         BotConstants.AutoBuff.InterruptionCheckMs));
@@ -312,16 +316,28 @@ namespace DriverScanTester.Services
                 {
                     token.ThrowIfCancellationRequested();
                     string? interruption = GetAutoBuffCastInterruption(playerClass, map, potionCounts, ref castTarget);
-                    if (interruption != null || AutoBuffController.Snapshot.Read(_memoryService) is not { } after)
+                    if (interruption != null)
                     {
-                        controller.FailCast(buff, interruption ?? "AFTER buff slots unreadable", AutoBuffNow);
+                        controller.FailCast(buff, interruption, AutoBuffNow);
                         return false;
                     }
 
+                    var after = AutoBuffController.Snapshot.Read(_memoryService);
                     if (learning)
+                    {
+                        if (after == null)
+                        {
+                            controller.FailCast(buff, "AFTER buff slots unreadable", AutoBuffNow);
+                            return false;
+                        }
                         controller.Learn(playerClass, buff, before, after);
-                    else
-                        controller.VerifyRebuff(buff, after, AutoBuffNow);
+                    }
+                    else if (!controller.TryConfirmRebuff(buff, after))
+                    {
+                        // Let the client finish a delayed cast while movement continues.
+                        // The normal slot monitor will resolve it before another cast is allowed.
+                        _nextAutoBuffCheck = AutoBuffNow + BotConstants.AutoBuff.CheckInterval;
+                    }
                     if (castTarget > 0)
                         controller.RememberCastSelection(map, castTarget);
                     return true;
@@ -385,7 +401,7 @@ namespace DriverScanTester.Services
             if (_combatRetargetCameraStage != CombatRetargetCameraStage.None || _combatRetargetAwaitingSelection ||
                 _postKillCloseTargetCheckPending || _postPinkScanTargetCheckPending || IsPostKillCloseMobCheckPending)
                 return "retarget search is active";
-            if (_isSkillThreeHeld || _dotOpeningController.OwnsAttackSequence ||
+            if (_isSkillThreeHeld || _dotOpeningController.HasEncounter ||
                 !_memoryService.TryGetSelectedTargetId(out int targetId))
                 return "combat or DoT opening is active, or target state is unreadable";
             byte action = _memoryService.GetCurrentAction();

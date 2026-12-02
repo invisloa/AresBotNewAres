@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
-using System.Windows.Media;
 
 namespace DriverScanTester.Utils
 {
@@ -14,10 +13,12 @@ namespace DriverScanTester.Utils
     {
         private readonly int _id;
         private readonly Window _window;
-        private HwndSource _hwndSource;
+        private HwndSource? _hwndSource;
         private bool _disposed;
 
-        public event Action HotKeyPressed;
+        public event Action? HotKeyPressed;
+        public bool IsRegistered { get; private set; }
+        public const uint NoRepeat = 0x4000;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -42,17 +43,19 @@ namespace DriverScanTester.Utils
             var handle = helper.EnsureHandle();
 
             _hwndSource = HwndSource.FromHwnd(handle);
-            if (_hwndSource != null)
+            if (_hwndSource == null)
+            {
+                Debug.WriteLine("HwndSource.FromHwnd returned null – WndProc hook not installed. " +
+                                "Global hotkey events will NOT be processed.");
+                return;
+            }
+
+            IsRegistered = RegisterHotKey(handle, _id, modifiers, key);
+            if (IsRegistered)
             {
                 _hwndSource.AddHook(WndProc);
             }
             else
-            {
-                Debug.WriteLine("HwndSource.FromHwnd returned null – WndProc hook not installed. " +
-                                "Global hotkey events will NOT be processed.");
-            }
-
-            if (!RegisterHotKey(handle, _id, modifiers, key))
             {
                 int error = Marshal.GetLastWin32Error();
                 Debug.WriteLine($"RegisterHotKey failed (error={error}). Global hotkey will not work.");
@@ -75,11 +78,12 @@ namespace DriverScanTester.Utils
             if (_disposed) return;
             _disposed = true;
 
-            if (_hwndSource != null)
-            {
-                _hwndSource.RemoveHook(WndProc);
-                _hwndSource = null;
-            }
+            if (!IsRegistered)
+                return;
+
+            IsRegistered = false;
+            _hwndSource?.RemoveHook(WndProc);
+            _hwndSource = null;
 
             try
             {

@@ -5,7 +5,6 @@
     <Grid Margin="10">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
@@ -18,21 +17,16 @@
             </StackPanel>
         </GroupBox>
 
-        <ToggleButton Grid.Row="1" Content="Enable Numpad Scanning" 
-                      IsChecked="{Binding IsNumpadEnabled}" 
-                      Height="40" Margin="0,0,0,10"
-                      FontSize="16" FontWeight="Bold"/>
-
-        <UniformGrid Grid.Row="2" Columns="2">
-            <Button Content="First Scan (Num 1)" Command="{Binding FirstScanCommand}" Margin="5" Background="#FFEBFFEB"/>
-            <Button Content="Increased (Num 8)" Command="{Binding IncreasedCommand}" Margin="5"/>
-            <Button Content="Decreased (Num 2)" Command="{Binding DecreasedCommand}" Margin="5"/>
-            <Button Content="Same as Original (Num 0)" Command="{Binding SameAsOriginalCommand}" Margin="5"/>
-            <Button Content="Same as Before (Num 5)" Command="{Binding NotChangedCommand}" Margin="5"/>
-            <Button Content="Changed (Num 4/6)" Command="{Binding ChangedCommand}" Margin="5"/>
-            <Button Content="Not Changed (Num 5)" Command="{Binding NotChangedCommand}" Margin="5"/>
-            <Button Content="Show Results (Num 7)" Command="{Binding ShowMatchesCommand}" Margin="5" FontWeight="Bold"/>
-            <Button Content="Close Results (Num 9)" Command="{Binding CloseMatchesCommand}" Margin="5"/>
+        <UniformGrid Grid.Row="1" Columns="2">
+            <Button Content="First Scan" Command="{Binding FirstScanCommand}" Margin="5" Background="#FFEBFFEB"/>
+            <Button Content="Increased" Command="{Binding IncreasedCommand}" Margin="5"/>
+            <Button Content="Decreased" Command="{Binding DecreasedCommand}" Margin="5"/>
+            <Button Content="Same as Original" Command="{Binding SameAsOriginalCommand}" Margin="5"/>
+            <Button Content="Same as Before" Command="{Binding NotChangedCommand}" Margin="5"/>
+            <Button Content="Changed" Command="{Binding ChangedCommand}" Margin="5"/>
+            <Button Content="Not Changed" Command="{Binding NotChangedCommand}" Margin="5"/>
+            <Button Content="Show Results" Command="{Binding ShowMatchesCommand}" Margin="5" FontWeight="Bold"/>
+            <Button Content="Close Results" Command="{Binding CloseMatchesCommand}" Margin="5"/>
         </UniformGrid>
     </Grid>
 </Window>

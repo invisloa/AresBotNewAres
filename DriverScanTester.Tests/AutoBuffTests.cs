@@ -455,9 +455,64 @@ namespace DriverScanTester.Tests
             var rig = CreateRig();
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             AssertBuffKeys(rig, '4');
-            Assert.Equal(Start.AddMilliseconds(5400), rig.Now);
+            Assert.Equal(Start.AddMilliseconds(learned ? 400 : 5400), rig.Now);
             Assert.Equal(learned ? (short?)value : null, Load(buff));
+            if (learned)
+            {
+                Assert.DoesNotContain(_log, line => line.Contains("Rebuff failed"));
+                AssertBuffInputReleased(rig.Memory);
+                rig.Now = rig.Now.AddSeconds(5);
+                Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+                AssertBuffKeys(rig, '4');
+            }
             Assert.Contains(_log, line => line.Contains(learned ? "Rebuff failed" : "Learning failed"));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task DelayedRebuffIsConfirmedByTheMonitorWithInputReleased(bool immediateReadFails)
+        {
+            Learn(Add('4'), 1452);
+            var rig = CreateRig();
+            if (immediateReadFails)
+                rig.OnCast = _ => _memory.FailRead(MemoryFixture.SlotAddress(5));
+
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Equal(Start.AddMilliseconds(400), rig.Now);
+            AssertBuffKeys(rig, '4');
+            AssertBuffInputReleased(rig.Memory);
+            Assert.DoesNotContain(_log, line => line.Contains("Rebuff failed"));
+
+            SetSlots(1452);
+            _memory.RestoreRead(MemoryFixture.SlotAddress(5));
+            rig.Now = rig.Now.AddSeconds(5);
+            Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            AssertBuffKeys(rig, '4');
+            Assert.Contains(_log, line => line.Contains("Rebuff successful"));
+        }
+
+        [Fact]
+        public async Task DelayedRebuffDefersLearningUntilItsValueHasSettled()
+        {
+            Learn(Add('4'), 1452);
+            var unknown = Add('5');
+            var rig = CreateRig();
+            rig.OnCast = key =>
+            {
+                if (key == '5') SetSlots(1452, 2910);
+            };
+
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            AssertBuffKeys(rig, '4');
+            Assert.Equal(Start.AddMilliseconds(400), rig.Now);
+            Assert.Null(Load(unknown));
+
+            SetSlots(1452);
+            rig.Now = rig.Now.AddSeconds(5);
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            AssertBuffKeys(rig, '4', '5');
+            Assert.Equal((short)2910, Load(unknown));
         }
 
         [Fact]
@@ -659,6 +714,7 @@ namespace DriverScanTester.Tests
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             AssertBuffKeys(rig, bothExpire ? [(int)'5', '9'] : [(int)'5']);
             Assert.Equal(1, rig.Delays.Count(ms => ms == 200));
+            Assert.Equal(Start.AddMilliseconds(bothExpire ? 600 : 400), rig.Now);
             Assert.Equal((short)2910, Load(second));
             Assert.Equal((short)3521, Load(third));
         }
@@ -1026,6 +1082,8 @@ namespace DriverScanTester.Tests
             rig.OnCast = _ => SetSlots(412);
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             AssertBuffInputReleased(rig.Memory);
+            rig.Now = rig.Now.AddSeconds(5);
+            Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             DateTime firstFailure = rig.Now;
             for (int seconds = 5; seconds <= 25; seconds += 5)
             {
@@ -1035,6 +1093,8 @@ namespace DriverScanTester.Tests
 
             rig.Now = firstFailure.AddSeconds(30);
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            rig.Now = rig.Now.AddSeconds(5);
+            Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             rig.Now = firstFailure.AddMinutes(1).AddSeconds(5);
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             AssertBuffKeys(rig, '4', '4');
