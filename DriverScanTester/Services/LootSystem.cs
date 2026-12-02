@@ -881,6 +881,7 @@ namespace DriverScanTester.Services
         /// over; the next kill re-arms it.
         /// </summary>
         public bool LootPriorityMode { get; set; } = false;
+        internal Func<int, int, bool>? ProfileWeightLimitReached { get; set; }
 
         /// <summary>
         /// Limits automatic pickups in MoveAndAttack to SOD/SOP. Its post-kill
@@ -6039,13 +6040,15 @@ namespace DriverScanTester.Services
         internal enum WeightReliefPotion { None, Hp, Mana }
 
         /// <summary>
-        /// Uses the known scroll weight for SOD/SOP. Normal mouseover gives no item
-        /// weight, so relief there starts when the bag has no spare capacity.
+        /// Uses the profile threshold when supplied and checks the game's carry limit
+        /// even for routes without a profile threshold.
         /// </summary>
-        internal static bool NeedsWeightRelief(int currentWeight, int maxWeight, LootCandidateKind candidateKind)
+        internal static bool NeedsWeightRelief(int currentWeight, int maxWeight, LootCandidateKind candidateKind,
+            Func<int, int, bool>? profileWeightLimitReached = null)
         {
             int minimumRoom = candidateKind == LootCandidateKind.SodSopPink ? BotConstants.Loot.ScrollWeightPounds : 1;
-            return maxWeight > 0 && maxWeight - currentWeight < minimumRoom;
+            return profileWeightLimitReached?.Invoke(currentWeight, maxWeight) == true ||
+                (maxWeight > 0 && maxWeight - currentWeight < minimumRoom);
         }
 
         /// <summary>
@@ -6068,48 +6071,68 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Tries one potion before a confirmed pickup when the bag lacks capacity.
+        /// Frees weight before a confirmed pickup, with a bounded wait for each potion.
         /// </summary>
         private void MakeRoomForLootIfFull(LootCandidateKind candidateKind, LootScanMode scanMode)
         {
+            const int maxPotionAttempts = 5;
             var (currentWeight, maxWeight) = _memoryService.GetWeight();
-            if (!NeedsWeightRelief(currentWeight, maxWeight, candidateKind))
+            if (!NeedsWeightRelief(currentWeight, maxWeight, candidateKind, ProfileWeightLimitReached))
                 return;
 
-            int hpPotions = _memoryService.GetHpPotionCount();
-            int manaPotions = _memoryService.GetManaPotionCount();
-            WeightReliefPotion choice = ChooseWeightReliefPotion(hpPotions, manaPotions);
-            if (GetCollectionAbortReason(scanMode) != null)
-                return;
-            if (choice == WeightReliefPotion.None)
+            _log($"[Loot] Weight limit reached ({currentWeight}/{maxWeight}) before {candidateKind} pickup.");
+            bool hpStalled = false;
+            bool manaStalled = false;
+            for (int attempt = 0; attempt < maxPotionAttempts; attempt++)
             {
-                _log($"[Loot] Weight full ({currentWeight}/{maxWeight}) but both potion stacks are at the slot reserve (HP {hpPotions}, mana {manaPotions}) — cannot free weight.");
-                return;
-            }
-
-            if (choice == WeightReliefPotion.Hp)
-                GameInput.PressKey(GameInput.VK_1, GameInput.SCAN_1);
-            else
-                GameInput.PressKey(GameInput.VK_2, GameInput.SCAN_2);
-
-            _log($"[Loot] Weight full ({currentWeight}/{maxWeight}) before {candidateKind} pickup. Potion tried: {choice} (HP {hpPotions}, mana {manaPotions}).");
-
-            // The game applies the drink and updates the weight value asynchronously;
-            // poll briefly until capacity is available or the wait ends.
-            var deadline = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.WeightReliefTimeoutMs);
-            do
-            {
-                Thread.Sleep(BotConstants.Delays.WeightReliefPollMs);
+                int hpPotions = _memoryService.GetHpPotionCount();
+                int manaPotions = _memoryService.GetManaPotionCount();
+                WeightReliefPotion choice = ChooseWeightReliefPotion(hpStalled ? 0 : hpPotions, manaStalled ? 0 : manaPotions);
                 if (GetCollectionAbortReason(scanMode) != null)
                     return;
-                (currentWeight, maxWeight) = _memoryService.GetWeight();
-            }
-            while ((maxWeight <= 0 || NeedsWeightRelief(currentWeight, maxWeight, candidateKind)) && DateTime.UtcNow < deadline);
+                if (choice == WeightReliefPotion.None)
+                {
+                    _log($"[Loot] Weight relief ended at {currentWeight}/{maxWeight}. Remaining potion stacks are reserved or did not reduce weight (HP {hpPotions}, mana {manaPotions}).");
+                    return;
+                }
 
-            if (maxWeight <= 0 || NeedsWeightRelief(currentWeight, maxWeight, candidateKind))
-                _log($"[Loot] Extra carrying capacity unconfirmed after the potion (weight {currentWeight}/{maxWeight}) — attempting pickup.");
-            else
-                _log($"[Loot] Weight now {currentWeight}/{maxWeight} before pickup.");
+                if (choice == WeightReliefPotion.Hp)
+                    GameInput.PressKey(GameInput.VK_1, GameInput.SCAN_1);
+                else
+                    GameInput.PressKey(GameInput.VK_2, GameInput.SCAN_2);
+
+                _log($"[Loot] Potion tried for weight relief: {choice} (HP {hpPotions}, mana {manaPotions}).");
+
+                int beforePotion = currentWeight;
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                do
+                {
+                    Thread.Sleep(BotConstants.Delays.WeightReliefPollMs);
+                    if (GetCollectionAbortReason(scanMode) != null)
+                        return;
+                    (currentWeight, maxWeight) = _memoryService.GetWeight();
+                }
+                while ((maxWeight <= 0 || currentWeight >= beforePotion) &&
+                    elapsed.ElapsedMilliseconds < BotConstants.Delays.WeightReliefTimeoutMs);
+
+                if (maxWeight <= 0)
+                {
+                    _log("[Loot] Weight became unreadable after the potion.");
+                    return;
+                }
+                if (!NeedsWeightRelief(currentWeight, maxWeight, candidateKind, ProfileWeightLimitReached))
+                {
+                    _log($"[Loot] Weight now {currentWeight}/{maxWeight} before pickup.");
+                    return;
+                }
+                if (currentWeight >= beforePotion)
+                {
+                    hpStalled |= choice == WeightReliefPotion.Hp;
+                    manaStalled |= choice == WeightReliefPotion.Mana;
+                }
+            }
+
+            _log($"[Loot] Weight {currentWeight}/{maxWeight} after {maxPotionAttempts} potion attempts. Continuing pickup.");
         }
 
         private static long _nextLootCollectionAttemptId;
@@ -6289,6 +6312,11 @@ namespace DriverScanTester.Services
                     diagnostics.ExitReason = "ItemCollected";
                 else if (abortReason != null)
                     diagnostics.ExitReason = abortReason;
+                else if (result == LootProbeResult.PickupUnconfirmed)
+                {
+                    var (currentWeight, maxWeight) = _memoryService.GetWeight();
+                    _log($"[Loot] Pickup unconfirmed at weight {currentWeight}/{maxWeight} (attempt={attemptId}).");
+                }
                 LogLootCollectionSummary(diagnostics);
 
                 if (allowPickupRecovery && result == LootProbeResult.PickupUnconfirmed &&

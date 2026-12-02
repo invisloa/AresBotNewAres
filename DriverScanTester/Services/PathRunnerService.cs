@@ -119,6 +119,7 @@ namespace DriverScanTester.Services
         /// <param name="otherPlayerMarkerDetected">Host response to a confirmed other-player marker.</param>
         /// <param name="expectMapTransition">Stops the walk locally if movement becomes unresponsive
         /// so the caller can wait for a portal to finish loading.</param>
+        /// <param name="lootWeightLimitReached">Profile weight threshold for loot pickups on travel routes.</param>
         /// <returns>True if the path completed normally (non-loop); false if cancelled.</returns>
         public async Task<bool> RunPathAsync(
             List<Waypoint> waypoints,
@@ -136,7 +137,8 @@ namespace DriverScanTester.Services
             bool lootPriority = false,
             Func<bool>? shouldStopOnOtherPlayerMarker = null,
             Action? otherPlayerMarkerDetected = null,
-            bool expectMapTransition = false)
+            bool expectMapTransition = false,
+            Func<int, int, bool>? lootWeightLimitReached = null)
         {
             LastStopReason = PathRunStopReason.None;
             if (waypoints == null || waypoints.Count == 0)
@@ -239,6 +241,7 @@ namespace DriverScanTester.Services
                     var routeLoot = new LootSystem(_memoryService, _log, WCameraController)
                     {
                         LootPriorityMode = lootPriority && hasLootWaypoint,
+                        ProfileWeightLimitReached = lootWeightLimitReached,
                         AutomaticLootDisabled = movementSystem.IsAutomaticLootDisabled,
                         PinkLootOnlyMode = !movementSystem.IsAutomaticLootDisabled &&
                             initialMode == BotMode.MoveAndAttack,

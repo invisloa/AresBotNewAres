@@ -41,6 +41,28 @@ namespace DriverScanTester.Tests
             Assert.Equal(expected, LootSystem.NeedsWeightRelief(currentWeight, maxWeight, LootSystem.LootCandidateKind.NormalAquamarine));
         }
 
+        [Theory]
+        [InlineData(1822, 0, true, false)]
+        [InlineData(1823, 0, true, true)]
+        [InlineData(1918, 0, true, true)]
+        [InlineData(1918, 0, false, false)]
+        [InlineData(1960, 0, false, true)]
+        [InlineData(1770, 1771, true, false)]
+        [InlineData(1771, 1771, true, true)]
+        public void NormalLootOnTravelUsesProfileWeightLimit(int currentWeight, int exactLimit,
+            bool lootPriority, bool expected)
+        {
+            var detector = new RepotDetectorService(_ => { })
+            {
+                MaxWeightRatio = 0.93f,
+                MaxWeightValue = exactLimit,
+                WeightRepotEnabled = lootPriority
+            };
+
+            Assert.Equal(expected, LootSystem.NeedsWeightRelief(currentWeight, 1960,
+                LootSystem.LootCandidateKind.NormalAquamarine, detector.IsWeightLimitReached));
+        }
+
         // WeightReliefPotion: None = 0, Hp = 1, Mana = 2.
         [Theory]
         // Drink the type the player has more of.

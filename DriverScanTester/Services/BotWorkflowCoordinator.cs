@@ -2440,7 +2440,8 @@ namespace DriverScanTester.Services
                 disableAllLoot: _profile.DisableAllLoot,
                 ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                 ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
-                lootPriority: _profile.LootPriority);
+                lootPriority: _profile.LootPriority,
+                lootWeightLimitReached: _repotDetector.IsWeightLimitReached);
             if (completed)
                 _log($"[Coordinator] {stageName}: path completed.");
             else
@@ -2511,6 +2512,7 @@ namespace DriverScanTester.Services
                 return TravelRouteRunResult.MissingSegment;
             }
 
+            ApplyClassRepotSettings();
             if (step.CompletionMode != TravelRouteCompletionMode.ExpectedMapReached)
             {
                 // FinalWaypoint: normal non-loop execution.
@@ -2520,7 +2522,8 @@ namespace DriverScanTester.Services
                     ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                     ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
                     autoBuffController: _autoBuffController,
-                    lootPriority: _profile.LootPriority);
+                    lootPriority: _profile.LootPriority,
+                    lootWeightLimitReached: _repotDetector.IsWeightLimitReached);
                 if (token.IsCancellationRequested) return TravelRouteRunResult.Cancelled;
 
                 if (completed)
@@ -2594,7 +2597,8 @@ namespace DriverScanTester.Services
                 ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                 ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
                 autoBuffController: _autoBuffController,
-                lootPriority: _profile.LootPriority);
+                lootPriority: _profile.LootPriority,
+                lootWeightLimitReached: _repotDetector.IsWeightLimitReached);
 
             int consecutiveDestReads = 0;
             bool destinationConfirmed = false;
