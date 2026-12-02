@@ -14,6 +14,8 @@ namespace DriverScanTester.Services
         private int _castSelectionMap;
         private bool _playerWasInGame;
         private DateTime? _playerMissingSince;
+        private DateTime _lastCastKeyAt;
+        private bool _lastCastKeyWasForLearning;
 
         internal static AutoBuffController? Create(BotProfile profile, Action<string> log)
         {
@@ -87,6 +89,8 @@ namespace DriverScanTester.Services
             _playerWasInGame = false;
             _playerMissingSince = null;
             _castSelectionId = 0;
+            _lastCastKeyAt = DateTime.MinValue;
+            _lastCastKeyWasForLearning = false;
             foreach (var state in _classes.Values)
             {
                 state.FullSlotsReported = false;
@@ -197,6 +201,17 @@ namespace DriverScanTester.Services
             return false;
         }
 
+        internal DateTime GetNextCastAt(bool learning) =>
+            _lastCastKeyAt != DateTime.MinValue && (learning || _lastCastKeyWasForLearning)
+                ? _lastCastKeyAt.AddMilliseconds(BotConstants.AutoBuff.LearningCastCooldownMs)
+                : DateTime.MinValue;
+
+        internal void RecordCastKeyPress(DateTime at, bool learning)
+        {
+            _lastCastKeyAt = at;
+            _lastCastKeyWasForLearning = learning;
+        }
+
         internal void RecordCast(BuffState buff, Snapshot before)
         {
             if (buff.Value.HasValue)
@@ -215,7 +230,7 @@ namespace DriverScanTester.Services
             short[] added = after.Values.Except(before.Values).ToArray();
             if (added.Length == 0)
             {
-                FailLearning(buff, "no new value detected");
+                FailLearning(buff, "no new value detected after retry (buff may already be active)");
                 return;
             }
             if (added.Length > 1)

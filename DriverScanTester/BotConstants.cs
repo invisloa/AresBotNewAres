@@ -245,9 +245,9 @@ namespace DriverScanTester
             public const int StopMovementSettleMs = 200;
             public const int TapCount = 3;
             public const int TapIntervalMs = 100;
+            public const int LearningCastCooldownMs = 1000;
             public const int LearningSettleMs = 5000;
             public const int InterruptionCheckMs = 100;
-            public const byte CastAction = 138;
         }
 
         // ════════════════════════════════════════════════════════════════

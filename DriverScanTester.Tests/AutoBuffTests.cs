@@ -64,11 +64,14 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task FirstExitLearnsInOrderEvenWhenBuffSelectsARecipient()
+        public async Task FirstExitLearnsAllThreeMageBuffsFromSlotsWhenTheGameSelectsARecipient()
         {
+            var rapid = Add('4');
             var first = Add('5');
-            var second = Add('9');
+            var second = Add('6');
             SetPlayerInt(BotConstants.MemoryOffsets.IsInCity, 1);
+            ulong actionAddress = Player + BotConstants.MemoryOffsets.CurrentAction;
+            _memory.FailRead(actionAddress);
             var rig = CreateRig();
 
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
@@ -77,26 +80,24 @@ namespace DriverScanTester.Tests
             SetPlayerInt(BotConstants.MemoryOffsets.IsInCity, 0);
             rig.OnCast = _ =>
             {
-                SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 193);
-                _memory.Set(Player + BotConstants.MemoryOffsets.CurrentAction, [138]);
-            };
-            rig.OnDelay = () =>
-            {
-                if (rig.CastTimes.Count == 0)
-                    return;
-                TimeSpan elapsed = rig.Now - rig.CastTimes[^1];
-                if (elapsed >= TimeSpan.FromMilliseconds(300))
-                    _memory.Set(Player + BotConstants.MemoryOffsets.CurrentAction, [125]);
-                if (elapsed == TimeSpan.FromSeconds(5))
-                    SetSlots(rig.Keys.Count == 3 ? [0, 12] : [0, 12, 1445]);
+                SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 606);
+                if (rig.Keys.Count % 3 == 0)
+                    SetSlots(rig.Keys.Count switch
+                    {
+                        3 => [0, 12],
+                        6 => [0, 12, 1445],
+                        _ => [0, 12, 1445, 3389]
+                    });
             };
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            AssertBuffKeys(rig, '5', '9');
-            Assert.Equal(new[] { 200, 300, 400, 5400, 5500, 5600 }.Select(ms => Start.AddMilliseconds(ms)),
+            AssertBuffKeys(rig, '4', '5', '6');
+            Assert.Equal(new[] { 200, 300, 400, 1400, 1500, 1600, 2600, 2700, 2800 }.Select(ms => Start.AddMilliseconds(ms)),
                 rig.CastTimes);
-            Assert.Equal(rig.CastTimes[^1].AddSeconds(5), rig.Now);
-            Assert.Equal((short)12, Load(first));
-            Assert.Equal((short)1445, Load(second));
+            Assert.Equal(rig.CastTimes[^1], rig.Now);
+            Assert.Equal((short)12, Load(rapid));
+            Assert.Equal((short)1445, Load(first));
+            Assert.Equal((short)3389, Load(second));
+            Assert.DoesNotContain(_memory.ReadRequests, read => read.address == actionAddress);
 
             var validateTarget = typeof(MovementSystem).GetMethod("ValidateCurrentTarget", PrivateInstance)!;
             var selection = (CombatTargetValidation)validateTarget.Invoke(rig, [false])!;
@@ -104,9 +105,47 @@ namespace DriverScanTester.Tests
             Assert.Equal("auto-buff-cast", selection.Source);
             Assert.False(selection.AttackAllowed);
 
-            SetSlots(1445, 0, 12);
+            SetSlots(1445, 0, 12, 3389);
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            AssertBuffKeys(rig, '5', '9');
+            AssertBuffKeys(rig, '4', '5', '6');
+        }
+
+        [Fact]
+        public async Task MageKeySixLearnsAndRebuffsWhenTheGameSelectsTheCastRecipient()
+        {
+            var buff = Add('6');
+            var rig = CreateRig();
+            rig.OnCast = _ =>
+            {
+                SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 606);
+                _memory.Set(Player + BotConstants.MemoryOffsets.CurrentAction, [214]);
+                SetSlots(3389);
+            };
+
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Equal((short)3389, Load(buff));
+            AssertBuffKeys(rig, '6');
+
+            SetSlots();
+            rig.Now = rig.Now.AddSeconds(5);
+            var renewalStarted = rig.Now;
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            AssertBuffKeys(rig, '6', '6');
+            Assert.Equal(renewalStarted.AddMilliseconds(400), rig.Now);
+            Assert.Contains(_log, line => line.Contains("Rebuff successful"));
+        }
+
+        [Fact]
+        public async Task ASecondTargetSelectionInterruptsMageBuffLearning()
+        {
+            var buff = Add('6');
+            var rig = CreateRig();
+            rig.OnCast = _ => SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, rig.Keys.Count == 1 ? 606 : 10246);
+
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Equal(2, rig.Keys.Count);
+            Assert.Null(Load(buff));
+            Assert.Contains(_log, line => line.Contains("target selection changed (TargetId=10246)"));
         }
 
         [Fact]
@@ -132,7 +171,6 @@ namespace DriverScanTester.Tests
             {
                 SetSlots(12);
                 SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 193);
-                _memory.Set(Player + BotConstants.MemoryOffsets.CurrentAction, [138]);
             };
 
             await rig.Update(CancellationToken.None);
@@ -447,7 +485,7 @@ namespace DriverScanTester.Tests
         [Theory]
         [InlineData((short)1452)]
         [InlineData(short.MinValue)]
-        public async Task LearnsExactlyOneNewInt16ValueFiveSecondsAfterTheLastOfThreeTaps(short value)
+        public async Task LearnsExactlyOneNewInt16ValueImmediatelyAfterTheKeySequence(short value)
         {
             var buff = Add('4');
             SetSlots(720, 810);
@@ -462,7 +500,7 @@ namespace DriverScanTester.Tests
             AssertBuffKeys(rig, '4');
             Assert.Equal(value, Load(buff));
             Assert.Equal(new[] { 200, 300, 400 }.Select(ms => Start.AddMilliseconds(ms)), rig.CastTimes);
-            Assert.Equal(Start.AddMilliseconds(5420), rig.Now);
+            Assert.Equal(Start.AddMilliseconds(420), rig.Now);
             Assert.Equal(1, rig.Delays.Count(ms => ms == 200));
             Assert.False(rig.IsAutoBuffCastActive);
         }
@@ -470,7 +508,7 @@ namespace DriverScanTester.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task MissingBuffAfterTheSeriesDoesNotTriggerMoreTapsInTheSameAttempt(bool learned)
+        public async Task UnchangedSlotsTriggerOneRetryOnlyWhenLearning(bool learned)
         {
             const short value = 1452;
             var buff = Add('4');
@@ -478,8 +516,9 @@ namespace DriverScanTester.Tests
                 Learn(buff, value);
             var rig = CreateRig();
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            AssertBuffKeys(rig, '4');
-            Assert.Equal(Start.AddMilliseconds(learned ? 400 : 5400), rig.Now);
+            Assert.Equal(Enumerable.Repeat((int)'4', learned ? 3 : 4), rig.Keys);
+            Assert.Equal(Start.AddMilliseconds(learned ? 400 : 6400), rig.Now);
+            Assert.Equal(Start.AddMilliseconds(learned ? 400 : 1400), rig.CastTimes[^1]);
             Assert.Equal(learned ? (short?)value : null, Load(buff));
             if (learned)
             {
@@ -490,6 +529,29 @@ namespace DriverScanTester.Tests
                 AssertBuffKeys(rig, '4');
             }
             Assert.Contains(_log, line => line.Contains(learned ? "Rebuff failed" : "Learning failed"));
+        }
+
+        [Theory]
+        [InlineData(700, 3)]
+        [InlineData(1400, 3)]
+        [InlineData(1700, 4)]
+        [InlineData(6400, 4)]
+        public async Task LearningEndsWhenTheSlotAppearsAndRetriesOnlyIfItIsStillMissing(int slotAppearsAfterMs, int keyCount)
+        {
+            var buff = Add('4');
+            var rig = CreateRig();
+            DateTime slotAppearsAt = Start.AddMilliseconds(slotAppearsAfterMs);
+            rig.OnDelay = () =>
+            {
+                if (rig.Now == slotAppearsAt)
+                    SetSlots(1452);
+            };
+
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Equal(Enumerable.Repeat((int)'4', keyCount), rig.Keys);
+            Assert.Equal((short)1452, Load(buff));
+            Assert.Equal(slotAppearsAt, rig.Now);
+            AssertBuffInputReleased(rig.Memory);
         }
 
         [Theory]
@@ -719,7 +781,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(keys.Select(key => (short?)(key + 1500)), entries.Select(entry => Load(entry)));
             Assert.Equal(1, rig.Delays.Count(ms => ms == 200));
             Assert.Equal(Enumerable.Range(0, keys.Length).SelectMany(index =>
-                new[] { 200, 300, 400 }.Select(ms => Start.AddMilliseconds(ms + 5200 * index))), rig.CastTimes);
+                new[] { 200, 300, 400 }.Select(ms => Start.AddMilliseconds(ms + 1200 * index))), rig.CastTimes);
             Assert.Contains(_log, line => line.Contains("Before=[720,1552,1553"));
         }
 
@@ -1022,7 +1084,6 @@ namespace DriverScanTester.Tests
         [Theory]
         [InlineData("no new value", 0)]
         [InlineData("multiple new values", 2)]
-        [InlineData("no new value", 1)]
         public async Task RejectsUnconfirmedLearningAndContinuesWithTheNextBuff(string reason, int newValues)
         {
             var failed = Add('4');
@@ -1032,13 +1093,7 @@ namespace DriverScanTester.Tests
             rig.OnCast = key =>
             {
                 if (key == '5') SetSlot(4, 412);
-                else if (newValues == 1) SetSlot(2, 411);
                 else if (newValues == 2) SetSlots(720, 810, 411, 421);
-            };
-            rig.OnDelay = () =>
-            {
-                if (newValues == 1 && rig.Now == Start.AddMilliseconds(5400))
-                    SetSlot(2, 0);
             };
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
@@ -1049,7 +1104,7 @@ namespace DriverScanTester.Tests
             Assert.Contains(_log, line => line.Contains("Will retry after the next completed repot"));
             rig.Now = rig.Now.AddSeconds(5);
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            AssertBuffKeys(rig, '4', '5');
+            Assert.Equal(Enumerable.Repeat((int)'4', newValues == 0 ? 4 : 3).Concat(Enumerable.Repeat((int)'5', 3)), rig.Keys);
         }
 
         [Fact]
@@ -1080,7 +1135,7 @@ namespace DriverScanTester.Tests
             {
                 "monitor" => Start,
                 "before" => Start.AddMilliseconds(200),
-                _ => Start.AddMilliseconds(5400)
+                _ => Start.AddMilliseconds(400)
             };
             rig.OnCast = _ => SetSlots(111);
             rig.OnDelay = () =>
@@ -1169,7 +1224,7 @@ namespace DriverScanTester.Tests
             var buff = Add('4');
             var controller = CreateController();
             var rig = CreateRig(controller);
-            rig.OnCast = _ => SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 78);
+            rig.OnCast = _ => rig.Foreground = false;
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             Assert.Single(rig.Keys);
@@ -1178,7 +1233,7 @@ namespace DriverScanTester.Tests
             AssertBuffInputReleased(rig.Memory);
             DateTime failure = rig.Now;
 
-            SetPlayerInt(BotConstants.MemoryOffsets.TargetSelected, 0);
+            rig.Foreground = true;
             rig.Now = failure.AddMinutes(2);
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             Assert.Single(rig.Keys);
@@ -1210,12 +1265,12 @@ namespace DriverScanTester.Tests
 
             Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
             Assert.Null(Load(buff));
-            AssertBuffKeys(rig, '4');
+            Assert.Equal(Enumerable.Repeat((int)'4', 4), rig.Keys);
 
             SetSlots();
             rig.Now = rig.Now.AddMinutes(5);
             Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
-            AssertBuffKeys(rig, '4');
+            Assert.Equal(Enumerable.Repeat((int)'4', 4), rig.Keys);
 
             SetPlayerInt(BotConstants.MemoryOffsets.IsInCity, 1);
             controller.OnRepotCompleted();

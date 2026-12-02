@@ -194,8 +194,8 @@
   },
   "DotOpeningByClass": {
     "Archer": {
-      "Enabled": false,
-      "AttackIntervalMs": 1000,
+      "Enabled": true,
+      "AttackIntervalMs": 800,
       "IsValid": true
     }
   },
@@ -219,7 +219,7 @@
           "Id": "cde601b4-8577-4c60-9869-66decf9b2efb",
           "Name": "AC_BUFF",
           "Enabled": true,
-          "VirtualKey": 48
+          "VirtualKey": 54
         }
       ]
     },

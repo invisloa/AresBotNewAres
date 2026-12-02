@@ -115,9 +115,9 @@
   "MaxWeightRatio": 1,
   "MinMana": 100,
   "HpBuyTarget": 999,
-  "ManaBuyTarget": 99,
-  "RedBuyTarget": 4,
-  "WhiteBuyTarget": 4,
+  "ManaBuyTarget": 155,
+  "RedBuyTarget": 5,
+  "WhiteBuyTarget": 5,
   "RepotSettingsByClass": {},
   "DotOpeningByClass": {
     "Archer": {
@@ -146,6 +146,18 @@
           "Name": "Rapid",
           "Enabled": true,
           "VirtualKey": 52
+        },
+        {
+          "Id": "4e6c4938-3bfe-41a5-bb2b-09354b1a1594",
+          "Name": "MannaBuff",
+          "Enabled": true,
+          "VirtualKey": 53
+        },
+        {
+          "Id": "585ebba4-7f66-4c5c-b3de-8f6420de1809",
+          "Name": "AC_Buff",
+          "Enabled": true,
+          "VirtualKey": 54
         }
       ]
     }
