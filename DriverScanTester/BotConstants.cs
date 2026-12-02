@@ -245,9 +245,9 @@ namespace DriverScanTester
             public const int StopMovementSettleMs = 200;
             public const int TapCount = 3;
             public const int TapIntervalMs = 100;
-            public const int CastSettleMs = 5000;
+            public const int LearningCastCooldownMs = 1000;
+            public const int LearningSettleMs = 5000;
             public const int InterruptionCheckMs = 100;
-            public const byte CastAction = 138;
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -2237,18 +2237,12 @@ namespace DriverScanTester
         }
 
         // ════════════════════════════════════════════════════════════════
-        //  UI / WINDOW — main window defaults, hotkeys
+        //  UI / WINDOW — main window defaults
         // ════════════════════════════════════════════════════════════════
         public static class Ui
         {
             /// <summary>Default HP threshold in UI.</summary>
             public const int DefaultHpThreshold = 250;
-
-            /// <summary>Hotkey virtual-key for pointer scan (F1).</summary>
-            public const int PointerScanHotkeyVk = 0x70;
-
-            /// <summary>Hotkey ID for pointer scan.</summary>
-            public const int PointerScanHotkeyId = 9000;
 
             /// <summary>Window width for main bot window.</summary>
             public const int WindowWidth = 800;

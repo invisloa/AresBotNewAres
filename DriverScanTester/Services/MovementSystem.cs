@@ -336,13 +336,13 @@ namespace DriverScanTester.Services
             get => _dotOpeningByClass;
             set
             {
-                _dotOpeningByClass = value;
-                _hasEnabledDotOpeningConfiguration = value != null && value.Any(entry =>
-                    BotProfile.IsDotOpeningClass(entry.Key) && entry.Value?.Enabled == true);
-                _dotOpeningConfigLogged.Clear();
-                _dotOpeningBlockedTargetId = 0;
-                _dotOpeningFallbackLoggedTargetId = 0;
-                CancelDotOpening("route configuration changed", log: false);
+                lock (_inputLock)
+                {
+                    _dotOpeningByClass = value;
+                    _hasEnabledDotOpeningConfiguration = value != null && value.Any(entry =>
+                        BotProfile.IsDotOpeningClass(entry.Key) && entry.Value?.Enabled == true);
+                    CancelDotOpening("route configuration changed");
+                }
             }
         }
 
@@ -803,11 +803,14 @@ namespace DriverScanTester.Services
         /// OnlyMove is the position-critical mode — it is pure navigation and the only
         /// mode that samples the player position on the faster tick
         /// (<see cref="BotConstants.Delays.PathRunnerOnlyMoveTickMs"/>). Every
-        /// combat-capable mode keeps <see cref="BotConstants.Delays.PathRunnerTickMs"/>.
+        /// combat-capable mode keeps <see cref="BotConstants.Delays.PathRunnerTickMs"/>
+        /// outside the stationary DoT sweep. The sweep checks for client pursuit at the combat input cadence.
         /// </summary>
         public int TickIntervalMs => IsMoveOnlyActive
             ? BotConstants.Delays.PathRunnerOnlyMoveTickMs
-            : BotConstants.Delays.PathRunnerTickMs;
+            : _dotOpeningController.IsOpeningActive
+                ? BotConstants.Delays.CombatAttackWaitMs
+                : BotConstants.Delays.PathRunnerTickMs;
 
         /// <summary>
         /// Cancels only the grouping-owned sequence and releases inputs through the existing
@@ -1729,10 +1732,6 @@ namespace DriverScanTester.Services
         private readonly DotOpeningController _dotOpeningController;
         private IReadOnlyDictionary<PlayerClass, DotOpeningSettings>? _dotOpeningByClass;
         private bool _hasEnabledDotOpeningConfiguration;
-        private readonly HashSet<PlayerClass> _dotOpeningConfigLogged = new();
-        private int _dotOpeningMarkerCheckTargetId;
-        private int _dotOpeningBlockedTargetId;
-        private int _dotOpeningFallbackLoggedTargetId;
         /// <summary>
         /// One-shot flag for the speed-pot slot-reserve log: while a consumed potion type
         /// sits at the reserve (1), its key(s) are skipped and this suppresses the repeat
@@ -1747,6 +1746,7 @@ namespace DriverScanTester.Services
         /// </summary>
         private byte _mageWhitePotionVk = GameInput.VK_7;
         private byte _mageWhitePotionScan = GameInput.SCAN_7;
+        private bool _mageWhitePotionBindingMismatch;
 
         /// <summary>
         /// Last time the class was resolved for the speed-potion decision. The class never
@@ -2354,14 +2354,19 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task UseMageWhitePotionAsync(int redPots, int whitePots, CancellationToken token)
+        private async Task UseMageWhitePotionAsync(int redPots, int whitePots, bool reserveKeySix, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            int runSpeedBefore = _memoryService.GetRunSpeed();
-            if (!PressSpeedPotion(_mageWhitePotionVk, _mageWhitePotionScan, mageRunSpeedBeforeUse: runSpeedBefore))
+            if (reserveKeySix && _mageWhitePotionBindingMismatch)
                 return;
 
-            int potionKey = _mageWhitePotionVk == GameInput.VK_6 ? 6 : 7;
+            int runSpeedBefore = _memoryService.GetRunSpeed();
+            byte potionVk = reserveKeySix ? GameInput.VK_7 : _mageWhitePotionVk;
+            byte potionScan = reserveKeySix ? GameInput.SCAN_7 : _mageWhitePotionScan;
+            if (!PressSpeedPotion(potionVk, potionScan, mageRunSpeedBeforeUse: runSpeedBefore))
+                return;
+
+            int potionKey = potionVk == GameInput.VK_6 ? 6 : 7;
             _log($"[SpeedPot] Mage white pot key {potionKey} pressed at run speed {runSpeedBefore} (red={redPots}, white={whitePots}).");
             await DelaySpeedPotionAsync(token);
 
@@ -2374,7 +2379,14 @@ namespace DriverScanTester.Services
             if (after is { } counts && counts.White == whitePots && counts.Red < redPots)
             {
                 _memoryService.DiscardMageWhitePotionObservation();
-                byte otherVk = _mageWhitePotionVk == GameInput.VK_6 ? GameInput.VK_7 : GameInput.VK_6;
+                if (reserveKeySix)
+                {
+                    _mageWhitePotionBindingMismatch = true;
+                    _log("[SpeedPot] Key 6 is assigned to an automatic Mage buff. Bind the white potion to key 7.");
+                    return;
+                }
+
+                byte otherVk = potionVk == GameInput.VK_6 ? GameInput.VK_7 : GameInput.VK_6;
                 byte otherScan = otherVk == GameInput.VK_6 ? GameInput.SCAN_6 : GameInput.SCAN_7;
                 int otherKey = otherVk == GameInput.VK_6 ? 6 : 7;
 
@@ -2458,6 +2470,7 @@ namespace DriverScanTester.Services
 
             _gameUnresponsiveDetected = true;
             _log($"[ConnectionWatchdog] {reason} Stopping movement and requesting a full bot stop.");
+            CancelDotOpening("game connection watchdog");
             CancelCombatGateWaypointReturn("game connection watchdog");
             CancelMobGrouping("game connection watchdog");
             EndCombatRecoveryMovement("game connection watchdog");
@@ -4432,6 +4445,7 @@ namespace DriverScanTester.Services
         {
             if (token.IsCancellationRequested)
             {
+                CancelDotOpening("operation cancelled");
                 // A cancelled tick must never leave the CombatGate return holding W, the turn
                 // keys or the loot handoff; release exactly its own ownership before cancelling.
                 CancelCombatGateWaypointReturn("operation cancelled");
@@ -4454,6 +4468,7 @@ namespace DriverScanTester.Services
             // immediately after this Update and aborts the route.
             if (_isCityStuckFatal)
             {
+                CancelDotOpening("city stuck fatal");
                 CancelCombatGateWaypointReturn("city stuck fatal");
                 EndCombatRecoveryMovement("city stuck fatal");
                 StopMoving();
@@ -4490,6 +4505,7 @@ namespace DriverScanTester.Services
 
             if (_goalReached)
             {
+                CancelDotOpening("route completed");
                 _localNavigationMap.SaveIfDirty();
                 _log($"[Tick {_tickCount}] Skipped — goal already reached");
                 return;
@@ -4535,6 +4551,7 @@ namespace DriverScanTester.Services
             // still handled by EvaluateRepotTick below (15s wait + goal reached).
             if (!InternalRepotEnabled && _repotHelper.IsReportAndGoBackActive)
             {
+                CancelDotOpening("ReportAndGoBack teleport");
                 CancelMobGrouping("ReportAndGoBack/teleport transition");
                 if (_isMovingForward || _isSkillThreeHeld || _isUnstuckRoutineActive ||
                     _reverseDiagonalRecovery.IsActive || _consecutiveStuckAttempts != 0 ||
@@ -4556,6 +4573,7 @@ namespace DriverScanTester.Services
             // After the in-city stuck limit (2 attempts), the bot presses 6 and waits 10 minutes.
             if (DateTime.Now < _inCityStuckCooldownUntil)
             {
+                CancelDotOpening("in-city teleport cooldown");
                 CancelCombatGateWaypointReturn("in-city teleport cooldown");
                 CancelMobGrouping("in-city teleport cooldown");
                 if (_isMovingForward || _isSkillThreeHeld)
@@ -4585,6 +4603,7 @@ namespace DriverScanTester.Services
 
                 if (zoneBlocked)
                 {
+                    CancelDotOpening("zone transition");
                     CancelCombatGateWaypointReturn("zone restriction hold");
                     CancelMobGrouping("zone restriction hold");
                     // Log only on the transition into the blocked state, not every tick.
@@ -4624,6 +4643,7 @@ namespace DriverScanTester.Services
             var repotAction = _repotHelper.EvaluateRepotTick(InternalRepotEnabled);
             if (repotAction != RepotAction.None)
             {
+                CancelDotOpening("repot transition");
                 CancelMobGrouping("Repot transition");
                 _log($"[Repot] {repotAction}");
             }
@@ -4646,6 +4666,7 @@ namespace DriverScanTester.Services
             bool moveOnlyActive = IsMoveOnlyActive;
             if (moveOnlyActive)
             {
+                CancelDotOpening("OnlyMove mode");
                 _lootPriorityHoldActive = false;
                 _lootPriorityHoldSince = DateTime.MinValue;
                 _lootPriorityHoldTimedOut = false;
@@ -4669,6 +4690,7 @@ namespace DriverScanTester.Services
             // resume as soon as the collection finishes.
             if (LootSystemRef != null && LootSystemRef.IsCollecting)
             {
+                PauseDotSweepInput();
                 CancelCombatGateWaypointReturn("loot collection owns input");
                 CancelMobGrouping("loot collection hold");
                 if (!_lootPriorityHoldActive)
@@ -4696,6 +4718,7 @@ namespace DriverScanTester.Services
             // pink hold and before the close-mob TAB search.
             if (_postKillTargetReleaseId > 0)
             {
+                PauseDotSweepInput();
                 ProcessPostKillTargetRelease(token);
                 return;
             }
@@ -4710,6 +4733,7 @@ namespace DriverScanTester.Services
                 // Never resume combat on a timer while pink loot is still pending.
                 if (LootSystemRef.IsPinkScanPendingOrActive)
                 {
+                    PauseDotSweepInput();
                     CancelCombatGateWaypointReturn("SOD/SOP pink scan owns the camera");
                     CancelMobGrouping("SOD/SOP pink-scan hold");
                     if (!_pinkScanHoldActive)
@@ -4743,6 +4767,7 @@ namespace DriverScanTester.Services
             // is found.
             if (LootPriorityMode && LootSystemRef != null && LootSystemRef.IsLootingActive)
             {
+                PauseDotSweepInput();
                 CancelCombatGateWaypointReturn("loot-priority hold");
                 CancelMobGrouping("loot-priority hold");
                 if (_lootPriorityHoldSince == DateTime.MinValue)
@@ -4799,7 +4824,7 @@ namespace DriverScanTester.Services
             // Each game map has its own navigation file. If the player changed maps,
             // save the current map's data and load the new map's data.
             int currentMapId = _memoryService.GetMapNumber();
-            bool mapChanged = currentMapId != _currentMapId;
+            bool mapChanged = currentMapId != _currentMapId && (currentMapId > 0 || !_dotOpeningController.HasEncounter);
             if (mapChanged)
             {
                 _connectionWatchdog.Reset();
@@ -4824,10 +4849,13 @@ namespace DriverScanTester.Services
             // Sorcerer/Mage white potion raises RUN speed instead, so that class reads run
             // speed and compares before and after each use. Both checks run at the
             // speed-potion interval.
-            PlayerClass playerClass = AllowSpeedPotionBuff
+            bool dotSweepActive = _dotOpeningController.IsOpeningActive;
+            PlayerClass playerClass = AllowSpeedPotionBuff && !dotSweepActive
                 ? ResolvePlayerClassForPotions()
                 : PlayerClass.Unknown;
-            bool speedPotionDue = AllowSpeedPotionBuff &&
+            bool mageBuffUsesKeySix = AutoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.VK_6) == true;
+            bool speedPotionDue = AllowSpeedPotionBuff && !dotSweepActive &&
+                (!mageBuffUsesKeySix || playerClass != PlayerClass.Unknown) &&
                 (playerClass == PlayerClass.Mage
                     ? _combatHandler.CheckRunSpeed(_memoryService, AutoBuffNow)
                     : _combatHandler.CheckAttackSpeed(_memoryService));
@@ -4867,11 +4895,11 @@ namespace DriverScanTester.Services
                 else if (plan.PressWhite)
                 {
                     _speedPotReserveLogged = false;
-                    await UseMageWhitePotionAsync(redPots, whitePots, token);
+                    await UseMageWhitePotionAsync(redPots, whitePots, mageBuffUsesKeySix, token);
                 }
             }
 
-            if (!mapChanged && await TryCastAutoBuffsAsync(token))
+            if (!dotSweepActive && !mapChanged && await TryCastAutoBuffsAsync(token))
                 return;
 
             var (currX, currY, success) = _memoryService.GetPlayerPosition();
@@ -4879,10 +4907,16 @@ namespace DriverScanTester.Services
                 ? pauseController.GetActiveElapsedTime()
                 : TimeSpan.FromMilliseconds(Environment.TickCount64);
             if (connectionTime is not { } activeTime)
+            {
+                if (dotSweepActive)
+                    PauseDotSweepInput();
                 return;
+            }
 
             if (!success)
             {
+                if (dotSweepActive)
+                    PauseDotSweepInput();
                 _connectionWatchdog.Reset();
                 if (_positionReadFailureSince is not { } readFailureStartedAt)
                 {
@@ -4901,12 +4935,20 @@ namespace DriverScanTester.Services
             // If movement/recovery input has been active but the server-side position
             // has not changed for a sustained period, the client may be disconnected.
             // Stop before running another combat, loot, or recovery action.
-            bool movementExpected = _isMovingForward || _isUnstuckRoutineActive || _reverseDiagonalRecovery.IsActive;
+            bool movementExpected = !dotSweepActive &&
+                (_isMovingForward || _isUnstuckRoutineActive || _reverseDiagonalRecovery.IsActive);
             if (_connectionWatchdog.Observe(movementExpected, currX, currY, activeTime))
             {
                 string reason = $"Player position did not advance for {BotConstants.Connection.NoMovementTimeoutMs / 1000.0:F0} seconds while movement was being requested; the game may be disconnected or unresponsive.";
                 StopForUnresponsiveGame(reason);
                 return;
+            }
+
+            if (dotSweepActive)
+            {
+                RefreshLootBarrier();
+                if (TryTickDotOpening(CurrentMode, currX, currY, token))
+                    return;
             }
 
             // ── Initial waypoint optimisation (first tick only) ──
@@ -5220,6 +5262,9 @@ namespace DriverScanTester.Services
                 }
             }
 
+            if (TryTickDotOpening(currentMode, currX, currY, token))
+                return;
+
             // Single authoritative combat-context read for both the active-grouping
             // cancellation and the observation gate below. A combat context exists only for a
             // CONFIRMED monster target (player/NPC/unknown targets never count).
@@ -5243,16 +5288,13 @@ namespace DriverScanTester.Services
                     return;
             }
 
-            bool dotOpeningCapable = IsDotOpeningCombatCapable();
             var combatAction = _combatHandler.EvaluateCombatAction(
                 _memoryService,
                 currentMode,
                 _isUnstuckRoutineActive,
                 currX,
                 currY,
-                () => ValidateCurrentTarget(),
-                dotOpeningCapable,
-                _dotOpeningController.IsOpeningActive);
+                () => ValidateCurrentTarget());
             if (combatAction == CombatAction.Unstuck || combatAction == CombatAction.RepositionAndRetry)
                 CancelMobGrouping($"{combatAction} has priority");
             if (combatAction == CombatAction.TargetRejected)
@@ -5338,7 +5380,6 @@ namespace DriverScanTester.Services
             switch (combatAction)
             {
                 case CombatAction.TabAfterKill:
-                    CancelDotOpening("target lost");
                     _resumeCombatSkillAfterGrouping = false;
                     // A kill starts a fresh SOD/SOP, target and normal-loot generation.
                     _postKillNormalLootWithheld = CurrentMode == BotMode.MoveAndAttackAndLoot &&
@@ -5418,10 +5459,9 @@ namespace DriverScanTester.Services
                     goto case CombatAction.TabTarget;
 
                 case CombatAction.TabTarget:
-                    CancelDotOpening("target lost");
                     _resumeCombatSkillAfterGrouping = false;
                     if ((currentMode == BotMode.MoveAndAttack || currentMode == BotMode.MoveAndAttackAndLoot) &&
-                        _isSkillThreeHeld &&
+                        (_isSkillThreeHeld || _dotOpeningController.HasEncounter) &&
                         _combatRetargetCameraStage == CombatRetargetCameraStage.None)
                     {
                         _log($"[CombatRetarget] Target lost after attack. Lowering camera to {CombatRetargetVeryLowCameraDistance}.");
@@ -5445,19 +5485,6 @@ namespace DriverScanTester.Services
                 case CombatAction.Attack:
                     _resumeCombatSkillAfterGrouping = false;
 
-                    // DoT opening: a confirmed new monster receives its skill-4 sequence
-                    // instead of the ordinary skill-3 hold. When the feature is not
-                    // applicable this returns false and the original behavior runs unchanged.
-                    if (await TryBeginOrResumeDotOpeningOnAttackAsync(currentMode, token))
-                    {
-                        if (token.IsCancellationRequested)
-                            return;
-                        if (_isMovingForward)
-                            StopMoving();
-                        await Task.Delay(BotConstants.Delays.CombatAttackWaitMs, token);
-                        return;
-                    }
-
                     // Extra safety check on every newly selected attack target: verify that
                     // no other-player marker (player pixels) is visible on screen with the
                     // camera zoomed out BEFORE the first attack swing is held.
@@ -5473,15 +5500,8 @@ namespace DriverScanTester.Services
                     return;
 
                 case CombatAction.CombatWait:
-                    // The DoT opening runs incrementally inside this tick loop. While skill 4
-                    // owns the sequence, the ordinary skill-3 hold/retry must not run.
-                    if (await TryTickDotOpeningAsync(currentMode, token))
-                    {
-                        if (token.IsCancellationRequested)
-                            return;
-                        await Task.Delay(BotConstants.Delays.CombatAttackWaitMs, token);
-                        return;
-                    }
+                    if (_dotOpeningController.IsDotted(targetId) && !_isSkillThreeHeld)
+                        HoldSkillThreeForTarget(targetId);
 
                     // A grouping walk released the existing combat-owned hold. Reacquire it
                     // here through MovementSystem once ordinary combat evaluation resumes.
@@ -5531,7 +5551,6 @@ namespace DriverScanTester.Services
 
             // Combat is over — release skill 3 if held
             ReleaseCombatKeys();
-            CancelDotOpening("combat disengaged");
 
             // ── Mandatory MoveAndAttackAndLoot barrier ──
             // This is the authoritative post-combat navigation gate. The old timestamp-
@@ -7590,7 +7609,7 @@ namespace DriverScanTester.Services
         {
             lock (_inputLock)
             {
-                if (Volatile.Read(ref _stopRequested) != 0 && desired != TurnKeyState.None)
+                if ((Volatile.Read(ref _stopRequested) != 0 || _dotOpeningController.IsOpeningActive) && desired != TurnKeyState.None)
                     desired = TurnKeyState.None;
                 TurnKeyState previous = _heldTurnKey;
                 (TurnKeyState release, TurnKeyState press) = GetTurnKeyTransition(previous, desired);
@@ -8158,7 +8177,7 @@ namespace DriverScanTester.Services
                     // aborted transition before resuming. Never carry a stuck count or
                     // a recovery state across the map boundary.
                     CancelWaypointSpecialRecovery();
-                    ResetStuckAndUnstuckState($"exp map restored {ExpectedMap}");
+                    ResetStuckAndUnstuckState($"exp map restored {ExpectedMap}", preserveDotEncounter: true);
                     ReleaseRecoveryOwnership($"expected map {ExpectedMap} re-confirmed");
                     _log($"[ExpMapGuard] expected={ExpectedMap} observed={snapshot.Map} route='{RouteLabel}' confirmation=restored — baselines reset, resuming.");
                 }
@@ -8187,6 +8206,7 @@ namespace DriverScanTester.Services
 
             if (_mapTransitionConsecutiveReads >= BotConstants.Delays.MapTransitionStableReadCount)
             {
+                CancelDotOpening("map transition confirmed");
                 _mapTransitionConfirmed = true;
                 ConfirmedTransitionMap = snapshot.Map;
                 _log($"[ExpMapGuard] expected={ExpectedMap} observed={snapshot.Map} route='{RouteLabel}' confirmation=confirmed.");
@@ -8204,6 +8224,7 @@ namespace DriverScanTester.Services
         /// </summary>
         private void HoldRouteForMapTransition(PlayerStateSnapshot observed)
         {
+            PauseDotSweepInput();
             AcquireRecoveryOwnership($"map transition hold (expected={ExpectedMap} observed={observed.Map})");
             CancelWaypointSpecialRecovery();
             CancelCombatGateWaypointReturn("map transition hold");
@@ -8220,7 +8241,7 @@ namespace DriverScanTester.Services
         /// and on map change, where bearings / stuck positions from the old map are invalid
         /// and continuing them in town is the bug (old Exp unstuck running on Repot map).
         /// </summary>
-        private void ResetStuckAndUnstuckState(string reason)
+        private void ResetStuckAndUnstuckState(string reason, bool preserveDotEncounter = false)
         {
             CancelCombatGateWaypointReturn($"route reset: {reason}");
             CancelMobGrouping($"unstuck state reset: {reason}");
@@ -8247,8 +8268,8 @@ namespace DriverScanTester.Services
             _routeResyncPendingAfterCombat = false;
             _attackSuppressedForCurrentWaypoint = false;
             ClearCombatGateTargetSuppression();
-            CancelDotOpening($"route reset: {reason}");
-            ClearDotOpeningRecoveryBlock();
+            if (!preserveDotEncounter)
+                CancelDotOpening($"route reset: {reason}");
             _combatHandler.ResetState();
             _resumeCombatSkillAfterGrouping = false;
             ResetPostKillRetargetState();
@@ -9460,7 +9481,7 @@ namespace DriverScanTester.Services
         {
             lock (_inputLock)
             {
-                if (Volatile.Read(ref _stopRequested) != 0)
+                if (Volatile.Read(ref _stopRequested) != 0 || _dotOpeningController.IsOpeningActive)
                     return false;
 
                 bool combatRecoveryBarrierAuthorization =
@@ -9530,7 +9551,7 @@ namespace DriverScanTester.Services
         {
             lock (_inputLock)
             {
-                if (Volatile.Read(ref _stopRequested) != 0)
+                if (Volatile.Read(ref _stopRequested) != 0 || _dotOpeningController.IsOpeningActive)
                     return;
 
                 if (_lootNavigationBarrierHoldsInput)
@@ -9642,6 +9663,7 @@ namespace DriverScanTester.Services
 
             try
             {
+                TryCleanup(() => CancelDotOpening("movement system stopped"), "DoT encounter reset");
                 TryCleanup(() => LootSystemRef?.SuspendForRecovery("movement system stopped"), "loot suspension");
                 TryCleanup(() => CancelMobGrouping("movement system stopped"), "mob grouping cancellation");
                 TryCleanup(() => CancelCombatGateWaypointReturn("movement system stopped"), "CombatGate return cancellation");
@@ -9783,731 +9805,6 @@ namespace DriverScanTester.Services
             ReleaseSkillThree();
         }
 
-        // ═══════════════════════════════════════════════════════════════════
-        //  DoT OPENING ATTACK (skill 4 → skill 3)
-        //  Tick-driven, EXP-loop only, Sorcerer/Archer only. The live class is
-        //  re-read before every authorization; every physical key press is
-        //  guarded by the same target-safety mechanism skill 3 uses.
-        // ═══════════════════════════════════════════════════════════════════
-
-        /// <summary>Pure gate: only the two attack waypoint modes may run the opener.</summary>
-        internal static bool IsDotOpeningCombatMode(BotMode mode) =>
-            mode == BotMode.MoveAndAttack || mode == BotMode.MoveAndAttackAndLoot;
-
-        private static bool IsValidDotOpeningSettings(DotOpeningSettings settings) =>
-            settings.IsValid;
-
-        /// <summary>
-        /// True only when the live class can authorize skill 4 right now. Used by the combat
-        /// handler to distinguish a genuine new monster from a target replacement that must
-        /// keep the original behavior (DoT disabled / unsupported class / non-EXP route).
-        /// </summary>
-        private bool IsDotOpeningCombatCapable()
-        {
-            if (!ExpHuntLoopMode ||
-                !_hasEnabledDotOpeningConfiguration ||
-                !IsDotOpeningCombatMode(CurrentMode))
-                return false;
-
-            PlayerClass liveClass = _memoryService.GetPlayerClass();
-            return BotProfile.IsDotOpeningClass(liveClass) &&
-                   _dotOpeningByClass != null &&
-                   _dotOpeningByClass.TryGetValue(liveClass, out DotOpeningSettings? settings) &&
-                   settings != null &&
-                   settings.Enabled &&
-                   IsValidDotOpeningSettings(settings);
-        }
-
-        /// <summary>
-        /// Reads the LIVE player class (never a cached one) and resolves its enabled settings.
-        /// A failed/unreadable class read returns false, which always falls back to skill 3.
-        /// </summary>
-        private bool TryResolveLiveDotOpeningPlan(
-            out PlayerClass playerClass,
-            out DotOpeningSettings? settings,
-            out string reason)
-        {
-            playerClass = PlayerClass.Unknown;
-            settings = null;
-            reason = string.Empty;
-
-            if (!ExpHuntLoopMode)
-            {
-                reason = "not the EXP loop";
-                return false;
-            }
-
-            if (!_hasEnabledDotOpeningConfiguration || _dotOpeningByClass == null)
-            {
-                reason = "DoT opening is not configured";
-                return false;
-            }
-
-            // Only read the live class when an enabled configuration exists: a disabled
-            // feature must not add any read/scan to ordinary combat.
-            playerClass = _memoryService.GetPlayerClass();
-
-            if (!BotProfile.IsDotOpeningClass(playerClass))
-            {
-                reason = $"class {playerClass} does not support DoT opening";
-                return false;
-            }
-
-            if (!_dotOpeningByClass.TryGetValue(playerClass, out DotOpeningSettings? candidate) || candidate == null)
-            {
-                reason = $"no DoT opening settings for {playerClass}";
-                return false;
-            }
-
-            if (!candidate.Enabled)
-            {
-                reason = $"DoT opening is disabled for {playerClass}";
-                return false;
-            }
-
-            if (!IsValidDotOpeningSettings(candidate))
-            {
-                reason = $"invalid DoT opening settings for {playerClass}";
-                return false;
-            }
-
-            settings = candidate;
-            return true;
-        }
-
-        private void EnsureDotOpeningConfigurationLogged(PlayerClass playerClass, DotOpeningSettings settings)
-        {
-            if (!_dotOpeningConfigLogged.Add(playerClass))
-                return;
-
-            _log($"[DoT] Enabled for {playerClass}, hold={settings.AttackDurationMs}ms after attack animation");
-        }
-
-        /// <summary>
-        /// Central pre-skill-4 safety gate. Keeps the hold and the transition to skill 3 bound to a valid target.
-        /// </summary>
-        private bool CanSendSkillFourNow(
-            BotMode currentMode,
-            int targetId,
-            PlayerClass playerClass,
-            DotOpeningSettings settings)
-        {
-            if (!ExpHuntLoopMode || !IsDotOpeningCombatMode(currentMode))
-                return false;
-
-            // Re-check the LIVE effective mode immediately before input: the asynchronous
-            // attack-start camera check can run while the route advances to OnlyMove.
-            if (!IsDotOpeningCombatMode(CurrentMode))
-                return false;
-
-            if (!BotProfile.IsDotOpeningClass(playerClass) || !settings.Enabled || !IsValidDotOpeningSettings(settings))
-                return false;
-
-            if (Volatile.Read(ref _stopRequested) != 0 ||
-                _gameUnresponsiveDetected ||
-                _isCityStuckFatal)
-                return false;
-
-            if (_isUnstuckRoutineActive ||
-                IsWaypointSpecialRecoveryActive ||
-                _combatGateReturnActive ||
-                _attackSuppressedForCurrentWaypoint)
-                return false;
-
-            if (IsMobGroupingSequenceActive)
-                return false;
-
-            if (!IsAutomaticLootDisabled)
-            {
-                LootSystem? loot = LootSystemRef;
-                if (loot != null && (loot.IsCollecting || loot.IsPinkScanPendingOrActive))
-                    return false;
-            }
-
-            if (_memoryService.GetSelectedTargetId() != targetId)
-                return false;
-
-            // Target id alone never authorizes an attack: the central classifier must confirm
-            // a real monster with trustworthy evidence.
-            CombatTargetValidation validation = ValidateCurrentTarget();
-            return validation.AttackAllowed && validation.TargetId == targetId;
-        }
-
-        /// <summary>
-        /// Runs the existing attack-start player-marker check once for the encounter and then
-        /// revalidates the selected target, because the camera adjustment is asynchronous and
-        /// the selection may have changed while it ran.
-        /// </summary>
-        private async Task<bool> EnsureDotOpeningMarkerCheckAsync(int targetId, CancellationToken token)
-        {
-            if (_dotOpeningMarkerCheckTargetId == targetId)
-                return true;
-
-            await RunAttackStartPlayerMarkerCheck(token);
-
-            if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
-                return false;
-
-            if (!IsDotOpeningCombatMode(CurrentMode))
-            {
-                CancelDotOpening($"combat mode changed to {CurrentMode} during attack-start check");
-                return false;
-            }
-
-            int afterTargetId = _memoryService.GetSelectedTargetId();
-            if (afterTargetId != targetId)
-            {
-                CancelDotOpening("target changed during attack-start check");
-                return false;
-            }
-
-            CombatTargetValidation validation = ValidateCurrentTarget();
-            if (!validation.AttackAllowed || validation.TargetId != targetId)
-            {
-                CancelDotOpening($"target not attackable after attack-start check ({validation.Kind})");
-                return false;
-            }
-
-            _dotOpeningMarkerCheckTargetId = targetId;
-            return true;
-        }
-
-        /// <summary>
-        /// Attack action handler for the DoT sequence. Returns true when the DoT feature owns
-        /// this attack tick (including a deliberate fallback to the existing skill-3 hold);
-        /// false means the caller must execute the original skill-3 Attack behavior.
-        /// </summary>
-        internal async Task<bool> TryBeginOrResumeDotOpeningOnAttackAsync(
-            BotMode currentMode,
-            CancellationToken token)
-        {
-            bool ownsSequence = _dotOpeningController.OwnsAttackSequence;
-            if (!ownsSequence && (!_hasEnabledDotOpeningConfiguration || !ExpHuntLoopMode))
-                return false; // fully disabled: zero extra reads/input/camera operations
-
-            if (!IsDotOpeningCombatMode(currentMode) || !ExpHuntLoopMode)
-            {
-                if (ownsSequence)
-                {
-                    int target = _dotOpeningController.ActiveTargetId;
-                    CancelDotOpeningForRemainderOfEncounter("combat context no longer supports DoT opening");
-                    _log($"[DoT] Falling back to ordinary combat for Target={target}.");
-                }
-                return false;
-            }
-
-            if (Volatile.Read(ref _stopRequested) != 0 ||
-                token.IsCancellationRequested ||
-                _gameUnresponsiveDetected ||
-                _isCityStuckFatal)
-            {
-                if (ownsSequence)
-                    CancelDotOpeningForRemainderOfEncounter("bot stopped or game unavailable");
-                return ownsSequence;
-            }
-
-            if (_isUnstuckRoutineActive || IsWaypointSpecialRecoveryActive || _combatGateReturnActive)
-            {
-                if (ownsSequence)
-                    CancelDotOpeningForRemainderOfEncounter("recovery owns combat input");
-                return ownsSequence;
-            }
-
-            if (IsMobGroupingSequenceActive)
-            {
-                if (ownsSequence)
-                    ReleaseSkillFour();
-
-                // Grouping may have intercepted the FIRST Attack action before the skill-4
-                // opener was initialized. Returning true here prevents the grouping resume
-                // flag from holding skill 3; the opener initializes through CombatWait once
-                // grouping releases combat.
-                return ownsSequence || IsDotOpeningCombatCapable();
-            }
-
-            if (!TryResolveLiveDotOpeningPlan(out PlayerClass playerClass, out DotOpeningSettings? settings, out string reason) ||
-                settings == null)
-            {
-                if (ownsSequence)
-                {
-                    int target = _dotOpeningController.ActiveTargetId;
-                    CancelDotOpeningForRemainderOfEncounter(reason);
-                    _log($"[DoT] Falling back to skill 3 for Target={target} ({reason}).");
-                    HoldSkillThree();
-                    return true;
-                }
-                return false;
-            }
-
-            int targetId = _memoryService.GetSelectedTargetId();
-            if (targetId <= 0)
-            {
-                if (ownsSequence)
-                    CancelDotOpening("target lost");
-                return false;
-            }
-
-            EnsureDotOpeningConfigurationLogged(playerClass, settings);
-
-            if (ownsSequence && _dotOpeningController.ActiveTargetId == targetId)
-            {
-                // Same monster: resume the existing phase, never restart the opening.
-                if (_dotOpeningController.ActiveClass != playerClass)
-                {
-                    CancelDotOpeningForRemainderOfEncounter("live class changed");
-                    _log($"[DoT] Falling back to skill 3 for Target={targetId} (live class changed).");
-                    HoldSkillThree();
-                    return true;
-                }
-
-                if (_dotOpeningController.IsMainAttackActive)
-                {
-                    HoldSkillThree();
-                    return true;
-                }
-
-                ReleaseSkillThree();
-                if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
-                    return true;
-                await DriveDotOpeningAsync(currentMode, token);
-                return true;
-            }
-
-            // A different monster was acquired (direct replacement or after a kill).
-            if (_dotOpeningBlockedTargetId == targetId)
-            {
-                if (ownsSequence)
-                    CancelDotOpening("target replaced by a recovery-blocked target");
-                LogDotOpeningFallback(targetId, "opening was cancelled by an earlier recovery");
-                HoldSkillThree();
-                return true;
-            }
-
-            // Release the previous target's input before checking the new target.
-            ReleaseCombatKeys();
-            if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
-                return true;
-
-            if (!TryResolveLiveDotOpeningPlan(out PlayerClass resolvedClass, out DotOpeningSettings? resolvedSettings, out string resolvedReason) ||
-                resolvedSettings == null ||
-                _memoryService.GetSelectedTargetId() != targetId)
-            {
-                CancelDotOpening(string.IsNullOrEmpty(resolvedReason)
-                    ? "target changed during attack-start check"
-                    : resolvedReason);
-                return true;
-            }
-
-            EnsureDotOpeningConfigurationLogged(resolvedClass, resolvedSettings);
-            _dotOpeningController.BeginEncounter(
-                targetId,
-                resolvedClass,
-                resolvedSettings.AttackDurationMs);
-
-            await DriveDotOpeningAsync(currentMode, token);
-            return true;
-        }
-
-        /// <summary>
-        /// CombatWait handler for the DoT sequence. Returns true when the feature owns the
-        /// tick (opening in progress, completed opening, or deliberate fallback). This is also
-        /// where an opening initializes when Mob Grouping intercepted the initial Attack
-        /// action before the switch executed.
-        /// </summary>
-        internal async Task<bool> TryTickDotOpeningAsync(BotMode currentMode, CancellationToken token)
-        {
-            bool ownsSequence = _dotOpeningController.OwnsAttackSequence;
-            if (!ownsSequence && (!_hasEnabledDotOpeningConfiguration || !ExpHuntLoopMode))
-                return false; // fully disabled: zero extra reads/input/camera operations
-
-            if (!IsDotOpeningCombatMode(currentMode) || !ExpHuntLoopMode)
-            {
-                if (ownsSequence)
-                {
-                    int target = _dotOpeningController.ActiveTargetId;
-                    CancelDotOpeningForRemainderOfEncounter($"combat mode {currentMode} does not support DoT opening");
-                    _log($"[DoT] Falling back to ordinary combat for Target={target}.");
-                }
-                return false;
-            }
-
-            if (Volatile.Read(ref _stopRequested) != 0 ||
-                token.IsCancellationRequested ||
-                _gameUnresponsiveDetected ||
-                _isCityStuckFatal)
-            {
-                if (ownsSequence)
-                    CancelDotOpeningForRemainderOfEncounter("bot stopped or game unavailable");
-                return ownsSequence;
-            }
-
-            if (_isUnstuckRoutineActive || IsWaypointSpecialRecoveryActive || _combatGateReturnActive)
-            {
-                if (ownsSequence)
-                    CancelDotOpeningForRemainderOfEncounter("recovery owns combat input");
-                return ownsSequence;
-            }
-
-            if (IsMobGroupingSequenceActive)
-            {
-                // Grouping owns movement: preserve progress, stop initiating skill 4 and never
-                // let the resume flag press skill 3 while the opening is incomplete. Even when
-                // the opener was not initialized yet (initial Attack intercepted by grouping),
-                // suppress skill 3 while an enabled DoT configuration applies.
-                if (ownsSequence)
-                    ReleaseSkillFour();
-                return ownsSequence || IsDotOpeningCombatCapable();
-            }
-
-            if (ownsSequence && !IsAutomaticLootDisabled)
-            {
-                LootSystem? loot = LootSystemRef;
-                if (loot != null && (loot.IsCollecting || loot.IsPinkScanPendingOrActive))
-                {
-                    ReleaseSkillFour();
-                    return true;
-                }
-            }
-
-            int targetId = _memoryService.GetSelectedTargetId();
-            if (targetId <= 0)
-            {
-                if (ownsSequence)
-                {
-                    CancelDotOpening("target lost");
-                    return true;
-                }
-                return false;
-            }
-
-            bool sameTarget = ownsSequence && _dotOpeningController.ActiveTargetId == targetId;
-
-            if (sameTarget)
-            {
-                // Keep the same monster's opening or continue its ongoing skill-3 attack.
-                if (_dotOpeningController.IsMainAttackActive)
-                {
-                    HoldSkillThree();
-                    _resumeCombatSkillAfterGrouping = false;
-                    CheckAttackKeyRetry(token);
-                    return true;
-                }
-
-                if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
-                    return true;
-                await DriveDotOpeningAsync(currentMode, token);
-                return true;
-            }
-
-            if (_dotOpeningBlockedTargetId == targetId)
-            {
-                if (ownsSequence)
-                    CancelDotOpening("target replaced by a recovery-blocked target");
-                LogDotOpeningFallback(targetId, "opening was cancelled by an earlier recovery");
-                HoldSkillThree();
-                return true;
-            }
-
-            // A new encounter (or the initial opening intercepted by grouping) needs the
-            // live class/settings now.
-            if (!TryResolveLiveDotOpeningPlan(out PlayerClass playerClass, out DotOpeningSettings? settings, out string reason) ||
-                settings == null)
-            {
-                if (ownsSequence)
-                {
-                    int target = _dotOpeningController.ActiveTargetId;
-                    CancelDotOpeningForRemainderOfEncounter(reason);
-                    _log($"[DoT] Falling back to skill 3 for Target={target} ({reason}).");
-                    HoldSkillThree();
-                    return true;
-                }
-                return false;
-            }
-
-            EnsureDotOpeningConfigurationLogged(playerClass, settings);
-
-            if (ownsSequence)
-            {
-                // Direct target replacement while an opening is active: discard the old
-                // progress. BeginEncounter below logs the target change.
-                _dotOpeningMarkerCheckTargetId = 0;
-            }
-
-            // Release the previous target's input before checking the new target.
-            ReleaseCombatKeys();
-            if (!await EnsureDotOpeningMarkerCheckAsync(targetId, token))
-                return true;
-
-            if (!TryResolveLiveDotOpeningPlan(out PlayerClass resolvedClass, out DotOpeningSettings? resolvedSettings, out string resolvedReason) ||
-                resolvedSettings == null ||
-                _memoryService.GetSelectedTargetId() != targetId)
-            {
-                CancelDotOpening(string.IsNullOrEmpty(resolvedReason)
-                    ? "target changed during attack-start check"
-                    : resolvedReason);
-                return true;
-            }
-
-            EnsureDotOpeningConfigurationLogged(resolvedClass, resolvedSettings);
-            _dotOpeningController.BeginEncounter(
-                targetId,
-                resolvedClass,
-                resolvedSettings.AttackDurationMs);
-
-            await DriveDotOpeningAsync(currentMode, token);
-            return true;
-        }
-
-        private async Task DriveDotOpeningAsync(BotMode currentMode, CancellationToken token)
-        {
-            if (!_dotOpeningController.IsOpeningActive)
-                return;
-
-            if (!TryResolveLiveDotOpeningPlan(out PlayerClass playerClass, out DotOpeningSettings? settings, out string reason) ||
-                settings == null)
-            {
-                int target = _dotOpeningController.ActiveTargetId;
-                CancelDotOpeningForRemainderOfEncounter(reason);
-                _log($"[DoT] Falling back to skill 3 for Target={target} ({reason}).");
-                HoldSkillThree();
-                return;
-            }
-
-            if (_dotOpeningController.ActiveClass != playerClass)
-            {
-                int target = _dotOpeningController.ActiveTargetId;
-                CancelDotOpeningForRemainderOfEncounter("live class changed");
-                _log($"[DoT] Falling back to skill 3 for Target={target} (live class changed).");
-                HoldSkillThree();
-                return;
-            }
-
-            int targetId = _dotOpeningController.ActiveTargetId;
-            if (_memoryService.GetSelectedTargetId() != targetId)
-            {
-                CancelDotOpening("target lost");
-                return;
-            }
-
-            if (!IsDotOpeningCombatMode(CurrentMode))
-            {
-                CancelDotOpening($"combat mode changed to {CurrentMode}");
-                return;
-            }
-
-            if (IsMobGroupingSequenceActive)
-            {
-                ReleaseSkillFour();
-                return;
-            }
-
-            if (Volatile.Read(ref _stopRequested) != 0 ||
-                token.IsCancellationRequested ||
-                _gameUnresponsiveDetected ||
-                _isCityStuckFatal)
-            {
-                CancelDotOpeningForRemainderOfEncounter("bot stopped or game unavailable");
-                return;
-            }
-
-            if (_isUnstuckRoutineActive || IsWaypointSpecialRecoveryActive || _combatGateReturnActive)
-            {
-                CancelDotOpeningForRemainderOfEncounter("recovery owns combat input");
-                return;
-            }
-
-            if (!IsAutomaticLootDisabled)
-            {
-                LootSystem? loot = LootSystemRef;
-                if (loot != null && (loot.IsCollecting || loot.IsPinkScanPendingOrActive))
-                {
-                    ReleaseSkillFour();
-                    return;
-                }
-            }
-
-            if (!CanSendSkillFourNow(currentMode, targetId, playerClass, settings))
-            {
-                CancelOrSuspendDotOpeningOnFailedSafety(currentMode, targetId);
-                return;
-            }
-
-            CombatAction recoveryAction = CombatAction.None;
-            (float X, float Y)? position = null;
-            lock (_inputLock)
-            {
-                if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0 ||
-                    MobGroupingPausePredicate?.Invoke() == true ||
-                    _memoryService.GetSelectedTargetId() != targetId)
-                {
-                    ReleaseSkillFour();
-                    return;
-                }
-
-                DateTime now = DotOpeningNowProvider();
-                if (_isSkillFourHeld)
-                {
-                    short? mana = _memoryService.TryGetMana(out short value) ? value : null;
-                    _dotOpeningController.ObserveMana(now, mana);
-                    position = ReadDotOpeningPosition();
-                    recoveryAction = _combatHandler.CheckAttackProgress(mana, position,
-                        _memoryService.GetCurrentAction(), now.ToLocalTime(), dotOpening: true);
-                }
-
-                if (recoveryAction == CombatAction.None && _dotOpeningController.CanSwitchToMainAttack(now))
-                {
-                    ReleaseSkillFour();
-                    _dotOpeningController.CompleteOpening();
-                    _resumeCombatSkillAfterGrouping = false;
-                    HoldSkillThreeForTarget(targetId);
-                }
-                else if (!_isSkillFourHeld)
-                {
-                    ReleaseSkillThree();
-                    position = ReadDotOpeningPosition();
-                    short? manaBeforePress = _memoryService.TryGetMana(out short mana) ? mana : null;
-                    _log("[Key] 4 down (DoT opening)");
-                    _isSkillFourHeld = true;
-                    try
-                    {
-                        SendSkillFourKeyEvent(keyUp: false);
-                        DateTime pressedAt = DotOpeningNowProvider();
-                        _dotOpeningController.StartHold(pressedAt, manaBeforePress);
-                        _combatHandler.NotifyDotAttackInputPressed(manaBeforePress, position, pressedAt.ToLocalTime());
-                    }
-                    catch
-                    {
-                        ReleaseSkillFour();
-                        throw;
-                    }
-                }
-            }
-
-            if (recoveryAction != CombatAction.None && position is { } recoveryPosition)
-            {
-                _log($"[Tick {_tickCount}] Combat: {recoveryAction} (DoT opening)");
-                await RunCombatRecoveryAsync(recoveryAction, recoveryPosition.X, recoveryPosition.Y, token);
-            }
-        }
-
-        private (float X, float Y)? ReadDotOpeningPosition()
-        {
-            var (x, y, success) = _memoryService.GetPlayerPosition();
-            return success ? (x, y) : null;
-        }
-
-        private void CancelOrSuspendDotOpeningOnFailedSafety(BotMode currentMode, int targetId)
-        {
-            if (!IsDotOpeningCombatMode(currentMode) ||
-                Volatile.Read(ref _stopRequested) != 0 ||
-                _isUnstuckRoutineActive ||
-                IsWaypointSpecialRecoveryActive ||
-                _combatGateReturnActive ||
-                _attackSuppressedForCurrentWaypoint)
-            {
-                CancelDotOpeningForRemainderOfEncounter("combat input no longer available");
-                return;
-            }
-
-            if (IsMobGroupingSequenceActive)
-            {
-                ReleaseSkillFour();
-                return;
-            }
-
-            if (_memoryService.GetSelectedTargetId() != targetId)
-            {
-                CancelDotOpening("target lost or changed");
-                return;
-            }
-
-            CombatTargetValidation validation = ValidateCurrentTarget();
-            if (!validation.AttackAllowed || validation.TargetId != targetId)
-            {
-                CancelDotOpening($"target no longer attackable ({validation.Kind})");
-                return;
-            }
-
-            // Loot/grouping or another temporary owner is active. Keep progress and let the
-            // next tick resume with normal spacing once the owner releases combat input.
-            ReleaseSkillFour();
-        }
-
-        private void ReleaseSkillFour()
-        {
-            lock (_inputLock)
-            {
-                if (!_isSkillFourHeld)
-                    return;
-
-                try
-                {
-                    _log("[Key] 4 up (DoT opening)");
-                    SendSkillFourKeyEvent(keyUp: true);
-                }
-                catch (Exception ex)
-                {
-                    _log($"[DoT] Skill 4 cleanup key-up failed: {ex.Message}");
-                }
-                _isSkillFourHeld = false;
-                _dotOpeningController.Suspend(DotOpeningNowProvider());
-                _combatHandler.ResetAttackProgress();
-            }
-        }
-
-        private void LogDotOpeningFallback(int targetId, string reason)
-        {
-            if (_dotOpeningFallbackLoggedTargetId == targetId)
-                return;
-            _dotOpeningFallbackLoggedTargetId = targetId;
-            _log($"[DoT] Falling back to skill 3 for Target={targetId} ({reason}).");
-        }
-
-        /// <summary>Cancels the sequence and forgets the per-encounter marker-check evidence.</summary>
-        internal void CancelDotOpening(string reason, bool log = true)
-        {
-            lock (_inputLock)
-            {
-                ReleaseSkillFour();
-                _dotOpeningMarkerCheckTargetId = 0;
-                _dotOpeningController.Cancel(reason, log);
-            }
-        }
-
-        /// <summary>
-        /// Cancels an ACTIVE opening because of a disruption (mode change, unreadable class,
-        /// attack suppression, ...). The same monster must not get a SECOND opening later,
-        /// so it continues with ordinary skill 3 until a different monster is acquired.
-        /// </summary>
-        private void CancelDotOpeningForRemainderOfEncounter(string reason)
-        {
-            int targetId = _dotOpeningController.ActiveTargetId;
-            if (targetId > 0)
-                _dotOpeningBlockedTargetId = targetId;
-            CancelDotOpening(reason);
-        }
-
-        /// <summary>
-        /// A combat recovery interrupted the encounter. The same monster must not receive
-        /// endless repeated skill-4 openings after an unsuccessful recovery, so it is marked
-        /// to continue with ordinary skill 3 if it is still selected afterward. A different
-        /// monster still gets its own fresh opening.
-        /// </summary>
-        internal void BlockDotOpeningForRecovery(string reason)
-        {
-            if (!_dotOpeningController.OwnsAttackSequence)
-                return;
-
-            _dotOpeningBlockedTargetId = _dotOpeningController.ActiveTargetId;
-            CancelDotOpening(reason);
-        }
-
-        private void ClearDotOpeningRecoveryBlock()
-        {
-            _dotOpeningBlockedTargetId = 0;
-            _dotOpeningFallbackLoggedTargetId = 0;
-        }
-
         protected virtual void SendSkillFourKeyEvent(bool keyUp)
             => GameInput.keybd_event(GameInput.VK_4, GameInput.SCAN_4,
                 keyUp ? (uint)GameInput.KEYEVENTF_KEYUP : 0u, 0);
@@ -10518,7 +9815,7 @@ namespace DriverScanTester.Services
         {
             lock (_inputLock)
             {
-                if (Volatile.Read(ref _stopRequested) != 0 || _isSkillThreeHeld)
+                if (Volatile.Read(ref _stopRequested) != 0 || _isSkillThreeHeld || _dotOpeningController.IsOpeningActive)
                     return;
 
                 // ── Central attack safety gate ──
@@ -10533,6 +9830,8 @@ namespace DriverScanTester.Services
                 }
 
                 _attackRetryTargetId = _memoryService.GetSelectedTargetId();
+                if (expectedTargetId > 0 && _attackRetryTargetId != expectedTargetId)
+                    return;
                 _attackRetryHasManaBaseline = _memoryService.TryGetMana(out short mana);
                 _log("[Key] 3 hold (attack skill)");
                 SendSkillThreeKeyEvent(keyUp: false);
@@ -10670,7 +9969,6 @@ namespace DriverScanTester.Services
             bool attackWasHeld = _isSkillThreeHeld;
 
             ReleaseCombatKeys();
-            CancelDotOpening("target rejected");
             CancelAttackKeyRetry($"target rejected ({validation.Kind})");
             _combatHandler.ResetState();
             CancelMobGrouping("combat target rejected");
@@ -10683,6 +9981,11 @@ namespace DriverScanTester.Services
                      $"Reason={validation.Kind} Source={validation.Source}.");
             }
 
+            ReportRejectedCombatPlayer(validation);
+        }
+
+        private void ReportRejectedCombatPlayer(CombatTargetValidation validation)
+        {
             if (validation.Kind == TargetEntityKind.OtherPlayer &&
                 validation.PlayerMarker is { } candidate &&
                 _reportedPlayerTargetId != validation.TargetId &&
@@ -11078,7 +10381,8 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            int selectedTargetId = _memoryService.GetSelectedTargetId();
+            if (!_memoryService.TryGetSelectedTargetId(out int selectedTargetId) && _dotOpeningController.HasEncounter)
+                return true;
             CombatTargetValidation validation = selectedTargetId > 0
                 ? ValidateCurrentTarget()
                 : default;
@@ -11113,7 +10417,11 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            int selectedTargetId = _memoryService.GetSelectedTargetId();
+            if (!_memoryService.TryGetSelectedTargetId(out int selectedTargetId) && _dotOpeningController.HasEncounter)
+            {
+                _dotSelectionSample = null;
+                return true;
+            }
             CombatTargetValidation validation = selectedTargetId > 0
                 ? ValidateCurrentTarget()
                 : default;
@@ -11135,6 +10443,10 @@ namespace DriverScanTester.Services
 
             if (_combatRetargetAwaitingSelection)
             {
+                if (_dotOpeningController.HasEncounter &&
+                    !ObserveDotSelection(Math.Max(0, selectedTargetId), DotOpeningNowProvider(), DotTargetSampleInterval))
+                    return true;
+
                 bool shouldRunPinkCheck = _postKillCloseTargetCheckPending &&
                     stage == CombatRetargetCameraStage.VeryLowSearch &&
                     CurrentMode == BotMode.MoveAndAttack &&
@@ -11167,6 +10479,7 @@ namespace DriverScanTester.Services
                     if (!TryApplyMovementCameraDistance(restoreCameraDistance))
                         return true;
                     ClearCombatRetargetSearch();
+                    CancelDotOpening("no available targets after combat retarget search");
                     // Post-kill order: the search ended without a mob, so the normal items
                     // found before may now be looted.
                     EndPostKillCloseMobCheck(releaseNormalLoot: true, "no mob selected at any retarget camera stage");
@@ -11178,6 +10491,7 @@ namespace DriverScanTester.Services
                 }
 
                 _combatRetargetAwaitingSelection = false;
+                _dotSelectionSample = null;
                 stage = _combatRetargetCameraStage;
             }
 

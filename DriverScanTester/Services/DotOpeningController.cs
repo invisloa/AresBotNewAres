@@ -1,109 +1,143 @@
-using System;
+﻿using System;
+using System.Collections.Generic;
 using DriverScanTester.Models;
 
 namespace DriverScanTester.Services
 {
     internal enum DotOpeningPhase
     {
-        Inactive,
-        OpeningWithSkill4,
-        MainAttackWithSkill3
+        WaitingForTarget,
+        Sweeping,
+        NormalCombat
     }
 
     internal sealed class DotOpeningController(Action<string> log)
     {
-        private DateTime? _timedHoldStartedAt;
+        private readonly HashSet<int> _dottedTargets = new();
+        private readonly Dictionary<int, int> _skippedTargets = new();
+        private DateTime? _holdStartedAt;
         private TimeSpan _remaining;
-        private bool _castConfirmed;
         private short? _lastMana;
-        private bool _isHoldingSkillFour;
 
         public DotOpeningPhase Phase { get; private set; }
+        public bool IsOpeningActive => Phase == DotOpeningPhase.Sweeping;
+        public bool HasEncounter => Phase != DotOpeningPhase.WaitingForTarget;
         public int ActiveTargetId { get; private set; }
-        public PlayerClass ActiveClass { get; private set; } = PlayerClass.Unknown;
-        public bool IsOpeningActive => Phase == DotOpeningPhase.OpeningWithSkill4;
-        public bool IsMainAttackActive => Phase == DotOpeningPhase.MainAttackWithSkill3;
-        public bool OwnsAttackSequence => Phase != DotOpeningPhase.Inactive;
-        public bool IsWaitingForManaDrop => !_castConfirmed && _isHoldingSkillFour;
+        public PlayerClass ActiveClass { get; private set; }
+        public bool CastConfirmed { get; private set; }
+        public int DottedTargetCount => _dottedTargets.Count;
+
+        public bool IsDotted(int targetId) => _dottedTargets.Contains(targetId);
+        public bool WasSkipped(int targetId) => _skippedTargets.ContainsKey(targetId);
 
         public void BeginEncounter(int targetId, PlayerClass playerClass, int durationMs)
         {
-            int previousTargetId = ActiveTargetId;
-            Phase = DotOpeningPhase.OpeningWithSkill4;
-            ActiveTargetId = targetId;
-            ActiveClass = playerClass;
-            _remaining = TimeSpan.FromMilliseconds(durationMs);
-            ResetHold();
-            _castConfirmed = false;
+            if (!HasEncounter)
+                log("[DoT] Encounter started.");
 
-            if (previousTargetId > 0 && previousTargetId != targetId)
-                log($"[DoT] Target changed {previousTargetId} -> {targetId}, new opening");
-            else
-                log($"[DoT] New target={targetId}, starting opening sequence");
+            ActiveClass = playerClass;
+            Phase = DotOpeningPhase.Sweeping;
+            _skippedTargets.Clear();
+            log("[DoT] Multi-target sweep started. Movement suspended.");
+            SelectTarget(targetId, durationMs);
+        }
+
+        public void SelectTarget(int targetId, int durationMs)
+        {
+            ActiveTargetId = targetId;
+            _remaining = TimeSpan.FromMilliseconds(durationMs);
+            _holdStartedAt = null;
+            _lastMana = null;
+            CastConfirmed = false;
+            if (targetId > 0)
+                log($"[DoT] Selected target: 0x{targetId:X8}.");
         }
 
         public void StartHold(DateTime now, short? manaBeforeKeyDown)
         {
-            _isHoldingSkillFour = true;
             _lastMana = manaBeforeKeyDown;
-            _timedHoldStartedAt = _castConfirmed ? now : null;
+            _holdStartedAt = CastConfirmed ? now : null;
         }
 
         public void ObserveMana(DateTime now, short? sampledMana)
         {
-            if (!IsWaitingForManaDrop || sampledMana is not short mana)
+            if (CastConfirmed || sampledMana is not short mana)
                 return;
 
             if (_lastMana is short previous && mana < previous)
             {
-                _castConfirmed = true;
-                _timedHoldStartedAt = now;
-                log($"[DoT] Target={ActiveTargetId}, mana dropped {previous} -> {mana}; holding skill 4 for {_remaining.TotalMilliseconds:F0} ms");
-                return;
+                CastConfirmed = true;
+                _holdStartedAt = now;
+                log($"[DoT] Target 0x{ActiveTargetId:X8} consumed mana. Holding skill 4 for {_remaining.TotalMilliseconds:F0} ms.");
             }
 
-            // Use the previous valid sample so regeneration does not hide a later drop.
             _lastMana = mana;
         }
 
-        public bool CanSwitchToMainAttack(DateTime now) =>
-            _remaining <= TimeSpan.Zero ||
-            (_timedHoldStartedAt is DateTime startedAt && now - startedAt >= _remaining);
+        public bool IsSequenceComplete(DateTime now) => CastConfirmed &&
+            (_remaining <= TimeSpan.Zero || (_holdStartedAt is DateTime startedAt && now - startedAt >= _remaining));
 
-        public void CompleteOpening()
+        public void RegisterTarget()
         {
-            Phase = DotOpeningPhase.MainAttackWithSkill3;
-            log($"[DoT] Target={ActiveTargetId}, opening complete; switching to skill 3");
+            _dottedTargets.Add(ActiveTargetId);
+            log($"[DoT] Target 0x{ActiveTargetId:X8} registered. Total dotted targets: {_dottedTargets.Count}.");
         }
 
-        public void Suspend(DateTime now)
+        public bool TrySkipTarget(int targetId, string reason)
         {
-            if (_timedHoldStartedAt is DateTime startedAt)
-                _remaining -= now - startedAt;
-            ResetHold();
+            // A skipped selection can be between the last new cast and a dotted mob.
+            // End an all-skipped cycle only after revisiting a skip without a new cast.
+            if (_skippedTargets.TryGetValue(targetId, out int dottedCount))
+            {
+                if (dottedCount == _dottedTargets.Count)
+                    return false;
+            }
+            else
+            {
+                log($"[DoT] Skipping target 0x{targetId:X8}: {reason}.");
+            }
+
+            _skippedTargets[targetId] = _dottedTargets.Count;
+            return true;
+        }
+
+        public void Suspend(DateTime? lastVerifiedAt)
+        {
+            if (_holdStartedAt is DateTime startedAt && lastVerifiedAt is DateTime verifiedAt && verifiedAt > startedAt)
+                _remaining -= verifiedAt - startedAt;
+            _holdStartedAt = null;
+            _lastMana = null;
+        }
+
+        public void FinishSweep(int targetId)
+        {
+            Phase = DotOpeningPhase.NormalCombat;
+            SelectTarget(0, 0);
+            _skippedTargets.Clear();
+            log($"[DoT] Previously dotted target 0x{targetId:X8} selected. Sweep completed with {_dottedTargets.Count} dotted targets.");
+            log("[DoT] Normal combat resumed. Movement enabled.");
+        }
+
+        public void InterruptSweep(string reason)
+        {
+            Phase = DotOpeningPhase.NormalCombat;
+            SelectTarget(0, 0);
+            _skippedTargets.Clear();
+            log($"[DoT] Sweep interrupted ({reason}). Movement enabled.");
         }
 
         public void Cancel(string reason, bool logCancellation = true)
         {
-            if (!OwnsAttackSequence)
+            if (!HasEncounter)
                 return;
 
-            string label = IsOpeningActive ? "opening" : "skill 3 sequence";
-            if (logCancellation)
-                log($"[DoT] Target={ActiveTargetId}, {label} cancelled: {reason}");
-
-            Phase = DotOpeningPhase.Inactive;
-            ActiveTargetId = 0;
+            Phase = DotOpeningPhase.WaitingForTarget;
             ActiveClass = PlayerClass.Unknown;
-            ResetHold();
-            _castConfirmed = false;
-        }
-
-        private void ResetHold()
-        {
-            _isHoldingSkillFour = false;
-            _timedHoldStartedAt = null;
-            _lastMana = null;
+            _dottedTargets.Clear();
+            _skippedTargets.Clear();
+            SelectTarget(0, 0);
+            if (logCancellation)
+                log($"[DoT] Encounter reset: {reason}.");
         }
     }
 }

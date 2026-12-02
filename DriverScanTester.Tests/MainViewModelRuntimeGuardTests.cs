@@ -16,7 +16,7 @@ namespace DriverScanTester.Tests
 
         internal static MainViewModel CreateAttached()
         {
-            var vm = new MainViewModel(startHotkeyListener: false);
+            var vm = new MainViewModel();
             SetField(vm, "_isAttached", true);
             return vm;
         }

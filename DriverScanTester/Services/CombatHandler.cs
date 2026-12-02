@@ -222,12 +222,6 @@ namespace DriverScanTester.Services
         /// only a confirmed monster may be attacked. Null keeps the legacy caller decision (the
         /// physical key press is still gated by MovementSystem.HoldSkillThree).
         /// </param>
-        /// <param name="dotOpeningCapable">
-        /// True when the live class + profile configuration + EXP route permit the DoT opening.
-        /// Only then is a direct target replacement reported as a fresh
-        /// <see cref="CombatAction.Attack"/>; disabled configurations keep the original behavior.
-        /// </param>
-        /// <param name="dotOpeningActive">Skill 4 owns startup timing and the hold for the active target.</param>
         /// <returns>A <see cref="CombatAction"/> describing what input to perform next.</returns>
         public CombatAction EvaluateCombatAction(
             GameMemoryService memoryService,
@@ -235,11 +229,9 @@ namespace DriverScanTester.Services
             bool isUnstuckActive,
             float currX,
             float currY,
-            CombatTargetSafety? targetSafety = null,
-            bool dotOpeningCapable = false,
-            bool dotOpeningActive = false) =>
+            CombatTargetSafety? targetSafety = null) =>
             EvaluateCombatAction(memoryService, currentMode, isUnstuckActive, currX, currY,
-                targetSafety == null ? null : () => targetSafety.Validate(), dotOpeningCapable, dotOpeningActive);
+                targetSafety == null ? null : () => targetSafety.Validate());
 
         internal CombatAction EvaluateCombatAction(
             GameMemoryService memoryService,
@@ -247,9 +239,7 @@ namespace DriverScanTester.Services
             bool isUnstuckActive,
             float currX,
             float currY,
-            Func<CombatTargetValidation>? validateTarget,
-            bool dotOpeningCapable,
-            bool dotOpeningActive = false)
+            Func<CombatTargetValidation>? validateTarget)
         {
             if (_externallySuspended)
                 return CombatAction.None;
@@ -323,7 +313,7 @@ namespace DriverScanTester.Services
                 // straight back to it (common when only one mob is nearby), which used to
                 // restart the full stall window. Skip it once and cycle the target instead so
                 // another mob or normal route movement gets control immediately.
-                if (_avoidTargetId == targetId && DateTime.Now < _avoidTargetUntil)
+                if (IsAvoidingTarget(targetId))
                 {
                     if ((DateTime.Now - _lastMoveModeTabTime).TotalMilliseconds >= AVOID_TARGET_TAB_INTERVAL_MS)
                     {
@@ -344,22 +334,16 @@ namespace DriverScanTester.Services
                     return CombatAction.None;
                 }
 
-                // Start fresh progress tracking for each monster. A direct replacement
-                // keeps the held key unless the new monster needs a DoT opening.
+                // A direct target replacement keeps the held key and starts fresh progress tracking.
                 bool targetChanged = _currentTargetId > 0 && _currentTargetId != targetId;
                 if (!_wasAttacking || targetChanged)
                 {
-                    bool needsAttack = !_wasAttacking || dotOpeningCapable;
+                    bool needsAttack = !_wasAttacking;
                     StartAttackEpisode(targetId, currX, currY);
                     if (needsAttack)
                         return CombatAction.Attack;
                 }
                 _currentTargetId = targetId;
-
-                // While skill 4 is held, the opener runs CheckAttackProgress with its
-                // own input baseline. Keep the skill-3 idle-as-death check out of the opener.
-                if (dotOpeningActive)
-                    return CombatAction.CombatWait;
 
                 // ── Unified idle/stuck detection ──
                 // If a mob is still selected, require continuous idle action (0/25/1)
@@ -415,10 +399,9 @@ namespace DriverScanTester.Services
             return EvaluateTargetCycle();
         }
 
-        internal CombatAction CheckAttackProgress(short? sampledMana, (float X, float Y)? position, byte currentAction,
-            DateTime now, bool dotOpening = false)
+        private CombatAction CheckAttackProgress(short? sampledMana, (float X, float Y)? position, byte currentAction,
+            DateTime now)
         {
-            string attackLabel = dotOpening ? "[DoT] Skill 4 attack" : "[Combat] Attack";
             // Track whether the held skill produced any attack animation. A completely idle
             // action byte after the key press is strong evidence that the game rejected
             // the attack (unreachable target / stale selection), not that the swing is
@@ -468,7 +451,7 @@ namespace DriverScanTester.Services
                 _lastMovementProgressAt < _attackInputAt)
             {
                 double waitedMs = (now - _attackInputAt).TotalMilliseconds;
-                _log($"{attackLabel} input produced no animation for {waitedMs:F0}ms and no mana " +
+                _log($"[Combat] Attack input produced no animation for {waitedMs:F0}ms and no mana " +
                      $"was consumed — the game rejected the attack. player=({currX:F1},{currY:F1}), " +
                      $"target={_currentTargetId}, action={currentAction}, lastMana={_lastManaValue}. " +
                      $"Repositioning / cycling the unreachable target.");
@@ -503,7 +486,7 @@ namespace DriverScanTester.Services
                         ? $"({_movementProgressAnchor.Value.X:F1},{_movementProgressAnchor.Value.Y:F1})"
                         : "none";
 
-                    _log($"{attackLabel} not connecting for {(now - lastProgressAt).TotalMilliseconds:F0}ms — " +
+                    _log($"[Combat] Attack not connecting for {(now - lastProgressAt).TotalMilliseconds:F0}ms — " +
                          $"sinceLastManaConsumption={sinceManaMs:F0}ms, sinceMovementProgress={sinceMovementMs:F0}ms, " +
                          $"player=({currX:F1},{currY:F1}), progressAnchor={anchorText}, anchorDisplacement={anchorDisplacement:F2}, " +
                          $"requiredMovement={COMBAT_MANA_STUCK_MOVE_PROGRESS:F1}, lastMana={_lastManaValue}. " +
@@ -530,8 +513,7 @@ namespace DriverScanTester.Services
                 (now - _lastManaChangeAt).TotalMilliseconds >= COMBAT_STUCK_TIMEOUT_MS &&
                 (now - _lastCombatPosChangeAt).TotalMilliseconds >= COMBAT_STUCK_TIMEOUT_MS)
             {
-                string positionLabel = dotOpening ? "[DoT] Skill 4 position" : "[Combat] Position";
-                _log($"{positionLabel} and mana unchanged for {COMBAT_STUCK_TIMEOUT_MS:F0}ms while a mob is selected — attack not consuming mana, player is stuck. Starting standard unstuck.");
+                _log($"[Combat] Position and mana unchanged for {COMBAT_STUCK_TIMEOUT_MS:F0}ms while a mob is selected — attack not consuming mana, player is stuck. Starting standard unstuck.");
                 MarkCurrentTargetUnreachable();
                 return CombatAction.Unstuck;
             }
@@ -675,15 +657,6 @@ namespace DriverScanTester.Services
         public void NotifyAttackInputPressed(short? manaBeforePress = null) =>
             StartAttackInputWatch(manaBeforePress, DateTime.Now);
 
-        internal void NotifyDotAttackInputPressed(short? manaBeforePress, (float X, float Y)? position, DateTime now)
-        {
-            ResetAttackProgress();
-            StartAttackInputWatch(manaBeforePress, now);
-            _movementProgressAnchor = position;
-            _lastCombatPos = position;
-            _lastCombatPosChangeAt = position.HasValue ? now : DateTime.MinValue;
-        }
-
         private void StartAttackInputWatch(short? manaBeforePress, DateTime now)
         {
             _attackInputAt = now;
@@ -761,14 +734,19 @@ namespace DriverScanTester.Services
             return CombatAction.RepositionAndRetry;
         }
 
+        internal bool IsAvoidingTarget(int targetId) => targetId == _avoidTargetId && DateTime.Now < _avoidTargetUntil;
+
+        internal void AvoidTarget(int targetId)
+        {
+            _avoidTargetId = targetId;
+            _avoidTargetUntil = DateTime.Now.AddSeconds(AVOID_TARGET_SECONDS);
+            _avoidTargetLogged = false;
+        }
+
         private void MarkCurrentTargetUnreachable()
         {
             if (_currentTargetId > 0)
-            {
-                _avoidTargetId = _currentTargetId;
-                _avoidTargetUntil = DateTime.Now.AddSeconds(AVOID_TARGET_SECONDS);
-                _avoidTargetLogged = false;
-            }
+                AvoidTarget(_currentTargetId);
 
             _attackInputAt = DateTime.MinValue;
             _attackAnimationObserved = false;
@@ -791,7 +769,7 @@ namespace DriverScanTester.Services
         /// replacement) so stale mana/position progress from the previous monster cannot
         /// authorize or suppress an action against the new one.
         /// </summary>
-        private void StartAttackEpisode(int targetId, float currX, float currY)
+        internal void StartAttackEpisode(int targetId, float currX, float currY)
         {
             _wasAttacking = true;
             _currentTargetId = targetId;

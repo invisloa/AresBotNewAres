@@ -13,15 +13,13 @@ using Xunit;
 namespace DriverScanTester.Tests
 {
     /// <summary>
-    /// Verifies the timed skill-4 hold and skill-3 handoff with a deterministic clock
-    /// and recorded keyboard events.
+    /// Exercises profile compatibility and the combat update with a simulated client.
     /// </summary>
     public sealed class DotOpeningTests
     {
         private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
         private const int MonsterA = 700;
         private const int MonsterB = 701;
-        private const int PlayerTargetId = 9_000_000;
 
         // ─────────────────────────── profile model / persistence ───────────────────────────
 
@@ -178,907 +176,591 @@ namespace DriverScanTester.Tests
             Assert.Equal(DotOpeningSettings.DefaultAttackDurationMs, editor.DotOpeningAttackDurationMs);
         }
 
-        // ─────────────────────────── controller state machine ───────────────────────────
-
-        [Fact]
-        public void Controller_StartsOnceOnTheFirstDropFromThePreviousValidManaSample()
-        {
-            var controller = new DotOpeningController(_ => { });
-            DateTime start = new TestClock().Now;
-            controller.BeginEncounter(MonsterA, PlayerClass.Mage, 500);
-            controller.StartHold(start, manaBeforeKeyDown: 1400);
-
-            controller.ObserveMana(start.AddMilliseconds(100), sampledMana: null);
-            controller.ObserveMana(start.AddMilliseconds(400), sampledMana: 1400);
-            controller.ObserveMana(start.AddMilliseconds(500), sampledMana: 1420);
-            Assert.False(controller.CanSwitchToMainAttack(start.AddMilliseconds(600)));
-
-            controller.ObserveMana(start.AddMilliseconds(800), sampledMana: 1410);
-            controller.ObserveMana(start.AddMilliseconds(1100), sampledMana: 1390);
-            Assert.False(controller.CanSwitchToMainAttack(start.AddMilliseconds(1299)));
-            Assert.True(controller.CanSwitchToMainAttack(start.AddMilliseconds(1300)));
-        }
-
-        [Fact]
-        public void Controller_FirstReadableManaIsABaselineAndZeroCanBeARealDrop()
-        {
-            var controller = new DotOpeningController(_ => { });
-            DateTime start = new TestClock().Now;
-            controller.BeginEncounter(MonsterA, PlayerClass.Mage, 500);
-            controller.StartHold(start, manaBeforeKeyDown: null);
-
-            controller.ObserveMana(start.AddMilliseconds(100), sampledMana: 10);
-            Assert.False(controller.CanSwitchToMainAttack(start.AddMilliseconds(700)));
-            controller.ObserveMana(start.AddMilliseconds(800), sampledMana: 0);
-            Assert.True(controller.CanSwitchToMainAttack(start.AddMilliseconds(1300)));
-        }
-
-        [Fact]
-        public void Controller_DirectTargetChange_DiscardsOldProgress()
-        {
-            var log = new LogSink();
-            var controller = new DotOpeningController(log.Add);
-            DateTime now = new TestClock().Now;
-            controller.BeginEncounter(MonsterA, PlayerClass.Mage, 500);
-            controller.StartHold(now, manaBeforeKeyDown: 1400);
-            controller.ObserveMana(now, sampledMana: 1390);
-            Assert.True(controller.CanSwitchToMainAttack(now.AddMilliseconds(500)));
-
-            controller.BeginEncounter(MonsterB, PlayerClass.Archer, 900);
-            Assert.Equal(MonsterB, controller.ActiveTargetId);
-            Assert.Equal(PlayerClass.Archer, controller.ActiveClass);
-            Assert.False(controller.CanSwitchToMainAttack(now.AddMilliseconds(500)));
-            Assert.Contains(log.Snapshot(), l => l.Contains("Target changed 700 -> 701, new opening"));
-        }
-
-        // ─────────────────────────── integration: attack sequence ───────────────────────────
-
         [Theory]
-        [InlineData(BotConstants.ActionValues.Attacking)]
-        [InlineData(139)]
-        [InlineData(BotConstants.ActionValues.AttackingNoWeapon)]
-        public async Task SkillFourWaitsThroughApproachAndAnimationThenHoldsForThreeSecondsAfterManaDrops(byte attackAction)
+        [InlineData(1, 0)]
+        [InlineData(2, 0)]
+        [InlineData(5, 0)]
+        [InlineData(5, 1)]
+        [InlineData(14, 0)]
+        public async Task SweepDotsEveryDistinctIdBeforeNormalAttack(int mobs, int returnIndex)
         {
-            var clock = new TestClock();
-            var memory = new FakeMemory { Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 3000);
+            var client = new FakeClient();
+            // Every mob has the same attack observations and differs only in the selected ID.
+            int[] targets = Enumerable.Range(MonsterA, mobs).ToArray();
+            client.TabResults.EnqueueAll(targets.Skip(1).Append(targets[returnIndex]));
+            var rig = new DotOpeningRig(client);
 
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            clock.Advance(800);
-            memory.Action = 127;
-            memory.X += 2;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            clock.Advance(200);
-            memory.Action = attackAction;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-
-            clock.Advance(2100);
-            memory.X += 2;
-            memory.Mana = 1420;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            clock.Advance(500);
-            memory.Mana = 1410;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            clock.Advance(2999);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            clock.Advance(1);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
-            Assert.True(rig.DotOpeningController.IsMainAttackActive);
-        }
-
-        [Theory]
-        [InlineData(137, true, 2000, "Skill 4 attack not connecting", "RepositionAndRetry")]
-        [InlineData(137, false, 10000, "Skill 4 position and mana unchanged", "Unstuck")]
-        [InlineData(25, true, 1500, "Skill 4 attack input produced no animation", "RepositionAndRetry")]
-        public async Task SkillFourUsesTheNormalWatchdogAndRecoversBeforeTryingSkillThree(
-            byte action, bool manaReadable, int timeoutMs, string diagnostic, string recoveryAction)
-        {
-            var clock = new TestClock();
-            var log = new LogSink();
-            var memory = new FakeMemory { Target = MonsterA, Mana = manaReadable ? (short)1400 : null };
-            var rig = CreateRig(memory, log);
-            rig.AllowSpeedPotionBuff = false;
-            rig.InternalRepotEnabled = false;
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            await rig.Update(CancellationToken.None);
-            memory.Action = action;
-            memory.Mana = manaReadable ? (short)1420 : null;
-            clock.Advance(timeoutMs - 1);
-            await rig.Update(CancellationToken.None);
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            clock.Advance(1);
-            await rig.Update(CancellationToken.None);
-            Assert.Equal(new[] { "4-down", "4-up" }, rig.Events);
-            Assert.Contains(log.Snapshot(), line => line.Contains(diagnostic));
-            Assert.Contains(log.Snapshot(), line => line.Contains($"{recoveryAction} (DoT opening)"));
-            Assert.Contains(log.Snapshot(), line => line.Contains("starting standard unstuck"));
-        }
-
-        [Fact]
-        public async Task ManaDropAtTheStallDeadlineStartsTheConfiguredHold()
-        {
-            var clock = new TestClock();
-            var log = new LogSink();
-            var memory = new FakeMemory { Target = MonsterA, Action = 137 };
-            var rig = CreateRig(memory, log);
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 1000);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            clock.Advance(1000);
-            memory.Mana = 1420;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            clock.Advance(1000);
-            memory.Mana = 1414;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            clock.Advance(999);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            clock.Advance(1);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
-            Assert.Contains(log.Snapshot(), line => line.Contains("mana dropped 1420 -> 1414"));
-            Assert.DoesNotContain(log.Snapshot(), line => line.Contains("attack not connecting"));
-        }
-
-        [Fact]
-        public async Task ArcherUsesItsOwnIndependentSettings()
-        {
-            var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Archer, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = new Dictionary<PlayerClass, DotOpeningSettings>
+            foreach (int target in targets)
             {
-                [PlayerClass.Mage] = new() { Enabled = true, AttackDurationMs = 500 },
-                [PlayerClass.Archer] = new() { Enabled = true, AttackDurationMs = 900 }
-            };
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            memory.Mana = 1390;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-
-            clock.Advance(899);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            clock.Advance(1);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
-        }
-
-        [Fact]
-        public async Task DisabledOrLegacyConfiguration_UsesOriginalSkill3Only()
-        {
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: false, durationMs: 1000);
-
-            Assert.False(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(0, rig.SkillFourPresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-
-            // The original Attack branch then holds skill 3.
-            Invoke(rig, "HoldSkillThree");
-            Assert.Equal(1, rig.SkillThreePresses);
-        }
-
-        [Theory]
-        [InlineData(BotConstants.PlayerClassIds.Knight)]
-        [InlineData(BotConstants.PlayerClassIds.Spear)]
-        public async Task KnightAndSpear_NeverPressSkill4(int classId)
-        {
-            var memory = new FakeMemory { ClassId = classId, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 1000);
-
-            Assert.False(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(0, rig.SkillFourPresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-        }
-
-        [Fact]
-        public async Task UnknownOrUnreadableClass_NeverPressSkill4()
-        {
-            var memory = new FakeMemory { ClassId = null, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.False(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(0, rig.SkillFourPresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-        }
-
-        [Fact]
-        public async Task DirectTargetReplacement_StartsFreshOpeningForNewMonster()
-        {
-            var clock = new TestClock();
-            var log = new LogSink();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, log);
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 600);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            clock.Advance(600);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-
-            // Direct A → B replacement (no empty-target interval).
-            memory.Target = MonsterB;
-            clock.Advance(600);
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-
-            Assert.Equal(MonsterB, rig.DotOpeningController.ActiveTargetId);
-            Assert.Equal(new[] { "4-down", "4-up", "4-down" }, rig.Events);
-            Assert.Contains(log.Snapshot(), l => l.Contains("Target changed 700 -> 701, new opening"));
-        }
-
-        [Fact]
-        public async Task SameMonsterAcrossRepeatedTicks_NeverRestartsTheOpening()
-        {
-            var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            // Repeated Attack/CombatWait evaluations for the same monster do not restart.
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            clock.Advance(500);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down" }, rig.Events);
-        }
-
-        [Fact]
-        public async Task NewTargetAfterKill_StartsNewOpening()
-        {
-            var clock = new TestClock();
-            var log = new LogSink();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, log);
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            // The monster dies/loses selection while its opening is incomplete.
-            memory.Target = 0;
-            clock.Advance(300);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-            Assert.Equal(1, rig.SkillFourReleases);
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.Contains(log.Snapshot(), l => l.Contains("[DoT] Target=700, opening cancelled: target lost"));
-
-            // The next acquired monster gets a completely fresh opening.
-            memory.Target = MonsterB;
-            clock.Advance(1000);
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(MonsterB, rig.DotOpeningController.ActiveTargetId);
-            Assert.Equal(2, rig.SkillFourPresses);
-        }
-
-        [Fact]
-        public async Task MonsterDiesDuringOpening_ReleasesSkillFourWithoutPressingSkillThree()
-        {
-            var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            memory.Target = 0;
-            clock.Advance(5000);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-            Assert.Equal(1, rig.SkillFourReleases);
-        }
-
-        [Fact]
-        public async Task TargetBecomingPlayer_NeverReceivesFurtherAttackInput()
-        {
-            var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            memory.Target = PlayerTargetId;
-            clock.Advance(500);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-            Assert.Equal(1, rig.SkillFourReleases);
-        }
-
-        [Fact]
-        public async Task GroupingReleasesSkillFourAndResumesForTheRemainingDuration()
-        {
-            var clock = new TestClock();
-            var memory = new FakeMemory { Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            memory.Mana = 1390;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            clock.Advance(200);
-
-            SetMobGroupingState(rig, MobGroupingState.GroupingMove);
-            Invoke(rig, "StartMobGroupingMove", new MobGroupingDecision(MobGroupingDirective.StartMove));
-            clock.Advance(2000);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down", "4-up" }, rig.Events);
-
-            SetMobGroupingState(rig, MobGroupingState.Idle);
-            Invoke(rig, "FinishMobGroupingOwnership", true, clock.Now);
-            memory.Mana = 1410;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            clock.Advance(299);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down", "4-up", "4-down" }, rig.Events);
-
-            clock.Advance(1);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down", "4-up", "4-down", "4-up", "3-down" }, rig.Events);
-        }
-
-        [Fact]
-        public async Task GroupingInterceptsInitialAttack_OpenerStillInitializesThroughCombatWait()
-        {
-            var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            // Grouping starts BEFORE the first Attack switch executes: the controller has not
-            // been initialized yet, but the grouping resume flag is already armed.
-            SetMobGroupingState(rig, MobGroupingState.GroupingMove);
-            Invoke(rig, "StartMobGroupingMove", new MobGroupingDecision(MobGroupingDirective.StartMove));
-
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(0, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-
-            // Combat resumes through CombatWait: start the opener instead of holding skill 3.
-            SetMobGroupingState(rig, MobGroupingState.Idle);
-            Invoke(rig, "FinishMobGroupingOwnership", true, clock.Now);
-
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.Equal(MonsterA, rig.DotOpeningController.ActiveTargetId);
-        }
-
-        [Fact]
-        public async Task BotStopDuringOpening_StopsAllFurtherSkill4Input()
-        {
-            var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            rig.Stop();
-            clock.Advance(2000);
-
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-            Assert.Equal(1, rig.SkillFourReleases);
-        }
-
-        [Fact]
-        public async Task SwitchingToOnlyMoveDuringOpening_StopsSkill4()
-        {
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            Assert.False(await rig.TryTickDotOpeningAsync(BotMode.OnlyMove, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-            Assert.Equal(1, rig.SkillFourReleases);
-
-            // Returning to the attack mode must not restart the interrupted opening for the
-            // SAME monster; ordinary skill 3 continues instead.
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
-        }
-
-        [Fact]
-        public async Task UnreadableLiveClassReleasesSkillFourAndFallsBackToSkillThree()
-        {
-            var memory = new FakeMemory { Target = MonsterA };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            memory.ClassId = null;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
-
-            memory.ClassId = BotConstants.PlayerClassIds.Mage;
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
-        }
-
-        [Fact]
-        public async Task RecoveryInterruption_BlocksRepeatedOpenersForTheSameMonster()
-        {
-            var clock = new TestClock();
-            var log = new LogSink();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var rig = CreateRig(memory, log);
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            rig.BlockDotOpeningForRecovery("combat unstuck recovery");
-            clock.Advance(5000);
-
-            // The same stuck monster is reselected after recovery: ordinary skill 3, no loop
-            // of fresh skill-4 openings.
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-            Assert.Equal(1, rig.SkillThreePresses);
-            Assert.False(rig.DotOpeningController.OwnsAttackSequence);
-            Assert.Equal(1, rig.SkillFourReleases);
-            Assert.Contains(log.Snapshot(), l => l.Contains("Falling back to skill 3 for Target=700"));
-
-            // A genuinely different monster still receives its own opening.
-            memory.Target = MonsterB;
-            clock.Advance(1000);
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(2, rig.SkillFourPresses);
-            Assert.Equal(MonsterB, rig.DotOpeningController.ActiveTargetId);
-        }
-
-        [Fact]
-        public async Task Skill3Retry_IsSuppressedDuringOpening_AndWorksAfterOpening()
-        {
-            var clock = new TestClock();
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA, Mana = 1400 };
-            var rig = CreateRig(memory, new LogSink());
-            rig.DotOpeningNowProvider = () => clock.Now;
-            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            Invoke(rig, "CheckAttackKeyRetry", CancellationToken.None);
-            Assert.Equal(0, rig.SkillThreePresses);
-            Assert.Equal(1, rig.SkillFourPresses);
-
-            memory.Mana = 1390;
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            clock.Advance(500);
-            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(1, rig.SkillThreePresses);
-
-            // Existing one-second skill-3 retry still applies after the opening.
-            memory.Action = 25;
-            AgeAttackRetry(rig);
-            Invoke(rig, "CheckAttackKeyRetry", CancellationToken.None);
-            Assert.Equal(2, rig.SkillThreePresses);
-            Assert.Equal(1, rig.SkillFourPresses);
-        }
-
-        [Fact]
-        public async Task NonExpRouteAndNonCombatMode_NeverPressSkill4()
-        {
-            var memory = new FakeMemory { ClassId = BotConstants.PlayerClassIds.Mage, Target = MonsterA };
-            var nonExpRig = CreateRig(memory, new LogSink(), expHuntLoop: false);
-            nonExpRig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-
-            Assert.False(await nonExpRig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            Assert.Equal(0, nonExpRig.SkillFourPresses);
-
-            var expRig = CreateRig(memory, new LogSink());
-            expRig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
-            Assert.False(await expRig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.OnlyMove, CancellationToken.None));
-            Assert.Equal(0, expRig.SkillFourPresses);
-        }
-
-        // ─────────────────────────── combat handler target identity ───────────────────────────
-
-        [Fact]
-        public void CombatHandler_SameMonster_DoesNotReturnAttackTwice()
-        {
-            var stub = new CombatMemory { Target = MonsterA };
-            var safety = CombatSafetyFixtures.WithPresence(
-                () => stub.Target, new StubCombatPlayerPresenceScanner());
-            var handler = new CombatHandler(_ => { });
-            GameMemoryService memory = stub.Create();
-
-            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, safety));
-            Assert.Equal(CombatAction.CombatWait, Evaluate(handler, memory, safety));
-        }
-
-        [Fact]
-        public void CombatHandler_DirectMonsterReplacement_ReturnsAttackWhenDotIsCapable()
-        {
-            var stub = new CombatMemory { Target = MonsterA };
-            var safety = CombatSafetyFixtures.WithPresence(
-                () => stub.Target, new StubCombatPlayerPresenceScanner());
-            var handler = new CombatHandler(_ => { });
-            GameMemoryService memory = stub.Create();
-
-            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, safety, dotOpeningCapable: true));
-            Assert.Equal(CombatAction.CombatWait, Evaluate(handler, memory, safety, dotOpeningCapable: true));
-
-            stub.Target = MonsterB;
-            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, safety, dotOpeningCapable: true));
-        }
-
-        [Fact]
-        public void CombatHandler_DirectMonsterReplacement_KeepsOriginalBehaviorWhenDotIsDisabled()
-        {
-            var stub = new CombatMemory { Target = MonsterA };
-            var safety = CombatSafetyFixtures.WithPresence(
-                () => stub.Target, new StubCombatPlayerPresenceScanner());
-            var handler = new CombatHandler(_ => { });
-            GameMemoryService memory = stub.Create();
-
-            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, safety, dotOpeningCapable: false));
-            stub.Target = MonsterB;
-            Assert.Equal(CombatAction.CombatWait, Evaluate(handler, memory, safety, dotOpeningCapable: false));
-        }
-
-        [Fact]
-        public void CombatHandler_ActiveDotOpeningDefersSkillThreeWatchdogsAndStillDetectsLostTarget()
-        {
-            var stub = new CombatMemory { Target = MonsterA, Action = 0 };
-            var safety = CombatSafetyFixtures.WithPresence(
-                () => stub.Target, new StubCombatPlayerPresenceScanner());
-            var handler = new CombatHandler(_ => { });
-            GameMemoryService memory = stub.Create();
-
-            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningActive: true));
-
-            Backdate(handler, "_combatIdleStartTime", TimeSpan.FromSeconds(5));
-            Assert.Equal(CombatAction.CombatWait, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningActive: true));
-
-            stub.Action = BotConstants.ActionValues.Attacking;
-            Backdate(handler, "_lastManaChangeAt", TimeSpan.FromSeconds(5));
-            Backdate(handler, "_lastMovementProgressAt", TimeSpan.FromSeconds(5));
-            Assert.Equal(CombatAction.CombatWait, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningActive: true));
-
-            stub.Target = 0;
-            Assert.Equal(CombatAction.TabAfterKill, Evaluate(handler, memory, safety, dotOpeningCapable: true, dotOpeningActive: true));
-        }
-
-        // ─────────────────────────── test rig ───────────────────────────
-
-        private sealed class TestClock
-        {
-            public DateTime Now { get; private set; } =
-                new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-
-            public void Advance(int milliseconds) => Now = Now.AddMilliseconds(milliseconds);
-        }
-
-        private sealed class LogSink
-        {
-            private readonly object _gate = new();
-            private readonly List<string> _lines = new();
-
-            public void Add(string message)
-            {
-                lock (_gate) _lines.Add(message);
+                await rig.FinishDoT(target);
+                Assert.Empty(rig.SkillThreeTargets);
+                Assert.True(rig.IsSweeping);
+                await rig.SettleTab();
             }
 
-            public IReadOnlyList<string> Snapshot()
+            Assert.Equal(targets, rig.SkillFourTargets);
+            Assert.Equal(new[] { targets[returnIndex] }, rig.SkillThreeTargets);
+            Assert.Equal(mobs, rig.TabCount);
+            Assert.Equal(mobs, rig.DottedCount);
+            Assert.False(rig.IsSweeping);
+            Assert.Equal(targets, rig.TabSources);
+        }
+
+        [Fact]
+        public async Task DelayedTabCanReadOldIdEmptyAndUnavailableBeforeSelectingNewMob()
+        {
+            var client = new FakeClient();
+            var rig = new DotOpeningRig(client);
+            await rig.FinishDoT(MonsterA);
+            await rig.Tick(100);
+            Assert.Empty(rig.SkillThreeTargets);
+            client.Target = 0;
+            await rig.Tick(100);
+            client.Target = null;
+            await rig.Tick(100);
+            client.Target = MonsterB;
+            await rig.Tick(100);
+            Assert.Single(rig.SkillFourTargets);
+            await rig.Tick(100);
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+            Assert.Equal(1, rig.TabCount);
+            Assert.Equal(1, rig.DottedCount);
+        }
+
+        [Fact]
+        public async Task RegistrationRequiresManaAndTheEntireConfiguredHold()
+        {
+            var client = new FakeClient();
+            var rig = new DotOpeningRig(client, durationMs: 1800);
+            await rig.Tick();
+            await rig.Tick(1000);
+            Assert.Equal(0, rig.DottedCount);
+            Assert.Equal(0, rig.TabCount);
+            client.Mana += 5;
+            await rig.Tick(100);
+            client.Mana--;
+            await rig.Tick(900); // mana at the existing startup deadline still confirms the cast
+            await rig.Tick(1700);
+            Assert.Equal(0, rig.DottedCount);
+            Assert.Equal(0, rig.TabCount);
+            await rig.Tick(100);
+            Assert.Equal(1, rig.DottedCount);
+            Assert.Equal(1, rig.TabCount);
+        }
+
+        [Fact]
+        public async Task MidCastDeathKeepsPriorDottedIdsAndAcquiresTheNextMob()
+        {
+            var client = new FakeClient();
+            client.TabResults.EnqueueAll([MonsterB, MonsterB + 1, MonsterA]);
+            var rig = new DotOpeningRig(client);
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            await rig.Tick();
+            client.Mana--;
+            await rig.Tick(100);
+            client.Target = -1;
+            await rig.Tick(100);
+            Assert.Equal(2, rig.SkillFourReleases);
+            Assert.Equal(1, rig.DottedCount);
+            await rig.Tick(100);
+            await rig.SettleTab();
+            await rig.FinishDoT(MonsterB + 1);
+            await rig.SettleTab();
+            Assert.Equal(2, rig.DottedCount);
+            Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
+        }
+
+        [Fact]
+        public async Task DirectTargetReplacementDoesNotInheritAnInterruptedHold()
+        {
+            var client = new FakeClient();
+            var rig = new DotOpeningRig(client);
+            await rig.Tick();
+            client.Mana--;
+            await rig.Tick(100);
+            await rig.Tick(300);
+            client.Target = MonsterB;
+            await rig.Tick(200);
+            Assert.Equal(0, rig.DottedCount);
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+            await rig.Tick(500);
+            Assert.Equal(0, rig.DottedCount);
+            client.Mana--;
+            await rig.Tick(100);
+            await rig.Tick(500);
+            Assert.True(rig.DotOpeningController.IsDotted(MonsterB));
+            Assert.False(rig.DotOpeningController.IsDotted(MonsterA));
+        }
+
+        [Fact]
+        public async Task IdentityChangeDuringKeyReleaseDoesNotRegisterEitherTarget()
+        {
+            var client = new FakeClient();
+            var rig = new DotOpeningRig(client);
+            await rig.Tick();
+            client.Mana--;
+            await rig.Tick(100);
+            rig.OnSkillFourRelease = () => client.Target = MonsterB;
+            await rig.Tick(500);
+            Assert.Equal(0, rig.DottedCount);
+            Assert.Equal(0, rig.TabCount);
+            await rig.Tick();
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+        }
+
+        [Fact]
+        public async Task DottedTargetsStayDottedAndNewMobResumesSweepAfterNormalCombat()
+        {
+            var client = new FakeClient();
+            client.TabResults.EnqueueAll([MonsterB, MonsterA, MonsterB]);
+            var rig = new DotOpeningRig(client);
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            await rig.FinishDoT(MonsterB);
+            await rig.SettleTab();
+
+            client.Target = 0;
+            await rig.Tick(100); // kill/selection gap
+            Assert.Equal(2, rig.DottedCount);
+            client.Target = MonsterB;
+            await rig.Tick(100);
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillThreeTargets);
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+
+            client.Target = MonsterB + 1;
+            await rig.FinishDoT(MonsterB + 1);
+            await rig.SettleTab();
+            Assert.Equal(3, rig.DottedCount);
+            Assert.Equal(new[] { MonsterA, MonsterB, MonsterB }, rig.SkillThreeTargets);
+        }
+
+        [Fact]
+        public async Task AnotherDottedMobCanDieWhileTheCurrentNormalAttackContinues()
+        {
+            var client = new FakeClient();
+            client.TabResults.EnqueueAll([MonsterB, MonsterB]);
+            var rig = new DotOpeningRig(client);
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            await rig.FinishDoT(MonsterB);
+            await rig.SettleTab();
+
+            // A expires off-target and never appears in the simulated cycle again.
+            client.Mana--;
+            await rig.Tick(100);
+            Assert.Equal(2, rig.DottedCount);
+            Assert.Equal(new[] { MonsterB }, rig.SkillThreeTargets);
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+            Assert.True(rig.IsAttackKeyHeld);
+            Assert.Equal(2, rig.TabCount);
+        }
+
+        [Fact]
+        public async Task EmptyReadAfterCastDoesNotResetUntilTargetAcquisitionConfirmsItTwice()
+        {
+            var client = new FakeClient();
+            client.TabResults.EnqueueAll([0, 0, 0]);
+            var rig = new DotOpeningRig(client);
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            Assert.True(rig.IsSweeping);
+            Assert.Equal(1, rig.DottedCount);
+            client.Target = null;
+            await rig.Tick(1000);
+            Assert.Equal(1, rig.DottedCount);
+            client.Target = 0;
+            await rig.SettleTab();
+            Assert.False(rig.IsSweeping);
+            Assert.Equal(0, rig.DottedCount);
+            Assert.Empty(rig.SkillThreeTargets);
+        }
+
+        [Fact]
+        public async Task ExhaustedNormalCombatRetargetSearchResetsTheEncounter()
+        {
+            var client = new FakeClient();
+            var rig = new DotOpeningRig(client);
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            client.Target = -1;
+            await rig.Tick(100);
+            Assert.Equal(1, rig.DottedCount);
+            await rig.Tick(100);
+            for (int i = 0; i < 12 && rig.DottedCount > 0; i++)
+                await rig.Tick(100);
+            Assert.Equal(0, rig.DottedCount);
+            Assert.Contains(rig.Logs, line => line.Contains("no available targets after combat retarget search"));
+        }
+
+        [Fact]
+        public async Task OutOfRangeAndPlayerSelectionsAreSkippedWithoutMovement()
+        {
+            var client = new FakeClient();
+            client.TabResults.EnqueueAll([9_000_000, MonsterB, MonsterA, 9_000_000, MonsterB]);
+            var rig = new DotOpeningRig(client);
+            await rig.Tick();
+            client.Action = BotConstants.ActionValues.RunningWeapon;
+            await rig.Tick(100);
+            Assert.Equal(1, rig.SkillFourReleases);
+            client.Action = BotConstants.ActionValues.Attacking;
+            await rig.SettleTab();
+            await rig.SettleTab();
+            await rig.FinishDoT(MonsterB);
+            await rig.SettleTab();
+            await rig.SettleTab();
+            await rig.SettleTab();
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+            Assert.Equal(5, rig.TabCount);
+            Assert.Equal(new[] { MonsterB }, rig.SkillThreeTargets);
+            Assert.Equal(1, rig.DottedCount);
+            Assert.Equal(0, rig.MovementDowns);
+            Assert.False(rig.IsSweeping);
+        }
+
+        [Fact]
+        public async Task StationarySweepOwnsCameraAndDisablesMovementAndWatchdogRecovery()
+        {
+            var client = new FakeClient();
+            using var rig = new DotOpeningRig(client, sharedCamera: true);
+            Assert.True(rig.TryMoveForward());
+            int originalWDowns = rig.MovementDowns;
+            await rig.Tick();
+            Assert.True(rig.WUps > 0);
+            Assert.True(rig.SUps > 0);
+            Assert.True(rig.TurnUps > 0);
+            Assert.Equal(19950, client.Distance);
+            Assert.Equal(BotConstants.Camera.StationaryVerticalLock, client.Vertical);
+            Assert.False(rig.TryMoveForward());
+            Assert.False(rig.Camera!.TryAcquireExternalCameraOwner(new object()));
+            await rig.Tick(1000);
+            Assert.True(rig.IsSweeping);
+            Assert.Equal(originalWDowns, rig.MovementDowns);
+            client.Mana--;
+            await rig.Tick(100);
+            await rig.Tick(500);
+            Assert.Equal(19950, client.Distance);
+            Assert.Equal(BotConstants.Camera.StationaryVerticalLock, client.Vertical);
+            await rig.SettleTab();
+            Assert.False(rig.IsSweeping);
+            Assert.True(rig.TryMoveForward());
+            Assert.Equal(originalWDowns + 1, rig.MovementDowns);
+        }
+
+        [Fact]
+        public async Task RejectedStationaryAttackUsesTheExistingTimeoutWithoutUnstuck()
+        {
+            var client = new FakeClient { Action = 25 };
+            var rig = new DotOpeningRig(client);
+            await rig.Tick();
+            await rig.Tick(1500);
+            await rig.SettleTab();
+            Assert.Equal(0, rig.MovementDowns);
+            Assert.Equal(0, rig.DottedCount);
+            Assert.Equal(1, rig.TabCount);
+            Assert.Empty(rig.SkillThreeTargets);
+            Assert.False(rig.IsSweeping);
+        }
+
+        [Fact]
+        public async Task SweepDefersLootInputUntilCameraAndCombatOwnershipAreReleased()
+        {
+            var client = new FakeClient();
+            using var rig = new DotOpeningRig(client, sharedCamera: true);
+            var loot = new LootSystem(client.CreateMemory(), rig.Logs.Add, rig.Camera);
+            rig.DisableAllLootOverride = false;
+            rig.LootSystemRef = loot;
+
+            await rig.FinishDoT(MonsterA);
+            Assert.False(loot.TryReserveInputForAutoBuff());
+            await rig.SettleTab();
+            Assert.True(loot.TryReserveInputForAutoBuff());
+            loot.ReleaseInputForAutoBuff();
+        }
+
+        [Theory]
+        [InlineData("death")]
+        [InlineData("map")]
+        [InlineData("character")]
+        [InlineData("profile")]
+        [InlineData("disabled")]
+        [InlineData("cancellation")]
+        [InlineData("stop")]
+        [InlineData("reattach")]
+        public async Task DiscardedCombatContextClearsDottedIdsAndReleasesInput(string change)
+        {
+            var client = new FakeClient();
+            client.TabResults.Enqueue(MonsterB);
+            using var rig = new DotOpeningRig(client, sharedCamera: true);
+            if (change == "map")
+                rig.ExpectedMap = client.Map;
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            Assert.True(rig.IsSweeping);
+            Assert.Equal(1, rig.DottedCount);
+            Assert.Equal(2, rig.SkillFourTargets.Count);
+
+            switch (change)
             {
-                lock (_gate) return _lines.ToList();
+                case "death":
+                    client.Hp = 0;
+                    await rig.Tick(100);
+                    break;
+                case "map":
+                    client.Map++;
+                    for (int i = 0; i < BotConstants.Delays.MapTransitionStableReadCount; i++)
+                        await rig.Tick(100);
+                    Assert.True(rig.IsMapRouteInvalidated);
+                    break;
+                case "character":
+                    client.PlayerAddress += 0x10000;
+                    client.Target = 0;
+                    await rig.Tick(100);
+                    break;
+                case "profile":
+                    rig.DotOpeningByClass = Settings();
+                    break;
+                case "disabled":
+                    rig.DotOpeningByClass![PlayerClass.Mage].Enabled = false;
+                    await rig.Tick(100);
+                    break;
+                case "cancellation":
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => rig.Update(new CancellationToken(true)));
+                    break;
+                case "stop":
+                case "reattach":
+                    rig.Stop();
+                    var newClient = new FakeClient();
+                    if (change == "stop")
+                        newClient.ProcessId = client.ProcessId;
+                    var restarted = new DotOpeningRig(newClient);
+                    await restarted.Tick();
+                    Assert.Equal(new[] { MonsterA }, restarted.SkillFourTargets);
+                    break;
             }
+
+            Assert.Equal(0, rig.DottedCount);
+            Assert.False(rig.IsSweeping);
+            Assert.Equal(2, rig.SkillFourReleases);
+            var cameraOwner = new object();
+            Assert.True(rig.Camera!.TryAcquireExternalCameraOwner(cameraOwner));
+            rig.Camera.ReleaseExternalCameraOwner(cameraOwner);
         }
 
-        private static Dictionary<PlayerClass, DotOpeningSettings> MageSettings(
-            bool enabled, int durationMs) =>
-            new()
-            {
-                [PlayerClass.Mage] = new DotOpeningSettings
-                {
-                    Enabled = enabled,
-                    AttackDurationMs = durationMs
-                }
-            };
-
-        private static DotOpeningRig CreateRig(
-            FakeMemory memory,
-            LogSink log,
-            bool expHuntLoop = true,
-            BotMode mode = BotMode.MoveAndAttack)
+        [Theory]
+        [InlineData(PlayerClass.Mage, true, true, BotMode.MoveAndAttack, true, false)]
+        [InlineData(PlayerClass.Archer, true, true, BotMode.MoveAndAttack, true, false)]
+        [InlineData(PlayerClass.Mage, true, true, BotMode.MoveAndAttackAndLoot, true, false)]
+        [InlineData(PlayerClass.Mage, false, true, BotMode.MoveAndAttack, false, true)]
+        [InlineData(PlayerClass.Archer, false, true, BotMode.MoveAndAttack, false, true)]
+        [InlineData(PlayerClass.Knight, true, true, BotMode.MoveAndAttack, false, true)]
+        [InlineData(PlayerClass.Spear, true, true, BotMode.MoveAndAttack, false, true)]
+        [InlineData(PlayerClass.Unknown, true, true, BotMode.MoveAndAttack, false, true)]
+        [InlineData(PlayerClass.Mage, true, false, BotMode.MoveAndAttack, false, true)]
+        [InlineData(PlayerClass.Mage, true, true, BotMode.OnlyMove, false, false)]
+        public async Task OnlyConfiguredExpCombatClassesRunTheSweep(PlayerClass playerClass, bool enabled,
+            bool exp, BotMode mode, bool useDot, bool useNormal)
         {
-            var rig = new DotOpeningRig(memory, log.Add, mode, expHuntLoop);
-            return rig;
+            var client = new FakeClient { Class = playerClass };
+            var rig = new DotOpeningRig(client, enabled: enabled, mode: mode);
+            rig.ExpHuntLoopMode = exp;
+            await rig.Tick();
+
+            Assert.Equal(useDot ? 1 : 0, rig.SkillFourTargets.Count);
+            Assert.Equal(useNormal ? 1 : 0, rig.SkillThreeTargets.Count);
+            Assert.Equal(useDot, client.Distance == 19950);
         }
 
-        private sealed class DotOpeningRig : MovementSystem
+        private static Dictionary<PlayerClass, DotOpeningSettings> Settings(bool enabled = true, int durationMs = 500) => new()
         {
-            private readonly List<string> _events = new();
+            [PlayerClass.Mage] = new() { Enabled = enabled, AttackDurationMs = durationMs },
+            [PlayerClass.Archer] = new() { Enabled = enabled, AttackDurationMs = durationMs },
+            [PlayerClass.Knight] = new() { Enabled = true },
+            [PlayerClass.Spear] = new() { Enabled = true }
+        };
 
-            public DotOpeningRig(
-                FakeMemory memory,
-                Action<string> log,
-                BotMode mode,
-                bool expHuntLoop)
-                : base(
-                    memory.Create(),
-                    log,
-                    5000,
-                    5000,
-                    MovementPrecision.Medium,
-                    customPath: new List<Waypoint>
-                    {
-                        new Waypoint(5000, 5000, MovementPrecision.Medium, mode)
-                    },
-                    initialMode: mode,
-                    loopPath: true,
-                    targetSafety: CombatSafetyFixtures.WithPresence(
-                        () => memory.Target,
+        private sealed class DotOpeningRig : MovementSystem, IDisposable
+        {
+            private DateTime _now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            private readonly FakeClient _client;
+            public readonly List<int> SkillFourTargets = new();
+            public readonly List<int> SkillThreeTargets = new();
+            public readonly List<int> TabSources = new();
+            public readonly List<string> Logs;
+            public readonly WKeyCameraController? Camera;
+            public Action? OnSkillFourRelease;
+            public int TabCount => TabSources.Count;
+            public int SkillFourReleases;
+            public int MovementDowns;
+            public int WUps;
+            public int SUps;
+            public int TurnUps;
+            public bool IsSweeping => DotOpeningController.IsOpeningActive;
+            public int DottedCount => DotOpeningController.DottedTargetCount;
+
+            public DotOpeningRig(FakeClient client, bool enabled = true, int durationMs = 500,
+                BotMode mode = BotMode.MoveAndAttack, bool sharedCamera = false)
+                : this(client, client.CreateMemory(), new List<string>(), enabled, durationMs, mode, sharedCamera) { }
+
+            private DotOpeningRig(FakeClient client, GameMemoryService memory, List<string> logs,
+                bool enabled, int durationMs, BotMode mode, bool sharedCamera)
+                : this(client, memory, logs, enabled, durationMs, mode,
+                    sharedCamera ? new WKeyCameraController(memory, logs.Add) : null) { }
+
+            private DotOpeningRig(FakeClient client, GameMemoryService memory, List<string> logs,
+                bool enabled, int durationMs, BotMode mode, WKeyCameraController? camera)
+                : base(memory, logs.Add, 5005, 5005, initialMode: mode, wKeyCameraController: camera,
+                    targetSafety: CombatSafetyFixtures.WithPresence(() => client.Target ?? 0,
                         new StubCombatPlayerPresenceScanner()))
             {
-                ExpHuntLoopMode = expHuntLoop;
+                _client = client;
+                Camera = camera;
+                Logs = logs;
+                ExpHuntLoopMode = true;
+                InternalRepotEnabled = false;
+                AllowSpeedPotionBuff = false;
+                DisableAllLootOverride = true;
+                DotOpeningByClass = Settings(enabled, durationMs);
+                DotOpeningNowProvider = () => _now;
             }
 
-            public IReadOnlyList<string> Events => _events;
-            public int SkillFourPresses => _events.Count(e => e == "4-down");
-            public int SkillFourReleases => _events.Count(e => e == "4-up");
-            public int SkillThreePresses => _events.Count(e => e == "3-down");
+            public Task Tick(int elapsedMs = 0)
+            {
+                _now = _now.AddMilliseconds(elapsedMs);
+                return Update(CancellationToken.None);
+            }
 
-            protected override void SendSkillFourKeyEvent(bool keyUp) =>
-                _events.Add(keyUp ? "4-up" : "4-down");
+            public async Task FinishDoT(int target)
+            {
+                if (!SkillFourTargets.Contains(target))
+                    await Tick();
+                Assert.True(SkillFourTargets.LastOrDefault() == target, string.Join(Environment.NewLine, Logs));
+                _client.Mana--;
+                await Tick(100);
+                await Tick(500);
+            }
 
-            protected override void SendSkillThreeKeyEvent(bool keyUp) =>
-                _events.Add(keyUp ? "3-up" : "3-down");
+            public async Task SettleTab()
+            {
+                await Tick(100);
+                await Tick(100);
+            }
 
-            protected override void SendSyntheticForwardKeyEvent(bool keyUp) { }
-            protected override void SendSyntheticBackwardKeyEvent(bool keyUp) { }
+            public bool TryMoveForward() => (bool)typeof(MovementSystem)
+                .GetMethod("TryStartMoving", PrivateInstance)!.Invoke(this, null)!;
 
-            // Tests never touch the desktop: the production implementation still runs the
-            // real attack-start marker check before every first skill-4 press.
-            protected override Task RunAttackStartPlayerMarkerCheck(CancellationToken token) =>
-                Task.CompletedTask;
+            public void Dispose()
+            {
+                Stop();
+                Camera?.Dispose();
+            }
+
+            protected override bool IsGameClientForegroundForRecovery() => true;
+            protected override Task RunAttackStartPlayerMarkerCheck(CancellationToken token) => Task.CompletedTask;
+            protected override void SendSyntheticForwardKeyEvent(bool keyUp)
+            {
+                if (keyUp) WUps++;
+                else MovementDowns++;
+            }
+            protected override void SendSyntheticBackwardKeyEvent(bool keyUp)
+            {
+                if (keyUp) SUps++;
+                else MovementDowns++;
+            }
+            protected override void SendTurnKeyEvent(bool leftA, bool keyUp)
+            {
+                if (keyUp) TurnUps++;
+                else MovementDowns++;
+            }
+            protected override void SendSkillFourKeyEvent(bool keyUp)
+            {
+                if (keyUp)
+                {
+                    SkillFourReleases++;
+                    OnSkillFourRelease?.Invoke();
+                }
+                else SkillFourTargets.Add(_client.Target!.Value);
+            }
+            protected override void SendSkillThreeKeyEvent(bool keyUp)
+            {
+                if (!keyUp) SkillThreeTargets.Add(_client.Target!.Value);
+            }
+            protected override void SendTargetCycleKey()
+            {
+                TabSources.Add(_client.Target ?? 0);
+                if (_client.TabResults.TryDequeue(out int target))
+                    _client.Target = target;
+            }
         }
 
-        /// <summary>
-        /// Game memory stub with a live class and selected-target id. An unreadable class
-        /// (null) reproduces the "live class cannot be established" fallback.
-        /// </summary>
-        private sealed class FakeMemory
+        private sealed class FakeClient
         {
-            private const ulong ModuleBase = 0;
-            private const ulong PlayerBase = 0x100000;
+            private const ulong CameraAddress = 0x200000;
+            private static int _nextProcessId = 90000;
+            public ulong PlayerAddress = 0x100000;
+            public uint ProcessId = (uint)Interlocked.Increment(ref _nextProcessId);
+            public PlayerClass Class = PlayerClass.Mage;
+            public int? Target = MonsterA;
+            public short Hp = 500;
+            public short Mana = 1400;
+            public int Map = 5;
+            public byte Action = BotConstants.ActionValues.Attacking;
+            public short Distance = 17800;
+            public short Vertical = BotConstants.Camera.MovementVerticalLock;
+            public readonly TabQueue TabResults = new();
 
-            public int? ClassId = BotConstants.PlayerClassIds.Mage;
-            public int Target;
-            public short? Mana = 1400;
-            public short X = 5000;
-            public short Y = 5000;
-            public byte Action = 125;
+            public GameMemoryService CreateMemory() => new(ProcessId, Read, Write, 0, 8, _ => { });
 
-            public GameMemoryService Create()
+            private bool Read(uint pid, ulong address, byte[] buffer, out uint bytesRead)
             {
-                GameMemoryService.ReadMemoryDelegate read =
-                    (uint pid, ulong address, byte[] buffer, out uint bytesRead) =>
+                byte[]? value = address switch
+                {
+                    BotConstants.MemoryOffsets.PlayerPtr => BitConverter.GetBytes(PlayerAddress),
+                    BotConstants.MemoryOffsets.CameraPtr => BitConverter.GetBytes(CameraAddress),
+                    CameraAddress + BotConstants.MemoryOffsets.CameraDistance => BitConverter.GetBytes(Distance),
+                    CameraAddress + BotConstants.MemoryOffsets.CameraVerticalLockOffset => BitConverter.GetBytes(Vertical),
+                    CameraAddress + BotConstants.MemoryOffsets.CameraAngle => BitConverter.GetBytes(0f),
+                    _ => (address - PlayerAddress) switch
                     {
-                        bytesRead = 0;
-
-                        if (address == ModuleBase + BotConstants.MemoryOffsets.PlayerPtr)
-                            return Fill(buffer, BitConverter.GetBytes(PlayerBase), out bytesRead);
-
-                        byte[]? value = address switch
-                        {
-                            PlayerBase + BotConstants.MemoryOffsets.TargetSelected =>
-                                BitConverter.GetBytes(Target),
-                            PlayerBase + BotConstants.MemoryOffsets.CurrentClassPlayer =>
-                                ClassId.HasValue ? BitConverter.GetBytes(ClassId.Value) : null,
-                            PlayerBase + BotConstants.MemoryOffsets.Mana =>
-                                Mana is short mana ? BitConverter.GetBytes(mana) : null,
-                            PlayerBase + BotConstants.MemoryOffsets.X =>
-                                BitConverter.GetBytes(X),
-                            PlayerBase + BotConstants.MemoryOffsets.Y =>
-                                BitConverter.GetBytes(Y),
-                            PlayerBase + BotConstants.MemoryOffsets.CurrentAction => [Action],
-                            _ => null
-                        };
-
-                        if (value == null)
-                            return false;
-
-                        return Fill(buffer, value, out bytesRead);
-                    };
-
-                GameMemoryService.WriteMemoryDelegate write =
-                    (uint pid, ulong address, byte[] buffer, out uint bytesWritten) =>
-                    {
-                        bytesWritten = 0;
-                        return false;
-                    };
-
-                return new GameMemoryService(0, read, write, 0, 8, _ => { });
+                        BotConstants.MemoryOffsets.TargetSelected => Target is int target ? BitConverter.GetBytes(target) : null,
+                        BotConstants.MemoryOffsets.CurrentClassPlayer => BitConverter.GetBytes((int)Class),
+                        BotConstants.MemoryOffsets.Hp => BitConverter.GetBytes(Hp),
+                        BotConstants.MemoryOffsets.Mana => BitConverter.GetBytes(Mana),
+                        BotConstants.MemoryOffsets.CurrentMap => BitConverter.GetBytes(Map),
+                        BotConstants.MemoryOffsets.X or BotConstants.MemoryOffsets.Y => BitConverter.GetBytes((short)5000),
+                        BotConstants.MemoryOffsets.CurrentAction => [Action],
+                        _ => null
+                    }
+                };
+                bytesRead = 0;
+                if (value == null || value.Length > buffer.Length)
+                    return false;
+                value.CopyTo(buffer, 0);
+                bytesRead = (uint)value.Length;
+                return true;
             }
 
-            private static bool Fill(byte[] buffer, byte[] value, out uint bytesRead)
+            private bool Write(uint pid, ulong address, byte[] buffer, out uint bytesWritten)
             {
-                if (value.Length > buffer.Length)
-                {
-                    bytesRead = 0;
+                bytesWritten = 0;
+                if (address == CameraAddress + BotConstants.MemoryOffsets.CameraDistance)
+                    Distance = BitConverter.ToInt16(buffer);
+                else if (address == CameraAddress + BotConstants.MemoryOffsets.CameraVerticalLockOffset)
+                    Vertical = BitConverter.ToInt16(buffer);
+                else
                     return false;
-                }
-
-                Buffer.BlockCopy(value, 0, buffer, 0, value.Length);
-                bytesRead = (uint)value.Length;
+                bytesWritten = (uint)buffer.Length;
                 return true;
             }
         }
 
-        /// <summary>Memory stub for the isolated <see cref="CombatHandler"/> tests.</summary>
-        private sealed class CombatMemory
+        private sealed class TabQueue : Queue<int>
         {
-            private const ulong ModuleBase = 0;
-            private const ulong PlayerBase = 0x100000;
-
-            public int Target;
-            public byte Action = 39;
-
-            public GameMemoryService Create()
+            public void EnqueueAll(IEnumerable<int> targets)
             {
-                GameMemoryService.ReadMemoryDelegate read =
-                    (uint pid, ulong address, byte[] buffer, out uint bytesRead) =>
-                    {
-                        bytesRead = 0;
-
-                        if (address == ModuleBase + BotConstants.MemoryOffsets.PlayerPtr)
-                        {
-                            byte[] player = BitConverter.GetBytes(PlayerBase);
-                            Buffer.BlockCopy(player, 0, buffer, 0, player.Length);
-                            bytesRead = (uint)player.Length;
-                            return true;
-                        }
-
-                        byte[]? value = address switch
-                        {
-                            PlayerBase + BotConstants.MemoryOffsets.TargetSelected =>
-                                BitConverter.GetBytes(Target),
-                            PlayerBase + BotConstants.MemoryOffsets.Animation1 =>
-                                BitConverter.GetBytes(0),
-                            PlayerBase + BotConstants.MemoryOffsets.CurrentAction =>
-                                new[] { Action },
-                            PlayerBase + BotConstants.MemoryOffsets.Mana =>
-                                BitConverter.GetBytes((short)1400),
-                            _ => null
-                        };
-
-                        if (value == null)
-                            return false;
-
-                        Buffer.BlockCopy(value, 0, buffer, 0, value.Length);
-                        bytesRead = (uint)value.Length;
-                        return true;
-                    };
-
-                GameMemoryService.WriteMemoryDelegate write =
-                    (uint pid, ulong address, byte[] buffer, out uint bytesWritten) =>
-                    {
-                        bytesWritten = 0;
-                        return false;
-                    };
-
-                return new GameMemoryService(0, read, write, 0, 8, _ => { });
+                foreach (int target in targets)
+                    Enqueue(target);
             }
-        }
-
-        private static CombatAction Evaluate(
-            CombatHandler handler,
-            GameMemoryService memory,
-            CombatTargetSafety safety,
-            bool dotOpeningCapable = false,
-            bool dotOpeningActive = false)
-            => handler.EvaluateCombatAction(
-                memory,
-                BotMode.MoveAndAttack,
-                isUnstuckActive: false,
-                currX: 10f,
-                currY: 10f,
-                targetSafety: safety,
-                dotOpeningCapable: dotOpeningCapable,
-                dotOpeningActive: dotOpeningActive);
-
-        private static void Backdate(CombatHandler handler, string fieldName, TimeSpan amount)
-        {
-            FieldInfo field = typeof(CombatHandler).GetField(fieldName, PrivateInstance)
-                ?? throw new InvalidOperationException($"Field {fieldName} not found.");
-            DateTime current = (DateTime)field.GetValue(handler)!;
-            if (current == DateTime.MinValue)
-                current = DateTime.Now;
-            field.SetValue(handler, current - amount);
-        }
-
-        private static void AgeAttackRetry(MovementSystem rig)
-        {
-            FieldInfo field = typeof(MovementSystem).GetField("_attackRetryStartedAt", PrivateInstance)
-                ?? throw new InvalidOperationException("_attackRetryStartedAt not found.");
-            field.SetValue(rig, DateTime.UtcNow.AddMilliseconds(-1100));
-        }
-
-        private static void SetMobGroupingState(MovementSystem rig, MobGroupingState state)
-        {
-            FieldInfo controllerField = typeof(MovementSystem)
-                .GetField("_mobGroupingController", PrivateInstance)
-                ?? throw new InvalidOperationException("_mobGroupingController not found.");
-            object controller = controllerField.GetValue(rig)!;
-
-            FieldInfo stateField = controller.GetType().GetField("_state", PrivateInstance)
-                ?? throw new InvalidOperationException("MobGroupingController._state not found.");
-            stateField.SetValue(controller, (int)state);
-        }
-
-        private static object? Invoke(object target, string methodName, params object?[] args)
-        {
-            for (Type? type = target.GetType(); type != null; type = type.BaseType)
-            {
-                MethodInfo? method = type.GetMethod(
-                    methodName,
-                    PrivateInstance | BindingFlags.DeclaredOnly);
-                if (method != null)
-                    return method.Invoke(target, args);
-            }
-
-            throw new InvalidOperationException($"Method {methodName} not found.");
         }
     }
 }

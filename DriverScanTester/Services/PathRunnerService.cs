@@ -229,6 +229,7 @@ namespace DriverScanTester.Services
                             pauseLogged = true;
                         }
                         movementSystem?.CancelMobGrouping("bot paused");
+                        movementSystem?.PauseDotSweepInput();
                         movementSystem?.StopMoving();
                         movementSystem?.ReleaseCombatKeys();
                         await PauseController.WaitIfPausedAsync(runToken);

@@ -683,26 +683,6 @@
                                            FontSize="10" Foreground="Gray" Margin="5,2,5,0" TextWrapping="Wrap" FontStyle="Italic"/>
                             </StackPanel>
                         </GroupBox>
-
-                        <GroupBox Header="Hotkeys / Shortcuts" Padding="7">
-                            <Grid Margin="3">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="90"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="Auto"/>
-                                </Grid.RowDefinitions>
-                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Home" FontWeight="Bold" Margin="4"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Text="Toggle Movement Bot" Margin="4"/>
-                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Page Up" FontWeight="Bold" Margin="4"/>
-                                <TextBlock Grid.Row="1" Grid.Column="1" Text="Toggle Heal/Mana Bot" Margin="4"/>
-                                <TextBlock Grid.Row="2" Grid.Column="0" Text="End" FontWeight="Bold" Margin="4"/>
-                                <TextBlock Grid.Row="2" Grid.Column="1" Text="Toggle Loot Bot" Margin="4"/>
-                            </Grid>
-                        </GroupBox>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>

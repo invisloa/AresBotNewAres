@@ -179,7 +179,7 @@ namespace DriverScanTester.Tests
         [Fact]
         public void RecoveryUsesTheActiveProfileWithoutLoadingTheDefaultProfile()
         {
-            var vm = new MainViewModel(startHotkeyListener: false);
+            var vm = new MainViewModel();
             BotProfile activeProfile = Profile("4KharonWolvesRight");
 
             var resolved = MainViewModelTestHarness.InvokePrivate(vm, "ResolveCrashRecoveryProfile", activeProfile);
@@ -685,7 +685,7 @@ namespace DriverScanTester.Tests
                 service.CycleRetryDelayMs = 30_000;
             else
                 service.StartupRetryDelayMs = 5_000;
-            var vm = new MainViewModel(startHotkeyListener: false, () => service);
+            var vm = new MainViewModel(() => service);
 
             Task<bool> operation = vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Mage, CancellationToken.None);
             await waiting.Task.WaitAsync(TestTimeout);
@@ -710,7 +710,7 @@ namespace DriverScanTester.Tests
                 await Task.Delay(Timeout.Infinite, token);
                 return true;
             };
-            var vm = new MainViewModel(startHotkeyListener: false, rig.CreateService);
+            var vm = new MainViewModel(rig.CreateService);
 
             Task<bool> operation = vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Mage, CancellationToken.None);
             await attaching.Task.WaitAsync(TestTimeout);
@@ -735,7 +735,7 @@ namespace DriverScanTester.Tests
             };
             var service = rig.CreateService();
             service.StartupRetryDelayMs = 5_000;
-            var vm = new MainViewModel(startHotkeyListener: false, () => service);
+            var vm = new MainViewModel(() => service);
 
             Task<bool> operation = vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Mage, CancellationToken.None);
             await waiting.Task.WaitAsync(TestTimeout);
@@ -763,7 +763,7 @@ namespace DriverScanTester.Tests
                 return true;
             };
             int serviceCreations = 0;
-            var vm = new MainViewModel(startHotkeyListener: false, () =>
+            var vm = new MainViewModel(() =>
             {
                 Interlocked.Increment(ref serviceCreations);
                 return rig.CreateService();
@@ -789,7 +789,7 @@ namespace DriverScanTester.Tests
         [Fact]
         public void InvalidDiagnosticAttachDoesNotStartAutomaticRecovery()
         {
-            var vm = new MainViewModel(startHotkeyListener: false,
+            var vm = new MainViewModel(
                 () => throw new InvalidOperationException("Recovery should not be constructed by diagnostic attach."));
             vm.PidText = "0"; // An explicit invalid PID bypasses discovery of a live test-machine client.
 

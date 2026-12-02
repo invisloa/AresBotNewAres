@@ -14,6 +14,8 @@ namespace DriverScanTester.Services
         private int _castSelectionMap;
         private bool _playerWasInGame;
         private DateTime? _playerMissingSince;
+        private DateTime _lastCastKeyAt;
+        private bool _lastCastKeyWasForLearning;
 
         internal static AutoBuffController? Create(BotProfile profile, Action<string> log)
         {
@@ -60,6 +62,12 @@ namespace DriverScanTester.Services
 
         internal bool IsConfigured(PlayerClass playerClass) => _classes.ContainsKey(playerClass);
 
+        internal bool HasEnabledKey(PlayerClass playerClass, int key) =>
+            _classes.TryGetValue(playerClass, out var state) && state.Buffs.Any(buff => buff.Enabled && buff.Key == key);
+
+        internal bool HasPendingRebuffVerification(PlayerClass playerClass) =>
+            GetBuffs(playerClass).Any(buff => buff.RebuffVerificationPending);
+
         internal bool ObservePlayerSession(ulong? playerAddress, DateTime now)
         {
             if (playerAddress != 0)
@@ -81,6 +89,8 @@ namespace DriverScanTester.Services
             _playerWasInGame = false;
             _playerMissingSince = null;
             _castSelectionId = 0;
+            _lastCastKeyAt = DateTime.MinValue;
+            _lastCastKeyWasForLearning = false;
             foreach (var state in _classes.Values)
             {
                 state.FullSlotsReported = false;
@@ -90,6 +100,7 @@ namespace DriverScanTester.Services
                     buff.LearningAttempted = false;
                     buff.MissingReported = false;
                     buff.RebuffFailures = 0;
+                    buff.RebuffVerificationPending = false;
                     buff.RetryAfter = DateTime.MinValue;
                 }
             }
@@ -148,6 +159,13 @@ namespace DriverScanTester.Services
             if (buff.Value is not short expected)
                 return !buff.LearningAttempted;
 
+            if (buff.RebuffVerificationPending)
+            {
+                if (!TryConfirmRebuff(buff, snapshot))
+                    FailCast(buff, $"expected value {expected} not present", now);
+                return false;
+            }
+
             if (snapshot.Values.Contains(expected))
             {
                 if (buff.RebuffFailures != 0)
@@ -183,6 +201,17 @@ namespace DriverScanTester.Services
             return false;
         }
 
+        internal DateTime GetNextCastAt(bool learning) =>
+            _lastCastKeyAt != DateTime.MinValue && (learning || _lastCastKeyWasForLearning)
+                ? _lastCastKeyAt.AddMilliseconds(BotConstants.AutoBuff.LearningCastCooldownMs)
+                : DateTime.MinValue;
+
+        internal void RecordCastKeyPress(DateTime at, bool learning)
+        {
+            _lastCastKeyAt = at;
+            _lastCastKeyWasForLearning = learning;
+        }
+
         internal void RecordCast(BuffState buff, Snapshot before)
         {
             if (buff.Value.HasValue)
@@ -201,7 +230,7 @@ namespace DriverScanTester.Services
             short[] added = after.Values.Except(before.Values).ToArray();
             if (added.Length == 0)
             {
-                FailLearning(buff, "no new value detected");
+                FailLearning(buff, "no new value detected after retry (buff may already be active)");
                 return;
             }
             if (added.Length > 1)
@@ -219,18 +248,20 @@ namespace DriverScanTester.Services
             _log($"[AutoBuff] Learned {buff.Description} value={buff.Value} for this bot session.");
         }
 
-        internal void VerifyRebuff(BuffState buff, Snapshot after, DateTime now)
+        internal bool TryConfirmRebuff(BuffState buff, Snapshot? after)
         {
             short expected = buff.Value!.Value;
-            if (!after.Values.Contains(expected))
+            if (after?.Values.Contains(expected) != true)
             {
-                FailCast(buff, $"expected value {expected} not present", now);
-                return;
+                buff.RebuffVerificationPending = true;
+                return false;
             }
 
+            buff.RebuffVerificationPending = false;
             buff.RebuffFailures = 0;
             buff.MissingReported = false;
             _log($"[AutoBuff] Rebuff successful: {buff.Description} value={expected}.");
+            return true;
         }
 
         internal void FailCast(BuffState buff, string reason, DateTime now)
@@ -241,6 +272,7 @@ namespace DriverScanTester.Services
                 return;
             }
 
+            buff.RebuffVerificationPending = false;
             buff.RebuffFailures++;
             buff.RetryAfter = now + BotConstants.AutoBuff.RetryDelay;
             string retry = buff.RebuffFailures < 2
@@ -281,6 +313,7 @@ namespace DriverScanTester.Services
             internal bool LearningAttempted { get; set; }
             internal bool MissingReported { get; set; }
             internal int RebuffFailures { get; set; }
+            internal bool RebuffVerificationPending { get; set; }
             internal DateTime RetryAfter { get; set; }
         }
 

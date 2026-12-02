@@ -1922,7 +1922,9 @@ namespace DriverScanTester.Services
                         }
                         else
                         {
-                            var dumpResult = await _weightDumpService.TryDumpSurplusAsync(token);
+                            bool reserveKeySix = _autoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.VK_6) == true &&
+                                _memoryService.GetPlayerClass() is PlayerClass.Mage or PlayerClass.Unknown;
+                            var dumpResult = await _weightDumpService.TryDumpSurplusAsync(token, reserveKeySix);
                             if (dumpResult == WeightDumpResult.Deferred)
                                 continue;
 

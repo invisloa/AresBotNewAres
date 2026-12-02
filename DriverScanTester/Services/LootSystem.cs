@@ -204,6 +204,7 @@ namespace DriverScanTester.Services
         private readonly object _cameraCursorOwnershipGate = new();
         private int _lootUpdatesInProgress;
         private bool _autoBuffInputReserved;
+        private object? _dotSweepInputOwner;
         private StableLootCaptureResult _lastCaptureResult;
         private LootClientGeometry? _lastStableCaptureGeometry;
         private string _lastLoggedCaptureFailure = string.Empty;
@@ -520,7 +521,7 @@ namespace DriverScanTester.Services
         {
             lock (_cameraCursorOwnershipGate)
             {
-                if (_autoBuffInputReserved || _lootUpdatesInProgress != 0 || _diagnosticScanActive != 0 ||
+                if (_autoBuffInputReserved || _dotSweepInputOwner != null || _lootUpdatesInProgress != 0 || _diagnosticScanActive != 0 ||
                     _lootScanCameraOwned || _isCollecting || IsLootCycleActive || IsPinkScanPendingOrActive ||
                     HasActiveMandatoryLootRequest)
                     return false;
@@ -534,6 +535,30 @@ namespace DriverScanTester.Services
         {
             lock (_cameraCursorOwnershipGate)
                 _autoBuffInputReserved = false;
+        }
+
+        internal bool TryReserveInputForDotSweep(object owner)
+        {
+            lock (_cameraCursorOwnershipGate)
+            {
+                if ((_dotSweepInputOwner != null && _dotSweepInputOwner != owner) ||
+                    _autoBuffInputReserved || _diagnosticScanActive != 0 ||
+                    (!_automaticLootDisabled && (_lootUpdatesInProgress != 0 || LootOwnsCameraOrCursorLocked() ||
+                    _activeMandatoryLootRequest?.State is LootRequestState.Pending or LootRequestState.Running)))
+                    return false;
+
+                _dotSweepInputOwner = owner;
+                return true;
+            }
+        }
+
+        internal void ReleaseInputForDotSweep(object owner)
+        {
+            lock (_cameraCursorOwnershipGate)
+            {
+                if (_dotSweepInputOwner == owner)
+                    _dotSweepInputOwner = null;
+            }
         }
 
         /// <summary>
@@ -1556,7 +1581,8 @@ namespace DriverScanTester.Services
             bool pinkOnly = mode == LootDiagnosticMode.SodSopPink;
             lock (_cameraCursorOwnershipGate)
             {
-                if (_autoBuffInputReserved || Interlocked.CompareExchange(ref _diagnosticScanActive, 1, 0) != 0)
+                if (_autoBuffInputReserved || _dotSweepInputOwner != null ||
+                    Interlocked.CompareExchange(ref _diagnosticScanActive, 1, 0) != 0)
                     return BuildDiagnosticResult(mode, LootDiagnosticOutcome.Busy, 0, 0,
                         "Another loot scan or an automatic buff cast owns input.");
             }
@@ -1755,12 +1781,24 @@ namespace DriverScanTester.Services
 
         public async Task Update(CancellationToken token)
         {
+            bool dotSweepActive;
             lock (_cameraCursorOwnershipGate)
             {
                 if (_autoBuffInputReserved)
                     return;
 
-                _lootUpdatesInProgress++;
+                dotSweepActive = _dotSweepInputOwner != null;
+                if (!dotSweepActive)
+                    _lootUpdatesInProgress++;
+            }
+
+            if (dotSweepActive)
+            {
+                // A scheduled other-player confirmation only captures the current frame.
+                // It can still trigger the existing safety response while loot input is held.
+                if (!token.IsCancellationRequested && !_automaticLootDisabled && IsGameWindowFocused())
+                    ConfirmPlayerMarkerIfDue();
+                return;
             }
 
             try

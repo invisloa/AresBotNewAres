@@ -579,6 +579,7 @@ namespace DriverScanTester.ViewModels
                     return;
                 CurrentProfile.EnableManaRegen = value;
                 OnPropertyChanged();
+                RefreshAutoBuffKeyOptions();
             }
         }
 
