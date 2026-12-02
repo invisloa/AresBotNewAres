@@ -1,0 +1,53 @@
+<Window x:Class="DriverScanTester.Views.LootScanCameraSettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Loot Scan Camera" Width="520" Height="340" MinWidth="460" MinHeight="300"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="DefaultDistanceText" Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+        <DataGrid Grid.Row="1" x:Name="OverridesGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                  CanUserAddRows="False" SelectionMode="Single" HeadersVisibility="Column"
+                  SelectionChanged="SelectOverride">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Map ID" Binding="{Binding Key}" Width="*"/>
+                <DataGridTextColumn Header="Camera distance" Binding="{Binding Value}" Width="*"/>
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <Grid Grid.Row="2" Margin="0,8,0,6">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Margin="0,0,8,0">
+                <Label Content="_Map ID" Padding="0,0,0,3" Target="{Binding ElementName=MapIdBox}"/>
+                <TextBox x:Name="MapIdBox" Padding="4"/>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Margin="0,0,8,0">
+                <Label Content="Camera _distance" Padding="0,0,0,3" Target="{Binding ElementName=DistanceBox}"/>
+                <TextBox x:Name="DistanceBox" Padding="4"/>
+            </StackPanel>
+            <Button Grid.Column="2" Content="Save Map" Click="SaveOverride" IsDefault="True"
+                    VerticalAlignment="Bottom" Style="{StaticResource PrimaryActionButtonStyle}"/>
+            <Button Grid.Column="3" x:Name="RemoveButton" Content="Remove Selected" Click="RemoveOverride"
+                    IsEnabled="False" VerticalAlignment="Bottom" Style="{StaticResource SecondaryActionButtonStyle}"/>
+        </Grid>
+
+        <StackPanel Grid.Row="3">
+            <TextBlock x:Name="StatusText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <TextBlock x:Name="FilePathText" Margin="0,4,0,0" Foreground="DimGray"
+                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+        </StackPanel>
+    </Grid>
+</Window>

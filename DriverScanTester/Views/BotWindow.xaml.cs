@@ -11,6 +11,11 @@ namespace DriverScanTester.Views
             InitializeComponent();
         }
 
+        private void OpenLootScanCameraSettings(object sender, RoutedEventArgs e)
+        {
+            new LootScanCameraSettingsWindow { Owner = this }.ShowDialog();
+        }
+
         private void BotLogBox_TextChanged(object sender, TextChangedEventArgs e)
         {
             // Keep the newest entry visible: stick caret at the end and scroll there.

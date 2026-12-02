@@ -125,16 +125,14 @@ namespace DriverScanTester.Services
         public bool DisableAllLoot { get; set; }
 
         /// <summary>
-        /// Path-level policy: Alliance (green) faction markers are ignored while this path
-        /// runs. Carried on every generated waypoint like <see cref="DisableAllLoot"/>, so the
-        /// effective policy is available for the active waypoint (including final-waypoint
-        /// standby) and survives path advancement/loops.
+        /// Ignore Alliance (green) faction markers while this waypoint is active or in
+        /// final-waypoint standby. Combines the saved path and waypoint settings.
         /// </summary>
         public bool IgnoreAlliancePlayers { get; set; }
 
         /// <summary>
-        /// Path-level policy: Empire (yellow) faction markers are ignored while this path
-        /// runs. Carried on every generated waypoint like <see cref="DisableAllLoot"/>.
+        /// Ignore Empire (yellow) faction markers while this waypoint is active or in
+        /// final-waypoint standby. Combines the saved path and waypoint settings.
         /// </summary>
         public bool IgnoreEmpirePlayers { get; set; }
 
@@ -674,8 +672,7 @@ namespace DriverScanTester.Services
             => CurrentWaypointPlayerIgnorePolicy(static waypoint => waypoint.IgnoreEmpirePlayers);
 
         /// <summary>
-        /// Path-level flag of the effective waypoint (same standby-aware lookup as the loot
-        /// policy), so a per-path option can never become stale after the queue empties.
+        /// Reads the active or standby waypoint's faction policy.
         /// </summary>
         private bool CurrentWaypointPlayerIgnorePolicy(Func<Waypoint, bool> selector)
         {
@@ -1666,6 +1663,7 @@ namespace DriverScanTester.Services
         private readonly StuckDetector _stuckDetector;
         private readonly GameConnectionWatchdog _connectionWatchdog = new();
         private bool _gameUnresponsiveDetected;
+        internal bool IsGameUnresponsiveDetected => _gameUnresponsiveDetected;
         private TimeSpan? _positionReadFailureSince;
 
         /// <summary>Called once when active movement makes no position progress for the connection watchdog timeout.</summary>
@@ -2469,7 +2467,9 @@ namespace DriverScanTester.Services
                 return;
 
             _gameUnresponsiveDetected = true;
-            _log($"[ConnectionWatchdog] {reason} Stopping movement and requesting a full bot stop.");
+            _log(OnGameUnresponsiveDetected != null
+                ? $"[ConnectionWatchdog] {reason} Stopping movement and requesting a full bot stop."
+                : $"[ConnectionWatchdog] {reason} Stopping movement.");
             CancelDotOpening("game connection watchdog");
             CancelCombatGateWaypointReturn("game connection watchdog");
             CancelMobGrouping("game connection watchdog");

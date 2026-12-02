@@ -1447,6 +1447,7 @@ namespace DriverScanTester.Services
             }
 
             PlayerStateSnapshot beforeOperation = _positionSync.CaptureCurrentState();
+            long transitionBeforeOperation = _positionSync.TransitionId;
 
             if (!await RunOperationWithRetryAsync(step.OperationName, token))
             {
@@ -1483,7 +1484,8 @@ namespace DriverScanTester.Services
             bool transitionWasMarked = _positionSync.HasPendingTransition;
             if (operationChangedMap || transitionWasMarked)
             {
-                if (operationChangedMap && !transitionWasMarked)
+                if (operationChangedMap && !transitionWasMarked &&
+                    !_positionSync.HasValidatedTransitionSince(transitionBeforeOperation, afterOperation.Map))
                 {
                     _positionSync.BeginTransition(
                         $"Operation '{step.OperationName}' map change",
@@ -2584,6 +2586,7 @@ namespace DriverScanTester.Services
             // baseline for the destination position; it is refreshed while walking so
             // it reflects the player's position just before the portal is crossed.
             PlayerStateSnapshot? lastSourceState = _positionSync.CaptureCurrentState();
+            long transitionBeforePath = _positionSync.TransitionId;
 
             var pathTask = _pathRunner.RunPathAsync(
                 waypoints, loop: false, routeToken,
@@ -2604,6 +2607,14 @@ namespace DriverScanTester.Services
                         break; // path finished before the map changed — handled by the grace period below
 
                     await PausableDelayAsync(BotConstants.Delays.MapTransitionPollMs, routeToken);
+
+                    // A waypoint operation may still be verifying movement on the new map.
+                    // Let it release its W input and finish before cancelling the route.
+                    if (_memoryService.IsPortalTraversalActive)
+                    {
+                        consecutiveDestReads = 0;
+                        continue;
+                    }
 
                     PlayerStateSnapshot state = _memoryService.GetPlayerStateSnapshot();
                     int map = state.Map;
@@ -2645,7 +2656,8 @@ namespace DriverScanTester.Services
                 return TravelRouteRunResult.Cancelled;
 
             if (destinationConfirmed)
-                return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token, lastSourceState);
+                return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token,
+                    _positionSync.HasValidatedTransitionSince(transitionBeforePath, expectedMap) ? null : lastSourceState);
 
             // The path finished before the expected destination map was confirmed:
             // give the portal a bounded grace period to activate.
@@ -2688,7 +2700,8 @@ namespace DriverScanTester.Services
                     if (graceConsecutiveReads >= BotConstants.Delays.MapTransitionStableReadCount)
                     {
                         _log($"[Path] Step {stepIndex}/{stepCount}: destination map {expectedMap} confirmed during grace period.");
-                        return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token, graceSourceState);
+                        return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token,
+                            _positionSync.HasValidatedTransitionSince(transitionBeforePath, expectedMap) ? null : graceSourceState);
                     }
                 }
                 else if (map != sourceMap)

@@ -99,8 +99,8 @@ namespace DriverScanTester.Services
                         pt.IsOperationStep,
                         pt.SteeringMode,
                         segment.DisableAllLoot,
-                        segment.IgnoreAlliancePlayers,
-                        segment.IgnoreEmpirePlayers,
+                        ignoreAlliancePlayers: segment.IgnoreAlliancePlayers || pt.IgnoreAlliancePlayers,
+                        ignoreEmpirePlayers: segment.IgnoreEmpirePlayers || pt.IgnoreEmpirePlayers,
                         startCameraAngleBits: pt.StartCameraAngleBits));
                 }
 

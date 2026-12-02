@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading;
 using DriverScanTester.Models;
 using DriverScanTester.Services;
+using DriverScanTester.ViewModels;
 using Xunit;
 
 namespace DriverScanTester.Tests
@@ -133,6 +134,24 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, (int)GetPrivateField(loot, "_playerMarkerChecksConfirmed")!);
         }
 
+        [Fact]
+        public void PeriodicMarkerScanConfirmsAllianceWhenAnIgnoredEmpireMarkerAppearsFirst()
+        {
+            var log = new List<string>();
+            using var loot = CreateLoot(log.Add);
+            loot.PlayerMarkerScanEnabled = true;
+            loot.ShouldIgnoreOtherPlayerMarker = candidate => OtherPlayerIgnoreSettings.ShouldIgnore(
+                candidate.Faction, ignoreAlliancePlayers: false, ignoreEmpirePlayers: true);
+            SetPrivateField(loot, "_bitmap", CreateMixedFactionMarkerFrame());
+            SetPrivateField(loot, "_clientWidth", 320);
+            SetPrivateField(loot, "_clientHeight", 240);
+
+            InvokePrivate(loot, "ScanForOtherPlayerPixels");
+
+            Assert.True((bool)GetPrivateField(loot, "_playerMarkerConfirmationPending")!);
+            Assert.Contains(log, line => line.Contains("Candidate marker detected: Alliance/green", StringComparison.Ordinal));
+        }
+
         // ───────────────────── combat-time presence scanner ─────────────────────
 
         [Fact]
@@ -152,6 +171,33 @@ namespace DriverScanTester.Tests
             // covered by the periodic loot-scan tests above.
             Assert.Equal(CombatPlayerPresenceStatus.NoOtherPlayer, presence.Status);
             Assert.Contains("ignored", presence.Detail, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void CombatPresenceScannerRefreshesTheResultWhenTheWaypointChangesFactionPolicy()
+        {
+            var path = new List<Waypoint>
+            {
+                new(1000, 1000, MovementPrecision.Medium, BotMode.MoveAndAttack, ignoreEmpirePlayers: true),
+                new(1200, 1000, MovementPrecision.Medium, BotMode.MoveAndAttack, ignoreAlliancePlayers: true),
+                new(1400, 1000, MovementPrecision.Medium, BotMode.MoveAndAttack)
+            };
+            var movement = new MovementSystem(CreateStubMemory(), _ => { }, 1400, 1000, customPath: path);
+            var queue = (Queue<Waypoint>)GetPrivateField(movement, "_waypoints")!;
+            var scanner = new ScreenCombatPlayerPresenceScanner(
+                _ => { },
+                now: () => DateTime.UnixEpoch,
+                captureFrame: CreateMixedFactionMarkerFrame,
+                shouldIgnoreOtherPlayer: movement.ShouldIgnoreOtherPlayerMarker);
+
+            Assert.Equal("Alliance/green", scanner.Observe(forceCapture: true).Candidate?.Faction);
+
+            queue.Dequeue();
+            Assert.Equal("Empire/yellow", scanner.Observe(forceCapture: false).Candidate?.Faction);
+
+            queue.Dequeue();
+            Assert.False(movement.ShouldIgnoreOtherPlayerMarker(AllianceMarker()));
+            Assert.False(movement.ShouldIgnoreOtherPlayerMarker(EmpireMarker()));
         }
 
         // ───────────────────── combat target validation ─────────────────────
@@ -381,6 +427,45 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void WaypointFlagsSurviveSavingAndReloadingAndApplyToBothRunEntryPoints()
+        {
+            string fileName = $"IgnoreWaypointPlayers_{Guid.NewGuid():N}.json";
+            var game = new BotGameAccess(() => true, () => 0, () => 8, () => 0, (_, _, _, _) => false);
+            var editor = new PathEditorViewModel(game) { SegmentName = fileName };
+            editor.Points.Add(new PathPoint(100, 100) { IgnoreAlliancePlayers = true });
+            editor.Points.Add(new PathPoint(101, 100) { IgnoreEmpirePlayers = true });
+            editor.Points.Add(new PathPoint(102, 100));
+            editor.Points.Add(new PathPoint(103, 100) { IgnoreAlliancePlayers = true, IgnoreEmpirePlayers = true });
+
+            try
+            {
+                editor.SaveSegmentCommand.Execute(null);
+                var loader = new SavedPathLoader(_ => { });
+                List<Waypoint>? savedWaypoints = loader.LoadSegment(fileName);
+
+                var reopened = new PathEditorViewModel(game) { SelectedAvailableSegment = fileName };
+                reopened.LoadSegmentCommand.Execute(null);
+                List<Waypoint>? editorWaypoints = null;
+                reopened.OnRunPath += (waypoints, _) => editorWaypoints = waypoints;
+                reopened.RunCurrentSegmentCommand.Execute(null);
+
+                foreach (var waypoints in new[] { savedWaypoints, editorWaypoints })
+                {
+                    Assert.NotNull(waypoints);
+                    Assert.Collection(waypoints!,
+                        point => Assert.Equal((true, false), (point.IgnoreAlliancePlayers, point.IgnoreEmpirePlayers)),
+                        point => Assert.Equal((false, true), (point.IgnoreAlliancePlayers, point.IgnoreEmpirePlayers)),
+                        point => Assert.Equal((false, false), (point.IgnoreAlliancePlayers, point.IgnoreEmpirePlayers)),
+                        point => Assert.Equal((true, true), (point.IgnoreAlliancePlayers, point.IgnoreEmpirePlayers)));
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(SaveDirectory, fileName));
+            }
+        }
+
+        [Fact]
         public void MovementSystemAppliesThePathFlagToTheActiveWaypoint()
         {
             var path = new List<Waypoint>
@@ -460,6 +545,19 @@ namespace DriverScanTester.Tests
         {
             Bitmap frame = new(320, 240, PixelFormat.Format32bppArgb);
             FillRectangle(frame, new Rectangle(210, 90, 14, 14), Color.FromArgb(255, 255, 0));
+            return frame;
+        }
+
+        private static Bitmap CreateMixedFactionMarkerFrame()
+        {
+            Bitmap frame = CreateEmpireMarkerFrame();
+            const int centerX = 230;
+            for (int row = 0; row < 18; row++)
+            {
+                int halfWidth = row / 2;
+                for (int x = centerX - halfWidth; x <= centerX + halfWidth; x++)
+                    frame.SetPixel(x, 115 + row, Color.Lime);
+            }
             return frame;
         }
 

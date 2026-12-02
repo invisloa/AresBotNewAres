@@ -24,7 +24,8 @@ namespace DriverScanTester.Services
         /// synchronize the post-transition position before any new action.
         /// </summary>
         MapTransition,
-        Error
+        Error,
+        GameUnresponsive
     }
 
     /// <summary>
@@ -116,6 +117,8 @@ namespace DriverScanTester.Services
         /// <param name="lootPriority">Whether the profile prioritizes loot over combat.</param>
         /// <param name="shouldStopOnOtherPlayerMarker">Live setting for the route's optional player-marker response.</param>
         /// <param name="otherPlayerMarkerDetected">Host response to a confirmed other-player marker.</param>
+        /// <param name="expectMapTransition">Stops the walk locally if movement becomes unresponsive
+        /// so the caller can wait for a portal to finish loading.</param>
         /// <returns>True if the path completed normally (non-loop); false if cancelled.</returns>
         public async Task<bool> RunPathAsync(
             List<Waypoint> waypoints,
@@ -132,7 +135,8 @@ namespace DriverScanTester.Services
             AutoBuffController? autoBuffController = null,
             bool lootPriority = false,
             Func<bool>? shouldStopOnOtherPlayerMarker = null,
-            Action? otherPlayerMarkerDetected = null)
+            Action? otherPlayerMarkerDetected = null,
+            bool expectMapTransition = false)
         {
             LastStopReason = PathRunStopReason.None;
             if (waypoints == null || waypoints.Count == 0)
@@ -190,7 +194,9 @@ namespace DriverScanTester.Services
                     WaypointRecoveryExecutor = WaypointRecoveryExecutor,
                     PauseController = PauseController,
                     MobGroupingPausePredicate = () => PauseController?.IsPaused == true,
-                    OnGameUnresponsiveDetected = reason => OnGameUnresponsiveDetected?.Invoke(reason),
+                    OnGameUnresponsiveDetected = expectMapTransition
+                        ? null
+                        : reason => OnGameUnresponsiveDetected?.Invoke(reason),
                     // Route map invariant: a route with an expected map must never keep
                     // navigating old-map waypoints after the player leaves that map.
                     ExpectedMap = expectedMap,
@@ -286,6 +292,12 @@ namespace DriverScanTester.Services
                     }
 
                     await movementSystem.Update(runToken);
+
+                    if (expectMapTransition && movementSystem.IsGameUnresponsiveDetected)
+                    {
+                        LastStopReason = PathRunStopReason.GameUnresponsive;
+                        return false;
+                    }
 
                     // A confirmed unexpected map change permanently invalidates the route.
                     // Abort before any recovery/combat/loot logic can act on old-map

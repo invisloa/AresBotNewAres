@@ -13,6 +13,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\DisconnectedDialogTextMask.png" />
+    <None Update="LootScanCameraDistances.json"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

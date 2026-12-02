@@ -37,6 +37,12 @@ namespace DriverScanTester.Models
         private BotMode _mode = BotMode.OnlyMove;
         public BotMode Mode { get => _mode; set => SetField(ref _mode, value); }
 
+        private bool _ignoreAlliancePlayers;
+        public bool IgnoreAlliancePlayers { get => _ignoreAlliancePlayers; set => SetField(ref _ignoreAlliancePlayers, value); }
+
+        private bool _ignoreEmpirePlayers;
+        public bool IgnoreEmpirePlayers { get => _ignoreEmpirePlayers; set => SetField(ref _ignoreEmpirePlayers, value); }
+
         private MovementSteeringMode? _steeringMode;
         /// <summary>
         /// Per-point approach steering override: KeyboardTurn = WAD keys (A/D turn while W drives),

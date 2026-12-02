@@ -13,6 +13,20 @@ namespace DriverScanTester.Services
         float AspectRatio,
         PointF Center);
 
+    internal readonly record struct PlayerMarkerCandidates(
+        PlayerMarkerCandidate? First,
+        PlayerMarkerCandidate? OtherFaction)
+    {
+        public PlayerMarkerCandidate? FirstNotIgnored(Func<PlayerMarkerCandidate, bool> shouldIgnore)
+        {
+            if (First is { } first && !shouldIgnore(first))
+                return first;
+            if (OtherFaction is { } other && !shouldIgnore(other))
+                return other;
+            return null;
+        }
+    }
+
     /// <summary>
     /// Detects Empire yellow and Alliance green player faction markers from their colored
     /// components. The silhouette checks tolerate rotation and perspective projection so
@@ -81,8 +95,35 @@ namespace DriverScanTester.Services
             float localCharacterExclusionRadius,
             bool allowClassEmblems,
             out PlayerMarkerCandidate candidate)
+            => TryScanMarkers(bitmap, lootCharacterExclusionArea, localCharacterAnchor,
+                localCharacterExclusionRadius, allowClassEmblems, findBothFactions: false,
+                out candidate, out _);
+
+        public PlayerMarkerCandidates FindOtherPlayerMarkers(
+            Bitmap bitmap,
+            Rectangle lootCharacterExclusionArea,
+            PointF? localCharacterAnchor = null,
+            float localCharacterExclusionRadius = 0f,
+            bool allowClassEmblems = false)
+        {
+            bool found = TryScanMarkers(bitmap, lootCharacterExclusionArea, localCharacterAnchor,
+                localCharacterExclusionRadius, allowClassEmblems, findBothFactions: true,
+                out var first, out var otherFaction);
+            return found ? new PlayerMarkerCandidates(first, otherFaction) : default;
+        }
+
+        private bool TryScanMarkers(
+            Bitmap bitmap,
+            Rectangle lootCharacterExclusionArea,
+            PointF? localCharacterAnchor,
+            float localCharacterExclusionRadius,
+            bool allowClassEmblems,
+            bool findBothFactions,
+            out PlayerMarkerCandidate candidate,
+            out PlayerMarkerCandidate? otherFaction)
         {
             candidate = default;
+            otherFaction = null;
             if (bitmap == null || bitmap.Width <= 0 || bitmap.Height <= 0)
                 return false;
 
@@ -126,11 +167,11 @@ namespace DriverScanTester.Services
                     }
                 }
 
-                return TryFindOtherMarkerComponent(
+                return TryFindOtherMarkerComponents(
                     width, height, lootCharacterExclusionArea,
                     localCharacterAnchor, localCharacterExclusionRadius,
-                    allowClassEmblems,
-                    out candidate);
+                    allowClassEmblems, findBothFactions,
+                    out candidate, out otherFaction);
             }
             finally
             {
@@ -232,16 +273,19 @@ namespace DriverScanTester.Services
             return configuredAreas;
         }
 
-        private bool TryFindOtherMarkerComponent(
+        private bool TryFindOtherMarkerComponents(
             int width,
             int height,
             Rectangle lootCharacterExclusionArea,
             PointF? localCharacterAnchor,
             float localCharacterExclusionRadius,
             bool allowClassEmblems,
-            out PlayerMarkerCandidate candidate)
+            bool findBothFactions,
+            out PlayerMarkerCandidate candidate,
+            out PlayerMarkerCandidate? otherFaction)
         {
             candidate = default;
+            otherFaction = null;
             float scale = height / BotConstants.MobGrouping.ReferenceClientHeightPx;
             float minDimension = Math.Max(
                 MinimumComponentDimensionAbsolutePx,
@@ -256,11 +300,12 @@ namespace DriverScanTester.Services
             Rectangle exclusionArea = Rectangle.Intersect(clientBounds, lootCharacterExclusionArea);
             Rectangle[] hudExclusionAreas = GetHudExclusionAreas(width, height);
             int pixelCount = width * height;
+            byte firstMarkerKind = NoMarker;
 
             for (int start = 0; start < pixelCount; start++)
             {
                 byte markerKind = _pixelKinds[start];
-                if (markerKind == NoMarker)
+                if (markerKind == NoMarker || markerKind == firstMarkerKind)
                     continue;
 
                 int head = 0;
@@ -369,17 +414,27 @@ namespace DriverScanTester.Services
                           componentBounds, count, fillRatio, aspectRatio, height)))
                     continue;
 
-                candidate = new PlayerMarkerCandidate(
+                var match = new PlayerMarkerCandidate(
                     markerKind == EmpireMarker ? "Empire/yellow" : "Alliance/green",
                     componentBounds,
                     count,
                     fillRatio,
                     aspectRatio,
                     new PointF(centerX, centerY));
-                return true;
+                if (firstMarkerKind != NoMarker)
+                {
+                    otherFaction = match;
+                    return true;
+                }
+
+                candidate = match;
+                if (!findBothFactions)
+                    return true;
+
+                firstMarkerKind = markerKind;
             }
 
-            return false;
+            return firstMarkerKind != NoMarker;
         }
 
         /// <summary>

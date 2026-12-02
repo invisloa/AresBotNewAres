@@ -188,6 +188,7 @@ namespace DriverScanTester.Services
 
         private const int MaxDiagnosticPinkComponentDetails = 8;
         private readonly GameMemoryService _memoryService;
+        private readonly LootScanCameraSettings _cameraSettings;
         private readonly Action<string> _log;
         private readonly WKeyCameraController? _wKeyCameraController;
         private readonly object _wKeyCameraOwner = new();
@@ -393,6 +394,7 @@ namespace DriverScanTester.Services
         // with the verified scan view. The lock is never held across a wait.
         private volatile bool _lootScanCameraOwned;
         private bool _lootCameraReady;
+        private short _lootCameraRequestedDistance;
         private DateTime _lootCameraSettledAtUtc = DateTime.MinValue;
         private bool _wKeyCameraOwnerHeld;
 
@@ -1169,10 +1171,20 @@ namespace DriverScanTester.Services
             GameMemoryService memoryService,
             Action<string> log,
             WKeyCameraController? wKeyCameraController = null)
+            : this(memoryService, log, wKeyCameraController, LootScanCameraSettings.Shared)
+        {
+        }
+
+        internal LootSystem(
+            GameMemoryService memoryService,
+            Action<string> log,
+            WKeyCameraController? wKeyCameraController,
+            LootScanCameraSettings cameraSettings)
         {
             _memoryService = memoryService;
             _log = log;
             _wKeyCameraController = wKeyCameraController;
+            _cameraSettings = cameraSettings;
 
             // Bitmap will be created with actual client dimensions once ResolveClientOrigin succeeds.
             _clientWidth = 0;
@@ -1615,7 +1627,7 @@ namespace DriverScanTester.Services
             else
                 _log($"[LootTest] Previous camera vertical lock unreadable; normal loot view {BotConstants.Camera.StationaryVerticalLock} will be left in place.");
 
-            short scanCamera = NormalLootScanDistance;
+            short scanCamera = 0;
             short scanVerticalLock = BotConstants.Camera.StationaryVerticalLock;
             bool cameraSet = false;
             bool cursorSaved = MouseOperations.TryGetCursorPosition(out int cursorX, out int cursorY);
@@ -1642,6 +1654,7 @@ namespace DriverScanTester.Services
                     return BuildDiagnosticResult(mode, LootDiagnosticOutcome.CaptureFailed, 0, 0,
                         "Game window/client geometry could not be resolved.");
 
+                scanCamera = _cameraSettings.GetDistance(_memoryService.GetCurrentMap(), _log);
                 int mouseOverCalibration = BotConstants.GameMagicValues.LootMouseOverValue;
                 _log($"[LootTest] {DiagnosticModeName(mode)}: manual scan starting " +
                      $"(client {_clientWidth}x{_clientHeight}, camera {scanCamera}, verticalLock {scanVerticalLock}, " +
@@ -3084,9 +3097,6 @@ namespace DriverScanTester.Services
                 _log($"[LootCamera] Verification failed: {detail}");
         }
 
-        /// <summary>The normal-loot scan always uses the configured stationary view.</summary>
-        internal static short NormalLootScanDistance => BotConstants.Camera.LootScanDistance;
-
         /// <summary>
         /// Pure capture-authorization rule: the requested and actual camera values must
         /// match, stabilization must have elapsed and loot must still own the camera.
@@ -3135,7 +3145,6 @@ namespace DriverScanTester.Services
         /// </summary>
         private bool EnsureLootScanCamera(out string detail)
         {
-            short requestedDistance = NormalLootScanDistance;
             short requestedVerticalLock = BotConstants.Camera.StationaryVerticalLock;
             detail = string.Empty;
 
@@ -3166,6 +3175,7 @@ namespace DriverScanTester.Services
                 _lootCameraSettledAtUtc = DateTime.MinValue;
             }
 
+            short requestedDistance = _cameraSettings.GetDistance(_memoryService.GetCurrentMap(), _log);
             const int maxAttempts = BotConstants.Loot.BarrierCameraVerificationAttempts;
             short actualDistance = 0;
             short actualVerticalLock = 0;
@@ -3226,6 +3236,7 @@ namespace DriverScanTester.Services
 
             lock (_cameraCursorOwnershipGate)
             {
+                _lootCameraRequestedDistance = requestedDistance;
                 _lootCameraReady = true;
                 _lootCameraSettledAtUtc = DateTime.UtcNow;
             }
@@ -3247,7 +3258,6 @@ namespace DriverScanTester.Services
             out short actualVerticalLock,
             out string detail)
         {
-            short requestedDistance = NormalLootScanDistance;
             short requestedVerticalLock = BotConstants.Camera.StationaryVerticalLock;
 
             bool distanceRead = _memoryService.TryGetCameraDistance(out actualDistance);
@@ -3255,8 +3265,10 @@ namespace DriverScanTester.Services
 
             bool ownershipHeld;
             bool stabilizationElapsed;
+            short requestedDistance;
             lock (_cameraCursorOwnershipGate)
             {
+                requestedDistance = _lootCameraRequestedDistance;
                 ownershipHeld = _lootScanCameraOwned;
                 stabilizationElapsed = _lootCameraReady &&
                                        DateTime.UtcNow >= _lootCameraSettledAtUtc;
@@ -4624,25 +4636,24 @@ namespace DriverScanTester.Services
                 Rectangle characterExclusionArea = PlayerMarkerPixelDetector.GetLootCharacterExclusionArea(
                     _bitmap.Width, _bitmap.Height,
                     _referenceClientOriginX, _referenceClientOriginY);
-                bool candidateVisible = _playerMarkerPixelDetector.TryFindOtherPlayerMarker(
-                    _bitmap, characterExclusionArea, out PlayerMarkerCandidate candidate);
-                if (!candidateVisible)
+                var markers = _playerMarkerPixelDetector.FindOtherPlayerMarkers(_bitmap, characterExclusionArea);
+                if (markers.First is not { } first)
                 {
                     _otherPlayerMarkerWasVisible = false;
                     _ignoredPlayerMarkerFaction = string.Empty;
                     return;
                 }
 
-                if (IsIgnoredOtherPlayerMarker(candidate))
+                if (markers.FirstNotIgnored(IsIgnoredOtherPlayerMarker) is not { } candidate)
                 {
                     // A faction the host asked to ignore never enters the confirmation
                     // pipeline: no stop, no repeated diagnostic screenshots. The ignore is
                     // logged once per faction while the marker stays on screen.
                     ResetPlayerMarkerConfirmation();
-                    if (!string.Equals(_ignoredPlayerMarkerFaction, candidate.Faction, StringComparison.Ordinal))
+                    if (!string.Equals(_ignoredPlayerMarkerFaction, first.Faction, StringComparison.Ordinal))
                     {
-                        _ignoredPlayerMarkerFaction = candidate.Faction;
-                        _log($"[PlayerPixels] {DescribePlayerMarkerCandidate(candidate)} belongs to an ignored " +
+                        _ignoredPlayerMarkerFaction = first.Faction;
+                        _log($"[PlayerPixels] {DescribePlayerMarkerCandidate(first)} belongs to an ignored " +
                              "faction; no stop/return-to-city response.");
                     }
 
@@ -4706,9 +4717,8 @@ namespace DriverScanTester.Services
                 Rectangle characterExclusionArea = PlayerMarkerPixelDetector.GetLootCharacterExclusionArea(
                     _bitmap.Width, _bitmap.Height,
                     _referenceClientOriginX, _referenceClientOriginY);
-                bool stillVisible = _playerMarkerPixelDetector.TryFindOtherPlayerMarker(
-                    _bitmap, characterExclusionArea, out PlayerMarkerCandidate confirmedCandidate);
-                if (!stillVisible)
+                var markers = _playerMarkerPixelDetector.FindOtherPlayerMarkers(_bitmap, characterExclusionArea);
+                if (markers.First is not { } first)
                 {
                     _log($"[PlayerPixels] Candidate disappeared during check " +
                          $"{_playerMarkerChecksConfirmed + 1}/{OtherPlayerMarkerRequiredChecks}; continuing normally.");
@@ -4716,9 +4726,9 @@ namespace DriverScanTester.Services
                     return false;
                 }
 
-                if (IsIgnoredOtherPlayerMarker(confirmedCandidate))
+                if (markers.FirstNotIgnored(IsIgnoredOtherPlayerMarker) is not { } confirmedCandidate)
                 {
-                    _log($"[PlayerPixels] {DescribePlayerMarkerCandidate(confirmedCandidate)} belongs to an " +
+                    _log($"[PlayerPixels] {DescribePlayerMarkerCandidate(first)} belongs to an " +
                          "ignored faction; confirmation cancelled without a stop/return-to-city response.");
                     ResetPlayerMarkerConfirmation();
                     return false;

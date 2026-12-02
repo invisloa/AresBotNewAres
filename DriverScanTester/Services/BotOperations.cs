@@ -38,6 +38,7 @@ namespace DriverScanTester.Services
                 ["TalkToNpc"] = TalkToNpc,
                 ["WaitForInCity"] = WaitForInCity,
                 ["GoInsideCOT"] = GoInsideCOT,
+                ["GoInsideCOT2"] = GoInsideCOT2,
                 ["Enter_COT"] = EnterCOT,
                 ["ScanForNpc"] = ScanForNpc,
                 ["EtanaRepotUnstuck"] = EtanaRepotUnstuck,
@@ -232,6 +233,182 @@ namespace DriverScanTester.Services
                 "MapDidNotChange",
                 npcDetected: true,
                 clickPosition: ctx.ItemSeller.LastNpcRightClickScreenPosition);
+        }
+
+        /// <summary>Walks into the portal from COT level 1 to level 2.</summary>
+        public static async Task<bool> GoInsideCOT2(OperationContext ctx, CancellationToken token)
+        {
+            const string operation = nameof(GoInsideCOT2);
+            // These are the source and destination maps of COT_GO_LVL_2 in MainCOT2.
+            const int sourceMap = 36;
+            const int destinationMap = 37;
+
+            token.ThrowIfCancellationRequested();
+            PathRunnerService runner = ctx.PathRunner;
+            if (runner.IsRunning || !ctx.Memory.TryBeginPortalTraversal())
+            {
+                ctx.Log($"[{operation}] Movement is already active.");
+                return false;
+            }
+
+            try
+            {
+                PlayerStateSnapshot source = ctx.Memory.GetPlayerStateSnapshot();
+                if (source.HasCoherentState && source.Map == destinationMap)
+                {
+                    if (ctx.Cot2TransitionSource.HasValue)
+                        return await RefreshCot2PositionAsync(ctx, destinationMap, token);
+
+                    ctx.Log($"[{operation}] Already on map {destinationMap}.");
+                    return true;
+                }
+
+                if (!source.HasCoherentState || source.Map != sourceMap)
+                {
+                    ctx.Log($"[{operation}] Expected a readable position on map {sourceMap}. {source.Describe()}");
+                    return false;
+                }
+
+                ctx.Cot2TransitionSource = source;
+                ctx.FocusGameWindow();
+                if (ctx.PauseController != null)
+                    runner.PauseController = ctx.PauseController;
+
+                ctx.Log($"[{operation}] Walking toward (67,205) on map {sourceMap}.");
+                await runner.RunPathAsync(
+                    new List<Waypoint>
+                    {
+                        new(67, 205, MovementPrecision.Exact, BotMode.OnlyMove, zoneRestriction: ZoneRestriction.Both)
+                    },
+                    loop: false,
+                    token,
+                    expectedMap: sourceMap,
+                    routeLabel: operation,
+                    disableAllLoot: true,
+                    expectMapTransition: true);
+
+                token.ThrowIfCancellationRequested();
+                if (runner.LastStopReason == PathRunStopReason.Cancelled)
+                    return false;
+
+                MovementSystem? movement = runner.CurrentMovement;
+                PlayerStateSnapshot lastSource = movement?.LastCoherentSnapshotBeforeMapChange ?? source;
+                int confirmedMap = movement?.ConfirmedTransitionMap ?? 0;
+                if (runner.LastStopReason != PathRunStopReason.MapTransition)
+                    (confirmedMap, lastSource) = await WaitForCot2PortalAsync(ctx, lastSource, token);
+
+                ctx.Cot2TransitionSource = lastSource;
+                if (confirmedMap != destinationMap)
+                {
+                    ctx.Log($"[{operation}] Map {destinationMap} was not confirmed after the portal walk. Observed map={confirmedMap}, path stop={runner.LastStopReason}.");
+                    return false;
+                }
+
+                ctx.Log($"[{operation}] Portal transition to map {destinationMap} confirmed.");
+                return await RefreshCot2PositionAsync(ctx, destinationMap, token);
+            }
+            finally
+            {
+                ctx.Memory.EndPortalTraversal();
+            }
+        }
+
+        private static async Task<bool> RefreshCot2PositionAsync(
+            OperationContext ctx, int destinationMap, CancellationToken token)
+        {
+            const int cameraAngleBits = 1078677768;
+            const int tapIntervalMs = 100;
+            const int keyDownMs = 50;
+            WKeyCameraController? camera = ctx.WCameraController ?? ctx.PathRunner.WCameraController;
+            if (camera == null)
+            {
+                ctx.Log("[GoInsideCOT2] Position refresh requires the shared W camera controller.");
+                return false;
+            }
+
+            ctx.FocusGameWindow();
+            ctx.PositionSync?.BeginTransition(nameof(GoInsideCOT2), ctx.Cot2TransitionSource);
+            long transitionId = ctx.PositionSync?.TransitionId ?? 0;
+            WKeyCameraOwner owner = camera.CreateOwner(nameof(GoInsideCOT2), ctx.SendWKeyEvent);
+            PlayerStateSnapshot? beforeFirstTap = null;
+            bool cameraSet = false;
+            for (int elapsed = 0; ; elapsed += tapIntervalMs)
+            {
+                if (ctx.PauseController != null)
+                    await ctx.PauseController.WaitIfPausedAsync(token);
+                token.ThrowIfCancellationRequested();
+
+                PlayerStateSnapshot current = ctx.Memory.GetPlayerStateSnapshot();
+                if (current.HasCoherentState && current.Map != destinationMap)
+                {
+                    ctx.Log($"[GoInsideCOT2] Map changed to {current.Map} during position refresh.");
+                    return false;
+                }
+
+                if (current.HasCoherentState && beforeFirstTap is { } baseline && current.PositionChangedFrom(baseline))
+                {
+                    if (ctx.PositionSync?.TryCompleteTransition(transitionId, current) == false)
+                        return false;
+
+                    ctx.Cot2TransitionSource = null;
+                    ctx.Log($"[GoInsideCOT2] Position refreshed on map {destinationMap} from ({baseline.X},{baseline.Y}) to ({current.X},{current.Y}).");
+                    return true;
+                }
+
+                if (elapsed >= BotConstants.Delays.MapTransitionSettleTimeoutMs)
+                    break;
+
+                int keyUpWaitMs = tapIntervalMs;
+                if (current.HasCoherentState)
+                {
+                    cameraSet = cameraSet || camera.TrySetCameraAngleBits(cameraAngleBits);
+                    if (cameraSet && camera.TryAcquireW(owner, requireExclusive: true))
+                    {
+                        beforeFirstTap ??= current;
+                        try
+                        {
+                            await Task.Delay(keyDownMs, token);
+                        }
+                        finally
+                        {
+                            camera.ReleaseW(owner);
+                        }
+                        keyUpWaitMs -= keyDownMs;
+                    }
+
+                    if (camera.HasUnresolvedPhysicalWRelease)
+                        return false;
+                }
+
+                await (ctx.PauseController?.PausableDelayAsync(keyUpWaitMs, token) ?? Task.Delay(keyUpWaitMs, token));
+            }
+
+            ctx.Log($"[GoInsideCOT2] Position refresh timed out on map {destinationMap}. Camera set={cameraSet}, W tapped={beforeFirstTap.HasValue}.");
+            return false;
+        }
+
+        private static async Task<(int Map, PlayerStateSnapshot LastSource)> WaitForCot2PortalAsync(
+            OperationContext ctx, PlayerStateSnapshot lastSource, CancellationToken token)
+        {
+            int candidateMap = 0;
+            int stableReads = 0;
+            int pollMs = BotConstants.Delays.MapTransitionPollMs;
+            for (int elapsed = 0; elapsed < BotConstants.Delays.MapTransitionSettleTimeoutMs; elapsed += pollMs)
+            {
+                await (ctx.PauseController?.PausableDelayAsync(pollMs, token) ?? Task.Delay(pollMs, token));
+                token.ThrowIfCancellationRequested();
+                PlayerStateSnapshot current = ctx.Memory.GetPlayerStateSnapshot();
+                if (current.HasCoherentState && current.Map == lastSource.Map)
+                    lastSource = current;
+
+                int map = current.HasCoherentState && current.Map != lastSource.Map ? current.Map : 0;
+                stableReads = map != 0 && map == candidateMap ? stableReads + 1 : 1;
+                candidateMap = map;
+                if (map != 0 && stableReads >= BotConstants.Delays.MapTransitionStableReadCount)
+                    return (map, lastSource);
+            }
+
+            return (0, lastSource);
         }
 
         /// <summary>
