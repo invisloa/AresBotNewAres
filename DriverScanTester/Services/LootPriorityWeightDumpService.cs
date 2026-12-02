@@ -107,7 +107,7 @@ namespace DriverScanTester.Services
         /// <summary>Key 7 — the white (movement-speed) potion on the current client mapping.</summary>
         protected virtual void PressWhitePotion() => GameInput.PressKey(GameInput.VK_7, GameInput.SCAN_7);
 
-        internal async Task<WeightDumpResult> TryDumpSurplusAsync(CancellationToken token)
+        internal async Task<WeightDumpResult> TryDumpSurplusAsync(CancellationToken token, bool reserveKeySix = false)
         {
             token.ThrowIfCancellationRequested();
             if (!_memoryService.TryReserveWeightDumpInput())
@@ -123,7 +123,7 @@ namespace DriverScanTester.Services
             try
             {
                 _deferralReported = false;
-                return await DumpSurplusAsync(token);
+                return await DumpSurplusAsync(reserveKeySix, token);
             }
             finally
             {
@@ -131,7 +131,7 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task<WeightDumpResult> DumpSurplusAsync(CancellationToken token)
+        private async Task<WeightDumpResult> DumpSurplusAsync(bool reserveKeySix, CancellationToken token)
         {
             PotionCounts before = ReadPotionCounts();
 
@@ -148,7 +148,7 @@ namespace DriverScanTester.Services
             DateTime dumpDeadline = UtcNow.AddMilliseconds(BotConstants.Repot.LootPriorityWeightDumpMaxDurationMs);
 
             PotionCounts counts = before;
-            counts = await DumpBuffPotionsAsync(counts, dumpDeadline, token);
+            counts = await DumpBuffPotionsAsync(counts, dumpDeadline, reserveKeySix, token);
             counts = await DumpSinglePotionTypeAsync(WeightDumpPotion.Mana, counts, dumpDeadline, token);
             counts = await DumpSinglePotionTypeAsync(WeightDumpPotion.Hp, counts, dumpDeadline, token);
 
@@ -164,9 +164,11 @@ namespace DriverScanTester.Services
 
         private enum BuffStack { Unknown, White, Red }
 
-        private async Task<PotionCounts> DumpBuffPotionsAsync(PotionCounts counts, DateTime dumpDeadline, CancellationToken token)
+        private async Task<PotionCounts> DumpBuffPotionsAsync(PotionCounts counts, DateTime dumpDeadline, bool reserveKeySix, CancellationToken token)
         {
-            (Action Press, string Key)[] keys = [(PressRedPotion, "6"), (PressWhitePotion, "7")];
+            (Action Press, string Key)[] keys = reserveKeySix
+                ? [(PressWhitePotion, "7")]
+                : [(PressRedPotion, "6"), (PressWhitePotion, "7")];
             var observedStacks = new BuffStack[keys.Length];
             var stalledPresses = new int[keys.Length];
             int presses = 0;

@@ -60,6 +60,9 @@ namespace DriverScanTester.Services
 
         internal bool IsConfigured(PlayerClass playerClass) => _classes.ContainsKey(playerClass);
 
+        internal bool HasEnabledKey(PlayerClass playerClass, int key) =>
+            _classes.TryGetValue(playerClass, out var state) && state.Buffs.Any(buff => buff.Enabled && buff.Key == key);
+
         internal bool HasPendingRebuffVerification(PlayerClass playerClass) =>
             GetBuffs(playerClass).Any(buff => buff.RebuffVerificationPending);
 

@@ -1746,6 +1746,7 @@ namespace DriverScanTester.Services
         /// </summary>
         private byte _mageWhitePotionVk = GameInput.VK_7;
         private byte _mageWhitePotionScan = GameInput.SCAN_7;
+        private bool _mageWhitePotionBindingMismatch;
 
         /// <summary>
         /// Last time the class was resolved for the speed-potion decision. The class never
@@ -2353,14 +2354,19 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task UseMageWhitePotionAsync(int redPots, int whitePots, CancellationToken token)
+        private async Task UseMageWhitePotionAsync(int redPots, int whitePots, bool reserveKeySix, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            int runSpeedBefore = _memoryService.GetRunSpeed();
-            if (!PressSpeedPotion(_mageWhitePotionVk, _mageWhitePotionScan, mageRunSpeedBeforeUse: runSpeedBefore))
+            if (reserveKeySix && _mageWhitePotionBindingMismatch)
                 return;
 
-            int potionKey = _mageWhitePotionVk == GameInput.VK_6 ? 6 : 7;
+            int runSpeedBefore = _memoryService.GetRunSpeed();
+            byte potionVk = reserveKeySix ? GameInput.VK_7 : _mageWhitePotionVk;
+            byte potionScan = reserveKeySix ? GameInput.SCAN_7 : _mageWhitePotionScan;
+            if (!PressSpeedPotion(potionVk, potionScan, mageRunSpeedBeforeUse: runSpeedBefore))
+                return;
+
+            int potionKey = potionVk == GameInput.VK_6 ? 6 : 7;
             _log($"[SpeedPot] Mage white pot key {potionKey} pressed at run speed {runSpeedBefore} (red={redPots}, white={whitePots}).");
             await DelaySpeedPotionAsync(token);
 
@@ -2373,7 +2379,14 @@ namespace DriverScanTester.Services
             if (after is { } counts && counts.White == whitePots && counts.Red < redPots)
             {
                 _memoryService.DiscardMageWhitePotionObservation();
-                byte otherVk = _mageWhitePotionVk == GameInput.VK_6 ? GameInput.VK_7 : GameInput.VK_6;
+                if (reserveKeySix)
+                {
+                    _mageWhitePotionBindingMismatch = true;
+                    _log("[SpeedPot] Key 6 is assigned to an automatic Mage buff. Bind the white potion to key 7.");
+                    return;
+                }
+
+                byte otherVk = potionVk == GameInput.VK_6 ? GameInput.VK_7 : GameInput.VK_6;
                 byte otherScan = otherVk == GameInput.VK_6 ? GameInput.SCAN_6 : GameInput.SCAN_7;
                 int otherKey = otherVk == GameInput.VK_6 ? 6 : 7;
 
@@ -4840,7 +4853,9 @@ namespace DriverScanTester.Services
             PlayerClass playerClass = AllowSpeedPotionBuff && !dotSweepActive
                 ? ResolvePlayerClassForPotions()
                 : PlayerClass.Unknown;
+            bool mageBuffUsesKeySix = AutoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.VK_6) == true;
             bool speedPotionDue = AllowSpeedPotionBuff && !dotSweepActive &&
+                (!mageBuffUsesKeySix || playerClass != PlayerClass.Unknown) &&
                 (playerClass == PlayerClass.Mage
                     ? _combatHandler.CheckRunSpeed(_memoryService, AutoBuffNow)
                     : _combatHandler.CheckAttackSpeed(_memoryService));
@@ -4880,7 +4895,7 @@ namespace DriverScanTester.Services
                 else if (plan.PressWhite)
                 {
                     _speedPotReserveLogged = false;
-                    await UseMageWhitePotionAsync(redPots, whitePots, token);
+                    await UseMageWhitePotionAsync(redPots, whitePots, mageBuffUsesKeySix, token);
                 }
             }
 

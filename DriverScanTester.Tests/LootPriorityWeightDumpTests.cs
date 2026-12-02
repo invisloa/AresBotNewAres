@@ -130,6 +130,21 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task DumpLeavesKeySixForTheAssignedBuff()
+        {
+            var simulation = new SimulatedPotions { HpPotions = 10, ManaPotions = 10, WhitePotions = 3, RedPotions = 3 };
+            var service = new RecordingWeightDumpService(simulation, _ => { });
+
+            Assert.Equal(WeightDumpResult.Consumed,
+                await service.TryDumpSurplusAsync(CancellationToken.None, reserveKeySix: true));
+            Assert.DoesNotContain("Red", service.Presses);
+            Assert.Equal(3, simulation.RedPotions);
+            Assert.Equal(1, simulation.WhitePotions);
+            Assert.Equal(4, simulation.ManaPotions);
+            Assert.Equal(4, simulation.HpPotions);
+        }
+
+        [Fact]
         public async Task Dump_NeverDrinksTheLastBuffPotionOfEitherType()
         {
             var simulation = new SimulatedPotions

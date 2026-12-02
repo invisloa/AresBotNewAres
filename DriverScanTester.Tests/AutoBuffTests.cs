@@ -218,7 +218,6 @@ namespace DriverScanTester.Tests
         [InlineData(0x31)]
         [InlineData(0x32)]
         [InlineData(0x33)]
-        [InlineData(0x36)]
         [InlineData(0x37)]
         [InlineData(0x38)]
         [InlineData(0x41)]
@@ -236,6 +235,7 @@ namespace DriverScanTester.Tests
         [Fact]
         public void ClassKeyValidationChecksDotTeleportDuplicatesAndCapacity()
         {
+            _profile.EnableManaRegen = true;
             Add('4', PlayerClass.Archer);
             Add('4');
             _profile.GetOrCreateDotOpeningSettings(Class).Enabled = true;
@@ -254,10 +254,10 @@ namespace DriverScanTester.Tests
         }
 
         [Theory]
-        [InlineData(false, '8', "0459")]
-        [InlineData(true, '8', "059")]
-        [InlineData(false, '9', "045")]
-        [InlineData(true, '9', "05")]
+        [InlineData(false, '8', "04569")]
+        [InlineData(true, '8', "0569")]
+        [InlineData(false, '9', "0456")]
+        [InlineData(true, '9', "056")]
         public void ActiveBuffCapacityMatchesTheAvailableKeys(bool dot, char teleport, string available)
         {
             _profile.GetOrCreateDotOpeningSettings(Class).Enabled = dot;
@@ -269,6 +269,25 @@ namespace DriverScanTester.Tests
 
             Add(available[0]);
             Assert.Contains(ValidationErrors(), error => error.Contains($"enable at most {available.Length} buffs"));
+        }
+
+        [Theory]
+        [InlineData(PlayerClass.Mage, false, '8', true)]
+        [InlineData(PlayerClass.Mage, true, '8', false)]
+        [InlineData(PlayerClass.Mage, false, '6', false)]
+        [InlineData(PlayerClass.Archer, false, '8', false)]
+        [InlineData(PlayerClass.Knight, false, '8', false)]
+        [InlineData(PlayerClass.Spear, false, '8', false)]
+        public void KeySixIsAvailableOnlyForMageWithoutAnotherAssignment(PlayerClass playerClass,
+            bool manaRegen, char teleportKey, bool available)
+        {
+            _profile.EnableManaRegen = manaRegen;
+            _profile.TeleportKey = teleportKey;
+            Add('6', playerClass);
+
+            Assert.Equal(available, BotProfileLoader.GetAvailableAutoBuffKeys(_profile, playerClass).Contains('6'));
+            Assert.Equal(!available, ValidationErrors().Any(error => error.Contains("key 6 is unavailable")));
+            Assert.Equal(available, AutoBuffController.Create(_profile, _log.Add)?.HasEnabledKey(playerClass, '6') == true);
         }
 
         [Fact]
@@ -297,6 +316,7 @@ namespace DriverScanTester.Tests
         public void EditorMaintainsSeparateClassRowsAndAvailableKeyChoices()
         {
             var editor = new ProfileEditorViewModel { CurrentProfile = _profile };
+            editor.EnableManaRegen = true;
             editor.SelectedAutoBuffClass = PlayerClass.Knight;
             editor.AutoBuffEnabled = true;
             editor.AddAutoBuffCommand.Execute(null);
@@ -341,6 +361,7 @@ namespace DriverScanTester.Tests
 
         [Theory]
         [InlineData(0x34)]
+        [InlineData(0x36)]
         [InlineData(0x39)]
         [InlineData(0x70)]
         [InlineData(0x7B)]
@@ -359,6 +380,8 @@ namespace DriverScanTester.Tests
 
             if (key == '4')
                 editor.DotOpeningEnabled = true;
+            if (key == '6')
+                editor.EnableManaRegen = true;
             if (key == '9')
                 editor.TeleportKey = '9';
 
@@ -375,8 +398,9 @@ namespace DriverScanTester.Tests
             Assert.Equal(key, loadedEntry.VirtualKey);
 
             editor.DotOpeningEnabled = false;
+            editor.EnableManaRegen = false;
             editor.TeleportKey = '8';
-            if (key is '4' or '9')
+            if (key is '4' or '6' or '9')
             {
                 Assert.Equal(key, row.SelectedKey);
                 Assert.Equal(originalId, loadedEntry.Id);
@@ -565,6 +589,32 @@ namespace DriverScanTester.Tests
             await rig.Update(CancellationToken.None);
             AssertBuffKeys(rig, '4');
             Assert.Equal((short)1901, Load(buff));
+        }
+
+        [Fact]
+        public async Task MageBuffOnKeySixPreventsPotionProbingAndCastsThroughAutomaticBuffs()
+        {
+            var buff = Add('6');
+            var rig = CreateRig();
+            rig.AllowSpeedPotionBuff = true;
+            _memory.Set(Player + BotConstants.MemoryOffsets.RunSpeed, [170]);
+            rig.OnPotion = _ => SetPlayerShort(BotConstants.MemoryOffsets.RedPotionsCount, 6);
+            rig.OnCast = _ => SetSlots(1901);
+
+            await rig.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
+            Assert.Empty(rig.Keys);
+            Assert.Contains(_log, line => line.Contains("Key 6 is assigned to an automatic Mage buff"));
+
+            rig.Now = rig.Memory.LastSpeedPotionInputAt.AddSeconds(2);
+            await rig.Update(CancellationToken.None);
+            AssertBuffKeys(rig, '6');
+            Assert.Equal((short)1901, Load(buff));
+            Assert.DoesNotContain(GameInput.VK_6, rig.PotionKeys);
+
+            rig.Now = rig.Now.AddSeconds(5);
+            await rig.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
         }
 
         [Theory]

@@ -397,12 +397,13 @@ namespace DriverScanTester.Services
                 errors.Add($"{label}: potion buy targets cannot be negative.");
         }
 
-        private static readonly int[] AutoBuffKeys = [0x30, GameInput.VK_4, 0x35, 0x39];
+        private static readonly int[] AutoBuffKeys = [0x30, GameInput.VK_4, 0x35, GameInput.VK_6, 0x39];
 
         internal static bool IsAutoBuffKeySupported(int key) => Array.IndexOf(AutoBuffKeys, key) >= 0;
 
         internal static bool IsAutoBuffKeyAvailable(BotProfile profile, PlayerClass playerClass, int key) =>
             IsAutoBuffKeySupported(key) && key != profile.TeleportKey &&
+            (key != GameInput.VK_6 || (playerClass == PlayerClass.Mage && !profile.EnableManaRegen)) &&
             (key != GameInput.VK_4 || !profile.GetDotOpeningSettings(playerClass).Enabled);
 
         internal static IReadOnlyList<int> GetAvailableAutoBuffKeys(BotProfile profile, PlayerClass playerClass) =>
