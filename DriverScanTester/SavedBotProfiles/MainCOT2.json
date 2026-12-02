@@ -1,0 +1,276 @@
+{
+  "Name": "MainCOT2",
+  "FlowSteps": [
+    {
+      "Type": 1,
+      "StartMapNumber": 35,
+      "PathFile": "",
+      "StartDelayMs": 0,
+      "Routes": [],
+      "CompletionMode": 0,
+      "ExpectedDestinationMapNumber": 0,
+      "OperationName": "",
+      "RepotPaths": [
+        {
+          "PathFile": "Etana Repot 01.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "Etana Repot 02.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "Etana Repot 03.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "Etana Repot 04.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "Etana Repot 05.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        }
+      ]
+    },
+    {
+      "Type": 0,
+      "StartMapNumber": 35,
+      "PathFile": "Etana_GoCOT_01.json",
+      "StartDelayMs": 0,
+      "Routes": [
+        {
+          "PathFile": "Etana_GoCOT_01.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "Etana_GoCOT_02.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "Etana_GoCOT_03.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "Etana_GoCOT_04.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 35,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        }
+      ],
+      "CompletionMode": 0,
+      "ExpectedDestinationMapNumber": 0,
+      "OperationName": "",
+      "RepotPaths": []
+    },
+    {
+      "Type": 2,
+      "StartMapNumber": 0,
+      "PathFile": "",
+      "StartDelayMs": 0,
+      "Routes": [],
+      "CompletionMode": 0,
+      "ExpectedDestinationMapNumber": 0,
+      "OperationName": "GoInsideCOT",
+      "RepotPaths": []
+    },
+    {
+      "Type": 0,
+      "StartMapNumber": 36,
+      "PathFile": "COT_GO_LVL_2.json",
+      "StartDelayMs": 0,
+      "Routes": [
+        {
+          "PathFile": "COT_GO_LVL_2.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 36,
+          "StartCheckEnabled": true,
+          "StartPositionX": 128,
+          "StartPositionY": 145,
+          "ProtectionMapNumber": 36,
+          "StartPositionTolerance": 5
+        }
+      ],
+      "CompletionMode": 1,
+      "ExpectedDestinationMapNumber": 37,
+      "OperationName": "",
+      "RepotPaths": []
+    },
+    {
+      "Type": 3,
+      "StartMapNumber": 37,
+      "PathFile": "COT_LVL_2_EXP.json",
+      "StartDelayMs": 0,
+      "Routes": [
+        {
+          "PathFile": "COT_LVL_2_EXP.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 0,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        }
+      ],
+      "CompletionMode": 0,
+      "ExpectedDestinationMapNumber": 0,
+      "OperationName": "",
+      "RepotPaths": []
+    }
+  ],
+  "MinHpPotions": 2,
+  "MinManaPotions": 2,
+  "MaxWeightRatio": 0.9,
+  "MinMana": 100,
+  "HpBuyTarget": 33,
+  "ManaBuyTarget": 45,
+  "RedBuyTarget": 4,
+  "WhiteBuyTarget": 4,
+  "RepotSettingsByClass": {
+    "Archer": {
+      "MinHpPotions": 2,
+      "MinManaPotions": 2,
+      "MaxWeightRatio": 0.93,
+      "MaxWeightValue": 0,
+      "MinMana": 100,
+      "HpBuyTarget": 55,
+      "ManaBuyTarget": 35,
+      "RedBuyTarget": 3,
+      "WhiteBuyTarget": 3
+    },
+    "Knight": {
+      "MinHpPotions": 2,
+      "MinManaPotions": 2,
+      "MaxWeightRatio": 0.9,
+      "MaxWeightValue": 1771,
+      "MinMana": 100,
+      "HpBuyTarget": 33,
+      "ManaBuyTarget": 45,
+      "RedBuyTarget": 4,
+      "WhiteBuyTarget": 4
+    },
+    "Mage": {
+      "MinHpPotions": 2,
+      "MinManaPotions": 2,
+      "MaxWeightRatio": 0.92,
+      "MaxWeightValue": 0,
+      "MinMana": 100,
+      "HpBuyTarget": 30,
+      "ManaBuyTarget": 18,
+      "RedBuyTarget": 4,
+      "WhiteBuyTarget": 4
+    }
+  },
+  "DotOpeningByClass": {
+    "Archer": {
+      "Enabled": true,
+      "AttackIntervalMs": 800,
+      "IsValid": true
+    }
+  },
+  "AutoBuffByClass": {
+    "Mage": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "5ecbf682-401f-4db1-a2a9-443cad51dcf0",
+          "Name": "Rapid",
+          "Enabled": true,
+          "VirtualKey": 52
+        },
+        {
+          "Id": "0112cacf-8324-4ea8-b264-0eab80c3ae75",
+          "Name": "MannaShield",
+          "Enabled": true,
+          "VirtualKey": 53
+        },
+        {
+          "Id": "cde601b4-8577-4c60-9869-66decf9b2efb",
+          "Name": "AC_BUFF",
+          "Enabled": true,
+          "VirtualKey": 54
+        }
+      ]
+    },
+    "Archer": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "560ca900-aa8e-4de1-8d69-0a109711525d",
+          "Name": "ms",
+          "Enabled": true,
+          "VirtualKey": 53
+        }
+      ]
+    }
+  },
+  "DryRunRepot": false,
+  "EnableStartPositionCheck": true,
+  "StartPositionX": 214,
+  "StartPositionY": 213,
+  "ProtectionMapNumber": 35,
+  "StartPositionTolerance": 5,
+  "LootPriority": true,
+  "DisableAllLoot": false,
+  "EnableManaRegen": false,
+  "IgnoreAlliancePlayers": false,
+  "IgnoreEmpirePlayers": false,
+  "TeleportKey": 56,
+  "TeleportScanCode": 9,
+  "MaxTeleportRetries": 3,
+  "WindowOffsetX": 0,
+  "WindowOffsetY": 0
+}
