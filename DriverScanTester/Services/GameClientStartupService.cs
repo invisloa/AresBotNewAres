@@ -194,6 +194,7 @@ namespace DriverScanTester.Services
             HashSet<int> launcherProcessIdsBeforeLaunch = _aresLauncherWindowService.CaptureLauncherProcessIds();
             int shortcutProcessId = 0;
             string shortcutProcessName = "unknown";
+            DateTime? shortcutProcessStartedAtUtc = null;
             if (launcherProcessIdsBeforeLaunch.Count > 0)
             {
                 if (launcherProcessIdsBeforeLaunch.Count == 1)
@@ -233,6 +234,7 @@ namespace DriverScanTester.Services
                         {
                             shortcutProcessId = shortcutProcess.Id;
                             shortcutProcessName = shortcutProcess.ProcessName;
+                            shortcutProcessStartedAtUtc = shortcutProcess.StartTime.ToUniversalTime();
                         }
                         catch
                         {
@@ -241,7 +243,8 @@ namespace DriverScanTester.Services
                     }
                 }
                 if (string.Equals(shortcutProcessName, "Launcher", StringComparison.OrdinalIgnoreCase))
-                    _launchRequest = new AresLaunchRequest(shortcutProcessId, launchRequestedAtUtc);
+                    _launchRequest = new AresLaunchRequest(
+                        shortcutProcessId, launchRequestedAtUtc, shortcutProcessStartedAtUtc);
                 else if (shortcutProcessId > 0 &&
                          _aresLauncherWindowService.ProcessDetector.TryGetClient(shortcutProcessId, out var direct, out _) &&
                          direct != null && direct.StartedAtUtc >= launchRequestedAtUtc &&

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DriverScanTester.Models;
@@ -43,6 +44,7 @@ namespace DriverScanTester.Services
         private const int MaxStartupAttempts = 3;
 
         internal delegate bool TerminateClient(AresProcessIdentity client, out string reason);
+        internal delegate bool TerminateLauncher(AresLaunchRequest request, out string reason);
 
         private readonly Action<string> _log;
         private readonly Func<CancellationToken, Task<bool>> _hasInternetConnectionAsync;
@@ -54,6 +56,7 @@ namespace DriverScanTester.Services
         private readonly Func<CancellationToken, Task<bool>> _releaseAttachmentAsync;
         private readonly AresProcessDetector _processes;
         private readonly TerminateClient _terminateClient;
+        private readonly TerminateLauncher _terminateLauncher;
 
         public int InternetRetryDelayMs { get; set; } =
             BotConstants.Connection.RecoveryInternetRetryDelayMs;
@@ -92,7 +95,8 @@ namespace DriverScanTester.Services
             Func<BotProfile, CancellationToken, Task<ProfileStartupOutcome>> startMainProfileAsync,
             Func<CancellationToken, Task<bool>> releaseAttachmentAsync,
             AresProcessDetector? processes = null,
-            TerminateClient? terminateClient = null)
+            TerminateClient? terminateClient = null,
+            TerminateLauncher? terminateLauncher = null)
         {
             _log = log;
             _hasInternetConnectionAsync = hasInternetConnectionAsync;
@@ -104,13 +108,14 @@ namespace DriverScanTester.Services
             _releaseAttachmentAsync = releaseAttachmentAsync;
             _processes = processes ?? AresProcessDetector.Instance;
             _terminateClient = terminateClient ?? AresProcessDetector.TryTerminate;
+            _terminateLauncher = terminateLauncher ?? AresProcessDetector.TryTerminateLauncher;
         }
 
-        // Retain the identity across failed cycles. A bare PID cannot authorize termination.
+        // Retain the previous identity for exit diagnostics and the launcher for cleanup.
         private sealed class RecoveryClient(uint pid, AresProcessIdentity? identity)
         {
             public uint Pid { get; private set; } = pid;
-            public AresProcessIdentity? Identity { get; set; } = identity;
+            public AresProcessIdentity? Identity { get; private set; } = identity;
             public AresLaunchRequest? LaunchRequest { get; private set; }
             public bool Started { get; private set; }
 
@@ -255,6 +260,9 @@ namespace DriverScanTester.Services
             var existing = AresProcessDetector.FindSingleLocalClient(clients);
             if (existing == null)
             {
+                if (clients.Any(client => client.SessionId == AresProcessDetector.CurrentSessionId))
+                    return StartupAttemptOutcome.NeedsRecovery;
+
                 _log("[Startup] Ares is running. Waiting for a single client in this Windows session.");
                 return StartupAttemptOutcome.PreflightBlocked;
             }
@@ -488,19 +496,23 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Step 1: the old client must be gone before a new one may be launched. When the
-        /// process is still active it is killed; when it already exited the step is a no-op.
+        /// Step 1: stop the tracked launcher and any Ares clients in the current Windows session,
+        /// then confirm that startup can proceed without a second client.
         /// </summary>
         private async Task<bool> EnsureGameClientStoppedAsync(RecoveryClient target, int timeoutMs, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
+            if (target.LaunchRequest is { } launcher && !_terminateLauncher(launcher, out string launcherError))
+                _log($"[GameRecovery] Termination request failed for launcher PID={launcher.LauncherPid}. {launcherError}");
+
             var timer = Stopwatch.StartNew();
             var reportedInactive = new HashSet<int>();
-            bool killRequested = false;
+            var terminationRequested = new HashSet<AresProcessIdentity>();
+            var terminationErrors = new Dictionary<AresProcessIdentity, string>();
             bool exitReported = false;
             int emptyChecks = 0;
             string lastState = "No successful process check.";
             string? lastReportedUnknown = null;
-            string? lastKillError = null;
 
             while (timer.ElapsedMilliseconds < timeoutMs)
             {
@@ -510,22 +522,6 @@ namespace DriverScanTester.Services
                     if (reportedInactive.Add(pid))
                         _log($"[GameRecovery] Ignoring inactive Ares process entry. PID={pid}.");
                 });
-                AresProcessIdentity? current = null;
-                if (enumerated)
-                {
-                    if (target.Identity == null && target.LaunchRequest is { } request && clients.Count == 1)
-                    {
-                        enumerated = _processes.TryMatchLaunch(clients[0], request, out bool matches, out reason);
-                        if (matches)
-                            target.Identity = clients[0];
-                    }
-
-                    int previousPid = target.Identity?.Id ??
-                        (target.Pid <= int.MaxValue ? (int)target.Pid : 0);
-                    if (enumerated && previousPid > 0)
-                        enumerated = _processes.TryGetClient(previousPid, out current, out reason);
-                }
-
                 if (!enumerated)
                 {
                     lastState = $"Ares process state is unknown. {reason}";
@@ -533,21 +529,6 @@ namespace DriverScanTester.Services
                         _log($"[GameRecovery] {lastState}");
                     lastReportedUnknown = lastState;
                     emptyChecks = 0;
-                }
-                else if (current != null && current == target.Identity)
-                {
-                    emptyChecks = 0;
-                    lastState = $"The old client PID={current.Id} is still alive.";
-                    if (!killRequested)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        killRequested = _terminateClient(current, out string killError);
-                        if (killRequested)
-                            _log($"[GameRecovery] Termination requested for unusable Ares client PID={current.Id}.");
-                        else if (lastKillError != killError)
-                            _log($"[GameRecovery] Termination request failed for PID={current.Id}. {killError}");
-                        lastKillError = killError;
-                    }
                 }
                 else
                 {
@@ -557,7 +538,7 @@ namespace DriverScanTester.Services
                         exitReported = true;
                     }
 
-                    if (clients.Count == 0 && current == null)
+                    if (clients.Count == 0)
                     {
                         if (++emptyChecks == 2)
                         {
@@ -570,7 +551,36 @@ namespace DriverScanTester.Services
                     else
                     {
                         emptyChecks = 0;
-                        lastState = "An Ares process is still visible or belongs to a different session.";
+                        var localPids = new List<int>();
+                        var otherPids = new List<int>();
+                        foreach (var client in clients)
+                        {
+                            if (client.SessionId != AresProcessDetector.CurrentSessionId)
+                            {
+                                otherPids.Add(client.Id);
+                                continue;
+                            }
+
+                            localPids.Add(client.Id);
+                            if (terminationRequested.Contains(client))
+                                continue;
+
+                            token.ThrowIfCancellationRequested();
+                            if (_terminateClient(client, out string killError))
+                            {
+                                terminationRequested.Add(client);
+                                _log($"[GameRecovery] Termination requested for Ares client PID={client.Id}.");
+                            }
+                            else if (!terminationErrors.TryGetValue(client, out string? previousError) ||
+                                     previousError != killError)
+                            {
+                                terminationErrors[client] = killError;
+                                _log($"[GameRecovery] Termination request failed for PID={client.Id}. {killError}");
+                            }
+                        }
+
+                        lastState = $"Remaining Ares PIDs in this session: [{string.Join(", ", localPids)}]. " +
+                            $"Other Windows sessions: [{string.Join(", ", otherPids)}].";
                     }
                 }
 

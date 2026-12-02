@@ -35,7 +35,7 @@ The item table stores the ground bundle in zero-based column 50 and the grade in
 | Wolf, mob 36 | `Item/0036_2_01.n3cpart` and `.n3cskins` | Static red sphere, colored by its material. |
 | Cork Blatta, mob 232 | `Item/0232_2_01.dxt`, `.n3cpart`, and `.n3cskins` | Magenta and cyan sphere based on the Hyena marker. |
 | Thread Weaver, mob 234 | `Item/0234_2_01.dxt`, `.n3cpart`, and `.n3cskins` | Magenta and cyan sphere with an amber outer halo and four outward fins. |
-| Alliance and Empire player markers, v4 | 650 Alliance files in `Item/1111_*`, `1211_*`, and the `pl_kumran_*` families. 658 Empire files in `Item/2111_*`, `2211_*`, and `pl_basel_*` families. Exact paths are in the CSV. | Alliance uses a bright green upright triangular prism. Empire uses a bright yellow upright square prism. The modified model parts are geometry and material replacements. |
+| Alliance and Empire player markers, v4 | 650 Alliance files in `Item/1111_*`, `1211_*`, and the `pl_kumran_*` families. 658 Empire files in `Item/2111_*`, `2211_*`, and `pl_basel_*` families. Exact paths are in the CSV. | Alliance uses a bright green upright triangular prism. Empire uses a bright yellow upright square prism. The modified model parts replace character geometry and materials and remove texture references. Players appear as solid-color prisms. |
 | Cloaks and mantles | 18 `Item/cloak*.n3cskins` files listed in the CSV | Meshes at one-third scale, with existing textures and skinning. |
 | Loot Goblin, Loot Goblin King, and ordinary Goblin using model 1611 | `Item/1611.n3cskins` | Mesh is 5× larger. The model still uses `Item/1611.dxt`. |
 
@@ -57,7 +57,7 @@ The live scroll inventory atlases `UI/icon25.dxt`, `UI/icon26.dxt`, `UI/icon27.d
 ## Set up another PC
 
 1. Install and patch the game normally to the same build. Match both the client file version and the `Version` line in `Ares.ini`. Close the game and launcher on both PCs for the transfer.
-2. Keep a clean backup of the destination. Copy the live asset folders from the source game, retaining their paths. Run the PowerShell example with your own paths. It copies game resources, including `MISC/SNOW.DXT`, and leaves the destination's client, launcher, DLLs, anti-cheat, logs, screenshots, and player macros in place.
+2. Keep a clean backup of the destination. If you want to keep textured player models, read [Keep or restore player textures](#keep-or-restore-player-textures) before copying. Copy the live asset folders from the source game, retaining their paths. Run the PowerShell example with your own paths. It copies game resources, including `MISC/SNOW.DXT`, and leaves the destination's client, launcher, DLLs, anti-cheat, logs, screenshots, and player macros in place.
 3. Keep this guide and the CSV together. To retain rollback history, archive the source game's `tools` and visual-mod backup folders separately. The file-inventory `Evidence` column names the backup manifest for each confirmed change. The latest item-table changes are in the source backup folders below.
 4. Verify the destination against the CSV before starting the game. Then open the game normally and check an aquamarine drop, a Sleek shield drop, and the markers or effects you use. If a launcher update changes these files, compare builds before reapplying anything.
 
@@ -104,6 +104,15 @@ Copy-Item -LiteralPath $snow -Destination $misc -Force -ErrorAction Stop
 ```
 
 The version check reads the source executable and `Ares.ini` in place. The copy overlays source files without deleting destination-only files. Restoring the destination's clean backup reverses the complete transfer.
+
+### Keep or restore player textures
+
+The v4 Alliance and Empire markers replace the normal textured player models. A full asset copy installs these markers along with the other visual changes.
+
+- **Before transferring:** To keep your current player appearance, exclude the paths whose `Change` is `Alliance player marker v4` or `Empire player marker v4` in the CSV. Use a file-level copy for `Item` or reapply those paths from your destination backup after the full copy. Keep the matching model parts and meshes together.
+- **After transferring:** Close the game and launcher. Restore the overwritten player-marker files from the destination's pre-transfer backup, preserving their relative paths. For a full-folder copy, use both player-marker groups in the inventory to identify the relevant paths. For a partial transfer with a rollback manifest, restore only the paths that the manifest records as changed in those two groups. Verify the restored files against the backup hashes, then relaunch and check the player models. The restored files can differ from the v4 snapshot hashes.
+- **Local rollback on December 2, 2026:** The transfer to `C:\Refor\Legend of Ares` replaced 698 player `.n3cpart` files, 349 per faction. All 698 were restored and verified against `C:\Refor\Legend of Ares visual rollback 20261202-220744\changes.csv` using the files in that backup's `originals` folder. The other 35 installed visual changes passed verification after the rollback. In-game appearance was not checked after the restore.
+
 
 ### Verify the documented files
 

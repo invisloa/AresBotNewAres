@@ -9,7 +9,8 @@ using DriverScanTester.Models;
 namespace DriverScanTester.Services
 {
     internal sealed record AresProcessIdentity(int Id, DateTime StartedAtUtc, int SessionId);
-    internal sealed record AresLaunchRequest(int LauncherPid, DateTime RequestedAtUtc);
+    internal sealed record AresLaunchRequest(
+        int LauncherPid, DateTime RequestedAtUtc, DateTime? LauncherStartedAtUtc = null);
 
     internal sealed class AresProcessDetector
     {
@@ -143,6 +144,33 @@ namespace DriverScanTester.Services
             }
         }
 
+        internal static bool TryTerminateLauncher(AresLaunchRequest request, out string reason)
+        {
+            reason = string.Empty;
+            if (request.LauncherStartedAtUtc is not DateTime startedAtUtc)
+                return true;
+
+            try
+            {
+                using Process? process = Open(request.LauncherPid);
+                if (process == null || process.HasExited)
+                    return true;
+
+                _ = process.SafeHandle;
+                var (exited, name, started, session) = Read(process, "Launcher");
+                if (!exited && string.Equals(name, "Launcher", StringComparison.OrdinalIgnoreCase) &&
+                    started == startedAtUtc && session == CurrentSessionId)
+                    process.Kill(entireProcessTree: true);
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = ex.Message;
+                return false;
+            }
+        }
+
         private static int[] Enumerate()
         {
             Process[] processes = Process.GetProcessesByName(ProcessName);
@@ -175,14 +203,15 @@ namespace DriverScanTester.Services
             return process == null ? (true, string.Empty, default, default) : Read(process);
         }
 
-        private static (bool HasExited, string Name, DateTime StartedAtUtc, int SessionId) Read(Process process)
+        private static (bool HasExited, string Name, DateTime StartedAtUtc, int SessionId) Read(
+            Process process, string expectedName = ProcessName)
         {
             try
             {
                 if (process.HasExited)
                     return (true, string.Empty, default, default);
                 string name = process.ProcessName;
-                if (!string.Equals(name, ProcessName, StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(name, expectedName, StringComparison.OrdinalIgnoreCase))
                     return (false, name, default, default);
                 DateTime startedAtUtc = process.StartTime.ToUniversalTime();
                 int sessionId = process.SessionId;

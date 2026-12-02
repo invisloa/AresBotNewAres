@@ -137,6 +137,12 @@ namespace DriverScanTester.Tests
                         Assert.False(HandlesOpen);
                         Events.Enqueue($"kill:{client.Id}");
                         return Kill?.Invoke(client) ?? RunningProcesses.Remove(client.Id);
+                    },
+                    terminateLauncher: (AresLaunchRequest request, out string reason) =>
+                    {
+                        reason = string.Empty;
+                        Events.Enqueue($"kill-launcher:{request.LauncherPid}");
+                        return true;
                     })
                 {
                     InternetRetryDelayMs = 1,
@@ -250,7 +256,7 @@ namespace DriverScanTester.Tests
             rig.Kill = client => secondCycle && rig.RunningProcesses.Remove(client.Id);
 
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService(), oldClient));
-            Assert.Contains(rig.Events, e => e.Contains("still alive"));
+            Assert.Contains(rig.Events, e => e.Contains("Remaining Ares PIDs in this session: [123]"));
             Assert.Equal(1, rig.Launches);
         }
 
@@ -359,7 +365,7 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task LaunchFailureWithUnresolvedChildFindsAndTerminatesOnlyTheLaunchersClient()
+        public async Task LaunchFailureWithUnresolvedChildTerminatesTheLauncherAndClient()
         {
             var rig = new Rig();
             rig.Launch = launch =>
@@ -373,6 +379,7 @@ namespace DriverScanTester.Tests
             };
 
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            Assert.Contains("kill-launcher:111", rig.Events);
             Assert.Contains("kill:321", rig.Events);
             Assert.Equal(2, rig.Launches);
         }
@@ -627,24 +634,25 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task AresWithAReusedPidIsNotKilled()
+        public async Task FreshLocalAresIdentityIsTerminatedEvenWhenItsPidWasReused()
         {
             var rig = new Rig();
             var oldClient = rig.AddProcess(123);
             rig.AddProcess(123, generation: 2);
-            rig.OnLog = line =>
+            AresProcessIdentity? terminated = null;
+            rig.Kill = client =>
             {
-                if (line.Contains("Recovery cycle 2 started"))
-                    rig.RunningProcesses.Remove(123);
+                terminated = client;
+                return rig.RunningProcesses.Remove(client.Id);
             };
 
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService(), oldClient));
-            Assert.DoesNotContain("kill:123", rig.Events);
+            Assert.Equal(2, (terminated!.StartedAtUtc - DateTime.UnixEpoch).TotalSeconds);
             Assert.Equal(1, rig.Launches);
         }
 
         [Fact]
-        public async Task IndependentAresSessionIsNotKilledIfALaunchFails()
+        public async Task FailedLaunchTerminatesAllLocalClientsWithoutRequiringLauncherParentage()
         {
             var rig = new Rig();
             rig.Launch = launch =>
@@ -652,18 +660,15 @@ namespace DriverScanTester.Tests
                 if (launch > 1)
                     return rig.StartedClient(launch);
                 rig.AddProcess(123);
+                rig.AddProcess(124);
                 rig.ParentProcesses[123] = 999;
                 return new GameClientStartupResult(
                     GameClientStartupStatus.Failed, 0, "launch failed", LaunchRequest: rig.LauncherRequest);
             };
-            rig.OnLog = line =>
-            {
-                if (line.Contains("Recovery cycle 2 started"))
-                    rig.RunningProcesses.Remove(123);
-            };
-
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
-            Assert.DoesNotContain("kill:123", rig.Events);
+            Assert.Contains("kill:123", rig.Events);
+            Assert.Contains("kill:124", rig.Events);
+            Assert.Equal(2, rig.Launches);
         }
 
         [Theory]

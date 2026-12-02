@@ -149,6 +149,17 @@
       "RepotPaths": []
     },
     {
+      "Type": 2,
+      "StartMapNumber": 36,
+      "PathFile": "",
+      "StartDelayMs": 0,
+      "Routes": [],
+      "CompletionMode": 0,
+      "ExpectedDestinationMapNumber": 0,
+      "OperationName": "GoInsideCOT2",
+      "RepotPaths": []
+    },
+    {
       "Type": 3,
       "StartMapNumber": 37,
       "PathFile": "COT_LVL_2_EXP.json",
