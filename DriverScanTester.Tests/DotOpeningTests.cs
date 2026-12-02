@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -186,15 +186,15 @@ namespace DriverScanTester.Tests
             var controller = new DotOpeningController(_ => { });
             DateTime start = new TestClock().Now;
             controller.BeginEncounter(MonsterA, PlayerClass.Mage, 500);
-            controller.StartHold(start, manaBeforeKeyDown: 1400, position: null);
+            controller.StartHold(start, manaBeforeKeyDown: 1400);
 
-            controller.ObserveCastProgress(start.AddMilliseconds(100), sampledMana: null);
-            controller.ObserveCastProgress(start.AddMilliseconds(400), sampledMana: 1400);
-            controller.ObserveCastProgress(start.AddMilliseconds(500), sampledMana: 1420);
+            controller.ObserveMana(start.AddMilliseconds(100), sampledMana: null);
+            controller.ObserveMana(start.AddMilliseconds(400), sampledMana: 1400);
+            controller.ObserveMana(start.AddMilliseconds(500), sampledMana: 1420);
             Assert.False(controller.CanSwitchToMainAttack(start.AddMilliseconds(600)));
 
-            controller.ObserveCastProgress(start.AddMilliseconds(800), sampledMana: 1410);
-            controller.ObserveCastProgress(start.AddMilliseconds(1100), sampledMana: 1390);
+            controller.ObserveMana(start.AddMilliseconds(800), sampledMana: 1410);
+            controller.ObserveMana(start.AddMilliseconds(1100), sampledMana: 1390);
             Assert.False(controller.CanSwitchToMainAttack(start.AddMilliseconds(1299)));
             Assert.True(controller.CanSwitchToMainAttack(start.AddMilliseconds(1300)));
         }
@@ -205,11 +205,11 @@ namespace DriverScanTester.Tests
             var controller = new DotOpeningController(_ => { });
             DateTime start = new TestClock().Now;
             controller.BeginEncounter(MonsterA, PlayerClass.Mage, 500);
-            controller.StartHold(start, manaBeforeKeyDown: null, position: null);
+            controller.StartHold(start, manaBeforeKeyDown: null);
 
-            controller.ObserveCastProgress(start.AddMilliseconds(100), sampledMana: 10);
+            controller.ObserveMana(start.AddMilliseconds(100), sampledMana: 10);
             Assert.False(controller.CanSwitchToMainAttack(start.AddMilliseconds(700)));
-            controller.ObserveCastProgress(start.AddMilliseconds(800), sampledMana: 0);
+            controller.ObserveMana(start.AddMilliseconds(800), sampledMana: 0);
             Assert.True(controller.CanSwitchToMainAttack(start.AddMilliseconds(1300)));
         }
 
@@ -220,8 +220,8 @@ namespace DriverScanTester.Tests
             var controller = new DotOpeningController(log.Add);
             DateTime now = new TestClock().Now;
             controller.BeginEncounter(MonsterA, PlayerClass.Mage, 500);
-            controller.StartHold(now, manaBeforeKeyDown: 1400, position: null);
-            controller.ObserveCastProgress(now, sampledMana: 1390);
+            controller.StartHold(now, manaBeforeKeyDown: 1400);
+            controller.ObserveMana(now, sampledMana: 1390);
             Assert.True(controller.CanSwitchToMainAttack(now.AddMilliseconds(500)));
 
             controller.BeginEncounter(MonsterB, PlayerClass.Archer, 900);
@@ -278,28 +278,64 @@ namespace DriverScanTester.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task NoManaDropOrMovementReleasesSkillFourAndFallsBackToSkillThree(bool manaUnreadable)
+        [InlineData(137, true, 2000, "Skill 4 attack not connecting", "RepositionAndRetry")]
+        [InlineData(137, false, 10000, "Skill 4 position and mana unchanged", "Unstuck")]
+        [InlineData(25, true, 1500, "Skill 4 attack input produced no animation", "RepositionAndRetry")]
+        public async Task SkillFourUsesTheNormalWatchdogAndRecoversBeforeTryingSkillThree(
+            byte action, bool manaReadable, int timeoutMs, string diagnostic, string recoveryAction)
         {
             var clock = new TestClock();
             var log = new LogSink();
-            var memory = new FakeMemory { Target = MonsterA };
+            var memory = new FakeMemory { Target = MonsterA, Mana = manaReadable ? (short)1400 : null };
             var rig = CreateRig(memory, log);
+            rig.AllowSpeedPotionBuff = false;
+            rig.InternalRepotEnabled = false;
             rig.DotOpeningNowProvider = () => clock.Now;
             rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 500);
 
+            await rig.Update(CancellationToken.None);
+            memory.Action = action;
+            memory.Mana = manaReadable ? (short)1420 : null;
+            clock.Advance(timeoutMs - 1);
+            await rig.Update(CancellationToken.None);
+            Assert.Equal(new[] { "4-down" }, rig.Events);
+
+            clock.Advance(1);
+            await rig.Update(CancellationToken.None);
+            Assert.Equal(new[] { "4-down", "4-up" }, rig.Events);
+            Assert.Contains(log.Snapshot(), line => line.Contains(diagnostic));
+            Assert.Contains(log.Snapshot(), line => line.Contains($"{recoveryAction} (DoT opening)"));
+            Assert.Contains(log.Snapshot(), line => line.Contains("starting standard unstuck"));
+        }
+
+        [Fact]
+        public async Task ManaDropAtTheStallDeadlineStartsTheConfiguredHold()
+        {
+            var clock = new TestClock();
+            var log = new LogSink();
+            var memory = new FakeMemory { Target = MonsterA, Action = 137 };
+            var rig = CreateRig(memory, log);
+            rig.DotOpeningNowProvider = () => clock.Now;
+            rig.DotOpeningByClass = MageSettings(enabled: true, durationMs: 1000);
+
             Assert.True(await rig.TryBeginOrResumeDotOpeningOnAttackAsync(BotMode.MoveAndAttack, CancellationToken.None));
-            memory.Action = BotConstants.ActionValues.Attacking;
-            memory.Mana = manaUnreadable ? null : (short)1420;
-            clock.Advance(DotOpeningController.CastStallTimeoutMs - 1);
+            clock.Advance(1000);
+            memory.Mana = 1420;
+            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
+            clock.Advance(1000);
+            memory.Mana = 1414;
+            Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
+            Assert.Equal(new[] { "4-down" }, rig.Events);
+
+            clock.Advance(999);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(new[] { "4-down" }, rig.Events);
 
             clock.Advance(1);
             Assert.True(await rig.TryTickDotOpeningAsync(BotMode.MoveAndAttack, CancellationToken.None));
             Assert.Equal(new[] { "4-down", "4-up", "3-down" }, rig.Events);
-            Assert.Contains(log.Snapshot(), l => l.Contains("no skill 4 mana drop or movement progress"));
+            Assert.Contains(log.Snapshot(), line => line.Contains("mana dropped 1420 -> 1414"));
+            Assert.DoesNotContain(log.Snapshot(), line => line.Contains("attack not connecting"));
         }
 
         [Fact]

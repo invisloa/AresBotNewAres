@@ -45,6 +45,9 @@ namespace DriverScanTester.Services
         /// </summary>
         internal (uint ProcessId, ulong ModuleBase) GameSessionIdentity => (_pid, _moduleBase);
 
+        internal bool TryGetPlayerAddress(out ulong address) =>
+            TryReadPointer(_moduleBase + PlayerPtrOffset, out address);
+
         // Normal, repot and auxiliary recovery runners share this game attachment.
         private readonly object _buffInputGate = new();
         private bool _autoBuffInputReserved;

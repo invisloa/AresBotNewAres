@@ -37,7 +37,10 @@ namespace DriverScanTester.Services
         string Reason,
         PlayerMarkerCandidate? PlayerMarker)
     {
+        internal const string AutoBuffCastSource = "auto-buff-cast";
+
         public bool IsConfirmedMonster => Kind == TargetEntityKind.Monster;
+        internal bool IsAutoBuffCastSelection => Kind == TargetEntityKind.Unknown && Source == AutoBuffCastSource;
 
         public string Describe()
             => $"TargetId={TargetId} Type={Kind} Source={Source} Valid={AttackAllowed}" +
@@ -326,13 +329,24 @@ namespace DriverScanTester.Services
         /// </summary>
         public CombatTargetValidation Validate(
             bool forcePlayerScan = false,
-            bool playerDetectionEnabled = true)
+            bool playerDetectionEnabled = true) =>
+            Validate(forcePlayerScan, playerDetectionEnabled, isAutoBuffCastSelection: null);
+
+        internal CombatTargetValidation Validate(
+            bool forcePlayerScan, bool playerDetectionEnabled, Func<int, bool>? isAutoBuffCastSelection)
         {
             int targetId = _readTargetId();
             if (targetId != _lastTargetId)
                 forcePlayerScan = true;
 
             CombatTargetValidation validation = Classify(targetId, forcePlayerScan, playerDetectionEnabled);
+            if (isAutoBuffCastSelection?.Invoke(targetId) == true &&
+                validation.Kind is TargetEntityKind.Monster or TargetEntityKind.Unknown)
+            {
+                validation = new CombatTargetValidation(
+                    targetId, TargetEntityKind.Unknown, CombatTargetValidation.AutoBuffCastSource,
+                    false, "selection appeared during the buff animation", null);
+            }
 
             _lastTargetId = targetId;
             LogValidation(validation);

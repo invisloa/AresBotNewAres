@@ -10,6 +10,10 @@ namespace DriverScanTester.Services
     {
         private readonly Action<string> _log;
         private readonly Dictionary<PlayerClass, ClassState> _classes = new();
+        private int _castSelectionId;
+        private int _castSelectionMap;
+        private bool _playerWasInGame;
+        private DateTime? _playerMissingSince;
 
         internal static AutoBuffController? Create(BotProfile profile, Action<string> log)
         {
@@ -56,6 +60,71 @@ namespace DriverScanTester.Services
 
         internal bool IsConfigured(PlayerClass playerClass) => _classes.ContainsKey(playerClass);
 
+        internal bool ObservePlayerSession(ulong? playerAddress, DateTime now)
+        {
+            if (playerAddress != 0)
+            {
+                _playerMissingSince = null;
+                _playerWasInGame |= playerAddress.HasValue;
+                return false;
+            }
+
+            if (!_playerWasInGame)
+                return false;
+
+            // A readable null player pointer for several seconds also covers a manual
+            // logout in the same process. Failed reads do not count as a logout.
+            _playerMissingSince ??= now;
+            if (now - _playerMissingSince.Value < BotConstants.AutoBuff.LogoutConfirmation)
+                return false;
+
+            _playerWasInGame = false;
+            _playerMissingSince = null;
+            _castSelectionId = 0;
+            foreach (var state in _classes.Values)
+            {
+                state.FullSlotsReported = false;
+                foreach (var buff in state.Buffs)
+                {
+                    buff.Value = null;
+                    buff.LearningAttempted = false;
+                    buff.MissingReported = false;
+                    buff.RebuffFailures = 0;
+                    buff.RetryAfter = DateTime.MinValue;
+                }
+            }
+            _log("[AutoBuff] Player logged out; cleared learned buff values.");
+            return true;
+        }
+
+        internal void OnRepotCompleted()
+        {
+            foreach (var state in _classes.Values)
+            {
+                foreach (var buff in state.Buffs)
+                {
+                    if (!buff.LearningAttempted || buff.Value.HasValue)
+                        continue;
+
+                    buff.LearningAttempted = false;
+                    _log($"[AutoBuff] Repot complete. Will try learning {buff.Description} outside the city.");
+                }
+            }
+        }
+
+        internal void RememberCastSelection(int map, int targetId)
+        {
+            _castSelectionMap = map;
+            _castSelectionId = targetId;
+        }
+
+        internal bool IsCastSelection(int map, int targetId)
+        {
+            if (targetId != _castSelectionId || map != _castSelectionMap)
+                _castSelectionId = 0;
+            return _castSelectionId > 0;
+        }
+
         internal BuffState[] Plan(PlayerClass playerClass, Snapshot snapshot, DateTime now)
         {
             var state = _classes[playerClass];
@@ -77,8 +146,7 @@ namespace DriverScanTester.Services
         internal bool NeedsCast(BuffState buff, Snapshot snapshot, DateTime now)
         {
             if (buff.Value is not short expected)
-                return !buff.LearningAttempted && now >= buff.RetryAfter &&
-                       !(buff.LearningWaitForExpiration?.IsSubsetOf(snapshot.Values) ?? false);
+                return !buff.LearningAttempted;
 
             if (snapshot.Values.Contains(expected))
             {
@@ -124,46 +192,31 @@ namespace DriverScanTester.Services
             }
 
             buff.LearningAttempted = true;
-            buff.LearningWaitForExpiration = null;
             _log($"[AutoBuff] Learning {buff.Description}. Before=[{string.Join(",", before.Slots)}]");
         }
 
-        internal bool TryGetCandidate(PlayerClass playerClass, BuffState buff, Snapshot before, Snapshot after,
-            DateTime now, out short value)
+        internal void Learn(PlayerClass playerClass, BuffState buff, Snapshot before, Snapshot after)
         {
-            value = 0;
+            _log($"[AutoBuff] Checked {buff.Description} after cast. After=[{string.Join(",", after.Slots)}]");
             short[] added = after.Values.Except(before.Values).ToArray();
             if (added.Length == 0)
             {
-                const string reason = "no new value detected";
-                if (after.Values.Count == 0)
-                    return FailLearning(buff, reason);
-
-                // A cast can refresh an already active buff without changing its slot value.
-                // Wait for an existing value to disappear before risking another refresh.
-                buff.LearningWaitForExpiration = after.Values;
-                DeferLearning(buff, reason, now, "Waiting for an active buff to expire before trying again.");
-                return false;
+                FailLearning(buff, "no new value detected");
+                return;
             }
             if (added.Length > 1)
-                return FailLearning(buff, $"multiple new values detected [{string.Join(",", added)}]");
-            if (GetBuffs(playerClass).Any(other => other != buff && other.Value == added[0]))
-                return FailLearning(buff, $"value {added[0]} is already assigned to another buff");
-
-            value = added[0];
-            return true;
-        }
-
-        internal void ConfirmLearning(BuffState buff, short value, Snapshot confirmation)
-        {
-            if (!confirmation.Values.Contains(value))
             {
-                FailLearning(buff, $"value {value} disappeared before confirmation");
+                FailLearning(buff, $"multiple new values detected [{string.Join(",", added)}]");
+                return;
+            }
+            if (GetBuffs(playerClass).Any(other => other != buff && other.Value == added[0]))
+            {
+                FailLearning(buff, $"value {added[0]} is already assigned to another buff");
                 return;
             }
 
-            buff.Value = value;
-            _log($"[AutoBuff] Learned {buff.Description} value={value}. Learned for this run.");
+            buff.Value = added[0];
+            _log($"[AutoBuff] Learned {buff.Description} value={buff.Value} for this bot session.");
         }
 
         internal void VerifyRebuff(BuffState buff, Snapshot after, DateTime now)
@@ -184,7 +237,7 @@ namespace DriverScanTester.Services
         {
             if (!buff.Value.HasValue)
             {
-                DeferLearning(buff, reason, now, "Will retry in 30 seconds when casting is safe.");
+                FailLearning(buff, reason);
                 return;
             }
 
@@ -196,17 +249,9 @@ namespace DriverScanTester.Services
             _log($"[AutoBuff] Rebuff failed for {buff.Description}: {reason}. {retry}");
         }
 
-        private void DeferLearning(BuffState buff, string reason, DateTime now, string retry)
+        private void FailLearning(BuffState buff, string reason)
         {
-            buff.LearningAttempted = false;
-            buff.RetryAfter = now + BotConstants.AutoBuff.RetryDelay;
-            _log($"[AutoBuff] Learning failed for {buff.Description}: {reason}. {retry}");
-        }
-
-        private bool FailLearning(BuffState buff, string reason)
-        {
-            _log($"[AutoBuff] Learning failed for {buff.Description}: {reason}. No further learning attempts in this workflow.");
-            return false;
+            _log($"[AutoBuff] Learning failed for {buff.Description}: {reason}. Will retry after the next completed repot.");
         }
 
         internal sealed class Snapshot
@@ -234,7 +279,6 @@ namespace DriverScanTester.Services
             internal short? Value { get; set; }
             internal string Description { get; } = $"'{name}' key={GameInput.FormatVirtualKey(key)}";
             internal bool LearningAttempted { get; set; }
-            internal HashSet<short>? LearningWaitForExpiration { get; set; }
             internal bool MissingReported { get; set; }
             internal int RebuffFailures { get; set; }
             internal DateTime RetryAfter { get; set; }

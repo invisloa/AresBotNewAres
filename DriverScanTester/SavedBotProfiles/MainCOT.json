@@ -161,13 +161,13 @@
     "Archer": {
       "MinHpPotions": 2,
       "MinManaPotions": 2,
-      "MaxWeightRatio": 0.9,
-      "MaxWeightValue": 1631,
+      "MaxWeightRatio": 0.93,
+      "MaxWeightValue": 0,
       "MinMana": 100,
-      "HpBuyTarget": 25,
-      "ManaBuyTarget": 50,
-      "RedBuyTarget": 4,
-      "WhiteBuyTarget": 4
+      "HpBuyTarget": 55,
+      "ManaBuyTarget": 35,
+      "RedBuyTarget": 3,
+      "WhiteBuyTarget": 3
     },
     "Knight": {
       "MinHpPotions": 2,
@@ -192,7 +192,13 @@
       "WhiteBuyTarget": 4
     }
   },
-  "DotOpeningByClass": {},
+  "DotOpeningByClass": {
+    "Archer": {
+      "Enabled": false,
+      "AttackIntervalMs": 1000,
+      "IsValid": true
+    }
+  },
   "AutoBuffByClass": {
     "Mage": {
       "Enabled": true,
@@ -202,6 +208,17 @@
           "Name": "Rapid",
           "Enabled": true,
           "VirtualKey": 52
+        }
+      ]
+    },
+    "Archer": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "560ca900-aa8e-4de1-8d69-0a109711525d",
+          "Name": "ms",
+          "Enabled": true,
+          "VirtualKey": 53
         }
       ]
     }

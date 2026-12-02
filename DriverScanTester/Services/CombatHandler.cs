@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -237,6 +237,18 @@ namespace DriverScanTester.Services
             float currY,
             CombatTargetSafety? targetSafety = null,
             bool dotOpeningCapable = false,
+            bool dotOpeningActive = false) =>
+            EvaluateCombatAction(memoryService, currentMode, isUnstuckActive, currX, currY,
+                targetSafety == null ? null : () => targetSafety.Validate(), dotOpeningCapable, dotOpeningActive);
+
+        internal CombatAction EvaluateCombatAction(
+            GameMemoryService memoryService,
+            BotMode currentMode,
+            bool isUnstuckActive,
+            float currX,
+            float currY,
+            Func<CombatTargetValidation>? validateTarget,
+            bool dotOpeningCapable,
             bool dotOpeningActive = false)
         {
             if (_externallySuspended)
@@ -268,9 +280,16 @@ namespace DriverScanTester.Services
                 // selected with TargetId=718 on 2026-10-29). The independent other-player
                 // marker scan is mandatory, and an unreadable/stale answer means "unknown",
                 // which never authorizes an attack.
-                if (targetSafety != null)
+                if (validateTarget != null)
                 {
-                    CombatTargetValidation validation = targetSafety.Validate();
+                    CombatTargetValidation validation = validateTarget();
+                    if (validation.IsAutoBuffCastSelection)
+                    {
+                        // The client can leave the buff recipient selected until TAB finds
+                        // a monster. Clear attack progress and let ordinary movement continue.
+                        ClearAttackEpisode();
+                        return EvaluateTargetCycle();
+                    }
                     if (!validation.AttackAllowed)
                     {
                         if (validation.Kind == TargetEntityKind.OtherPlayer &&
@@ -337,22 +356,10 @@ namespace DriverScanTester.Services
                 }
                 _currentTargetId = targetId;
 
-                // The opener handles cast confirmation and its own timeout. Run the ordinary
-                // stall timers when skill 3 takes over and establishes its input baseline.
+                // While skill 4 is held, the opener runs CheckAttackProgress with its
+                // own input baseline. Keep the skill-3 idle-as-death check out of the opener.
                 if (dotOpeningActive)
                     return CombatAction.CombatWait;
-
-                // Track whether skill 3 produced ANY attack animation. A completely idle
-                // action byte after the key press is strong evidence that the game rejected
-                // the attack (unreachable target / stale selection), not that the swing is
-                // merely slow.
-                bool noAttackAnimation = currentAction == 0 ||
-                                         currentAction == 100 ||
-                                         StuckDetector.IsActionIdleOrStuck(currentAction);
-                if (!noAttackAnimation)
-                {
-                    _attackAnimationObserved = true;
-                }
 
                 // ── Unified idle/stuck detection ──
                 // If a mob is still selected, require continuous idle action (0/25/1)
@@ -390,105 +397,10 @@ namespace DriverScanTester.Services
                 // Any non-idle action, or no mob selected, resets the idle timer
                 _combatIdleStartTime = DateTime.MinValue;
 
-                // ── Attack-not-connecting detection: no mana AND no movement progress ──
-                // Reposition when neither mana consumption nor movement shows progress.
-                // The first mana decrease doubles the stall window for this target.
-                //
-                // Movement progress is a second, independent source of legitimate activity: a
-                // selected target that still has to be reached (running for more than the
-                // timeout) consumes no mana at all, which used to look like a failed attack.
-                //
-                // IMPORTANT: only a mana DECREASE counts as attack progress. Natural
-                // mana regeneration / mana potions raise the value; treating those as
-                // progress used to reset the stall timer forever (a slow +1 MP regen
-                // every few seconds) so the phantom-attack hang never triggered a
-                // reposition or unstuck.
-                if (memoryService.TryGetMana(out short mana))
-                    ObserveMana(mana);
-
-                // Movement progress is tracked independently and never touches
-                // _lastManaChangeAt (that timestamp must keep meaning "mana consumed").
-                UpdateMovementProgress(currX, currY);
-
-                // ── Fast "the attack input did nothing" detection ──
-                // Use the shorter window if this target has yet to consume mana and
-                // the last key press produced no attack animation.
-                // React after a short animation-start window instead of waiting for the
-                // full mana-stall timeout. The movement-progress guard keeps a legitimate
-                // pursuit (still running toward the mob) from being interrupted.
-                if (!_manaConsumedOnCurrentTarget &&
-                    !_attackAnimationObserved &&
-                    _attackInputAt != DateTime.MinValue &&
-                    (DateTime.Now - _attackInputAt).TotalMilliseconds >= COMBAT_NO_ANIMATION_TIMEOUT_MS &&
-                    _lastMovementProgressAt < _attackInputAt)
-                {
-                    double waitedMs = (DateTime.Now - _attackInputAt).TotalMilliseconds;
-                    _log($"[Combat] Attack input produced no animation for {waitedMs:F0}ms and no mana " +
-                         $"was consumed — the game rejected the attack. player=({currX:F1},{currY:F1}), " +
-                         $"target={_currentTargetId}, action={currentAction}, lastMana={_lastManaValue}. " +
-                         $"Repositioning / cycling the unreachable target.");
-                    return RepositionAndAvoidCurrentTarget(currX, currY);
-                }
-
-                // Only fire when mana was actually sampled at least once (otherwise the
-                // unreadable-mana case falls through to the position-based check below).
-                // The stall window is anchored on the MOST RECENT of the two progress signals.
-                if (_lastManaValue != int.MinValue)
-                {
-                    DateTime lastProgressAt = _lastManaChangeAt > _lastMovementProgressAt
-                        ? _lastManaChangeAt
-                        : _lastMovementProgressAt;
-                    double manaStallTimeoutMs = _manaConsumedOnCurrentTarget
-                        ? 2 * COMBAT_MANA_STUCK_TIMEOUT_MS
-                        : COMBAT_MANA_STUCK_TIMEOUT_MS;
-
-                    if (lastProgressAt != DateTime.MinValue &&
-                        (DateTime.Now - lastProgressAt).TotalMilliseconds >= manaStallTimeoutMs)
-                    {
-                        double sinceManaMs = _lastManaChangeAt == DateTime.MinValue
-                            ? -1
-                            : (DateTime.Now - _lastManaChangeAt).TotalMilliseconds;
-                        double sinceMovementMs = _lastMovementProgressAt == DateTime.MinValue
-                            ? -1
-                            : (DateTime.Now - _lastMovementProgressAt).TotalMilliseconds;
-                        float anchorDisplacement = _movementProgressAnchor.HasValue
-                            ? GeometryUtils.Distance(currX, currY, _movementProgressAnchor.Value.X, _movementProgressAnchor.Value.Y)
-                            : 0f;
-                        string anchorText = _movementProgressAnchor.HasValue
-                            ? $"({_movementProgressAnchor.Value.X:F1},{_movementProgressAnchor.Value.Y:F1})"
-                            : "none";
-
-                        _log($"[Combat] Attack not connecting for {(DateTime.Now - lastProgressAt).TotalMilliseconds:F0}ms — " +
-                             $"sinceLastManaConsumption={sinceManaMs:F0}ms, sinceMovementProgress={sinceMovementMs:F0}ms, " +
-                             $"player=({currX:F1},{currY:F1}), progressAnchor={anchorText}, anchorDisplacement={anchorDisplacement:F2}, " +
-                             $"requiredMovement={COMBAT_MANA_STUCK_MOVE_PROGRESS:F1}, lastMana={_lastManaValue}. " +
-                             $"Reason: neither a sampled mana decrease nor >= {COMBAT_MANA_STUCK_MOVE_PROGRESS:F1} units of position progress for {manaStallTimeoutMs:F0}ms. Target HP is not measured; repositioning toward next waypoint.");
-                        return RepositionAndAvoidCurrentTarget(currX, currY);
-                    }
-                }
-
-                // ── Combat stuck detection fallback: mana + position unchanged ──
-                // Only reachable when the mana read is unavailable (otherwise the mana+movement
-                // check above fires first). Position AND mana both unchanged for the longer
-                // timeout means the player is NOT actually fighting (unreachable mob / attack
-                // not connecting, while the animation may still play). Trigger the STANDARD
-                // unstuck action so the player really walks away from the stuck spot.
-                if (_lastCombatPos.HasValue &&
-                    GeometryUtils.Distance(currX, currY, _lastCombatPos.Value.X, _lastCombatPos.Value.Y) > COMBAT_STUCK_POS_EPSILON)
-                {
-                    _lastCombatPosChangeAt = DateTime.Now;
-                }
-                _lastCombatPos = (currX, currY);
-
-                if (_lastManaChangeAt != DateTime.MinValue &&
-                    _lastCombatPosChangeAt != DateTime.MinValue &&
-                    (DateTime.Now - _lastManaChangeAt).TotalMilliseconds >= COMBAT_STUCK_TIMEOUT_MS &&
-                    (DateTime.Now - _lastCombatPosChangeAt).TotalMilliseconds >= COMBAT_STUCK_TIMEOUT_MS)
-                {
-                    _log($"[Combat] Position and mana unchanged for {COMBAT_STUCK_TIMEOUT_MS:F0}ms while a mob is selected — attack not consuming mana, player is stuck. Starting standard unstuck.");
-                    MarkCurrentTargetUnreachable();
-                    return CombatAction.Unstuck;
-                }
+                short? sampledMana = memoryService.TryGetMana(out short mana) ? mana : null;
+                CombatAction progressAction = CheckAttackProgress(sampledMana, (currX, currY), currentAction, DateTime.Now);
+                if (progressAction != CombatAction.None)
+                    return progressAction;
 
                 // ── Update non-idle timestamp for running/attacking actions ──
                 if (currentAction == 27 || currentAction == 3 || currentAction == 28 || currentAction == 39)
@@ -499,34 +411,148 @@ namespace DriverScanTester.Services
                 // Skill 3 is held by MovementSystem — skip movement, keep waiting in combat
                 return CombatAction.CombatWait;
             }
-            else
-            {
-                // ── Not attacking — cycle target periodically ──
-                // If a target was being attacked and vanished since the previous
-                // evaluation, report TabAfterKill so MoveAndAttack SOD/SOP mode can
-                // perform its close-camera target check before scanning for loot.
-                bool killedSinceLastEvaluation = _wasAttacking;
-                ClearAttackEpisode();
 
-                // Loot mode (MoveAndAttackAndLoot) with no mob selected: keep cycling
-                // targets on the normal interval. Attacking always has priority — the
-                // loot system runs in a parallel task and cancels itself the moment a
-                // mob gets selected, and the post-combat loot pause in MovementSystem
-                // gives the loot scan its window after a kill. Suppressing TAB here
-                // entirely would leave the bot with no way to ever acquire a target.
-                // A kill must be handled immediately, even when the normal target-cycle
-                // cooldown has not elapsed. Otherwise the kill signal is lost on this
-                // no-target tick and the later TAB cannot run the post-kill close check.
-                if (killedSinceLastEvaluation ||
-                    (DateTime.Now - _lastMoveModeTabTime).TotalSeconds >= MOVE_MODE_TAB_INTERVAL_SECONDS)
+            return EvaluateTargetCycle();
+        }
+
+        internal CombatAction CheckAttackProgress(short? sampledMana, (float X, float Y)? position, byte currentAction,
+            DateTime now, bool dotOpening = false)
+        {
+            string attackLabel = dotOpening ? "[DoT] Skill 4 attack" : "[Combat] Attack";
+            // Track whether the held skill produced any attack animation. A completely idle
+            // action byte after the key press is strong evidence that the game rejected
+            // the attack (unreachable target / stale selection), not that the swing is
+            // merely slow.
+            bool noAttackAnimation = currentAction == 0 ||
+                                     currentAction == 100 ||
+                                     StuckDetector.IsActionIdleOrStuck(currentAction);
+            if (!noAttackAnimation)
+            {
+                _attackAnimationObserved = true;
+            }
+
+            // ── Attack-not-connecting detection: no mana AND no movement progress ──
+            // Reposition when neither mana consumption nor movement shows progress.
+            // The first mana decrease doubles the stall window for this target.
+            //
+            // Movement progress is a second, independent source of legitimate activity: a
+            // selected target that still has to be reached (running for more than the
+            // timeout) consumes no mana at all, which used to look like a failed attack.
+            //
+            // IMPORTANT: only a mana DECREASE counts as attack progress. Natural
+            // mana regeneration / mana potions raise the value; treating those as
+            // progress used to reset the stall timer forever (a slow +1 MP regen
+            // every few seconds) so the phantom-attack hang never triggered a
+            // reposition or unstuck.
+            if (sampledMana is short mana)
+                ObserveMana(mana, now);
+
+            if (position is not { } current)
+                return CombatAction.None;
+
+            var (currX, currY) = current;
+            // Movement progress is tracked independently and never touches
+            // _lastManaChangeAt (that timestamp must keep meaning "mana consumed").
+            UpdateMovementProgress(currX, currY, now);
+
+            // ── Fast "the attack input did nothing" detection ──
+            // Use the shorter window if this target has yet to consume mana and
+            // the last key press produced no attack animation.
+            // React after a short animation-start window instead of waiting for the
+            // full mana-stall timeout. The movement-progress guard keeps a legitimate
+            // pursuit (still running toward the mob) from being interrupted.
+            if (!_manaConsumedOnCurrentTarget &&
+                !_attackAnimationObserved &&
+                _attackInputAt != DateTime.MinValue &&
+                (now - _attackInputAt).TotalMilliseconds >= COMBAT_NO_ANIMATION_TIMEOUT_MS &&
+                _lastMovementProgressAt < _attackInputAt)
+            {
+                double waitedMs = (now - _attackInputAt).TotalMilliseconds;
+                _log($"{attackLabel} input produced no animation for {waitedMs:F0}ms and no mana " +
+                     $"was consumed — the game rejected the attack. player=({currX:F1},{currY:F1}), " +
+                     $"target={_currentTargetId}, action={currentAction}, lastMana={_lastManaValue}. " +
+                     $"Repositioning / cycling the unreachable target.");
+                return RepositionAndAvoidCurrentTarget(currX, currY, now);
+            }
+
+            // Only fire when mana was actually sampled at least once (otherwise the
+            // unreadable-mana case falls through to the position-based check below).
+            // The stall window is anchored on the MOST RECENT of the two progress signals.
+            if (_lastManaValue != int.MinValue)
+            {
+                DateTime lastProgressAt = _lastManaChangeAt > _lastMovementProgressAt
+                    ? _lastManaChangeAt
+                    : _lastMovementProgressAt;
+                double manaStallTimeoutMs = _manaConsumedOnCurrentTarget
+                    ? 2 * COMBAT_MANA_STUCK_TIMEOUT_MS
+                    : COMBAT_MANA_STUCK_TIMEOUT_MS;
+
+                if (lastProgressAt != DateTime.MinValue &&
+                    (now - lastProgressAt).TotalMilliseconds >= manaStallTimeoutMs)
                 {
-                    _log("[Combat] TAB target-cycle requested (move mode).");
-                    _lastMoveModeTabTime = DateTime.Now;
-                    return killedSinceLastEvaluation ? CombatAction.TabAfterKill : CombatAction.TabTarget;
+                    double sinceManaMs = _lastManaChangeAt == DateTime.MinValue
+                        ? -1
+                        : (now - _lastManaChangeAt).TotalMilliseconds;
+                    double sinceMovementMs = _lastMovementProgressAt == DateTime.MinValue
+                        ? -1
+                        : (now - _lastMovementProgressAt).TotalMilliseconds;
+                    float anchorDisplacement = _movementProgressAnchor.HasValue
+                        ? GeometryUtils.Distance(currX, currY, _movementProgressAnchor.Value.X, _movementProgressAnchor.Value.Y)
+                        : 0f;
+                    string anchorText = _movementProgressAnchor.HasValue
+                        ? $"({_movementProgressAnchor.Value.X:F1},{_movementProgressAnchor.Value.Y:F1})"
+                        : "none";
+
+                    _log($"{attackLabel} not connecting for {(now - lastProgressAt).TotalMilliseconds:F0}ms — " +
+                         $"sinceLastManaConsumption={sinceManaMs:F0}ms, sinceMovementProgress={sinceMovementMs:F0}ms, " +
+                         $"player=({currX:F1},{currY:F1}), progressAnchor={anchorText}, anchorDisplacement={anchorDisplacement:F2}, " +
+                         $"requiredMovement={COMBAT_MANA_STUCK_MOVE_PROGRESS:F1}, lastMana={_lastManaValue}. " +
+                         $"Reason: neither a sampled mana decrease nor >= {COMBAT_MANA_STUCK_MOVE_PROGRESS:F1} units of position progress for {manaStallTimeoutMs:F0}ms. Target HP is not measured; repositioning toward next waypoint.");
+                    return RepositionAndAvoidCurrentTarget(currX, currY, now);
                 }
             }
 
+            // ── Combat stuck detection fallback: mana + position unchanged ──
+            // Only reachable when the mana read is unavailable (otherwise the mana+movement
+            // check above fires first). Position AND mana both unchanged for the longer
+            // timeout means the player is NOT actually fighting (unreachable mob / attack
+            // not connecting, while the animation may still play). Trigger the STANDARD
+            // unstuck action so the player really walks away from the stuck spot.
+            if (_lastCombatPos is not { } lastPosition ||
+                GeometryUtils.Distance(currX, currY, lastPosition.X, lastPosition.Y) > COMBAT_STUCK_POS_EPSILON)
+            {
+                _lastCombatPosChangeAt = now;
+            }
+            _lastCombatPos = (currX, currY);
+
+            if (_lastManaChangeAt != DateTime.MinValue &&
+                _lastCombatPosChangeAt != DateTime.MinValue &&
+                (now - _lastManaChangeAt).TotalMilliseconds >= COMBAT_STUCK_TIMEOUT_MS &&
+                (now - _lastCombatPosChangeAt).TotalMilliseconds >= COMBAT_STUCK_TIMEOUT_MS)
+            {
+                string positionLabel = dotOpening ? "[DoT] Skill 4 position" : "[Combat] Position";
+                _log($"{positionLabel} and mana unchanged for {COMBAT_STUCK_TIMEOUT_MS:F0}ms while a mob is selected — attack not consuming mana, player is stuck. Starting standard unstuck.");
+                MarkCurrentTargetUnreachable();
+                return CombatAction.Unstuck;
+            }
+
             return CombatAction.None;
+        }
+
+        private CombatAction EvaluateTargetCycle()
+        {
+            bool killedSinceLastEvaluation = _wasAttacking;
+            ClearAttackEpisode();
+
+            // Handle a lost combat target immediately so that the post-kill close check
+            // and loot do not have to wait for the ordinary target-cycle interval.
+            if (!killedSinceLastEvaluation &&
+                (DateTime.Now - _lastMoveModeTabTime).TotalSeconds < MOVE_MODE_TAB_INTERVAL_SECONDS)
+                return CombatAction.None;
+
+            _log("[Combat] TAB target-cycle requested (move mode).");
+            _lastMoveModeTabTime = DateTime.Now;
+            return killedSinceLastEvaluation ? CombatAction.TabAfterKill : CombatAction.TabTarget;
         }
 
         /// <summary>
@@ -646,20 +672,34 @@ namespace DriverScanTester.Services
         /// fast "attack produced no animation" watchdog. It is intentionally not called for the
         /// one-second retry press: a retry must not postpone the first press's reaction window.
         /// </summary>
-        public void NotifyAttackInputPressed(short? manaBeforePress = null)
+        public void NotifyAttackInputPressed(short? manaBeforePress = null) =>
+            StartAttackInputWatch(manaBeforePress, DateTime.Now);
+
+        internal void NotifyDotAttackInputPressed(short? manaBeforePress, (float X, float Y)? position, DateTime now)
         {
-            _attackInputAt = DateTime.Now;
+            ResetAttackProgress();
+            StartAttackInputWatch(manaBeforePress, now);
+            _movementProgressAnchor = position;
+            _lastCombatPos = position;
+            _lastCombatPosChangeAt = position.HasValue ? now : DateTime.MinValue;
+        }
+
+        private void StartAttackInputWatch(short? manaBeforePress, DateTime now)
+        {
+            _attackInputAt = now;
             _attackAnimationObserved = false;
             _attackManaObserved = false;
             _lastManaValue = manaBeforePress.HasValue ? manaBeforePress.Value : int.MinValue;
             _lastManaChangeAt = _attackInputAt;
         }
 
-        internal void ObserveMana(short mana)
+        internal void ObserveMana(short mana) => ObserveMana(mana, DateTime.Now);
+
+        private void ObserveMana(short mana, DateTime now)
         {
             if (_lastManaValue != int.MinValue && mana < _lastManaValue)
             {
-                _lastManaChangeAt = DateTime.Now;
+                _lastManaChangeAt = now;
                 _manaConsumedOnCurrentTarget = true;
                 if (_attackInputAt != DateTime.MinValue)
                     _attackManaObserved = true;
@@ -688,6 +728,11 @@ namespace DriverScanTester.Services
             _wasAttacking = false;
             _currentTargetId = 0;
             _combatIdleStartTime = DateTime.MinValue;
+            ResetAttackProgress();
+        }
+
+        internal void ResetAttackProgress()
+        {
             _lastManaValue = int.MinValue;
             _manaConsumedOnCurrentTarget = false;
             _lastCombatPos = null;
@@ -697,6 +742,7 @@ namespace DriverScanTester.Services
             _lastMovementProgressAt = DateTime.MinValue;
             _attackInputAt = DateTime.MinValue;
             _attackAnimationObserved = false;
+            _attackManaObserved = false;
         }
 
         /// <summary>
@@ -705,11 +751,10 @@ namespace DriverScanTester.Services
         /// stall from returning <see cref="CombatAction.RepositionAndRetry"/> on every 100 ms
         /// tick while the recovery is still being handled.
         /// </summary>
-        private CombatAction RepositionAndAvoidCurrentTarget(float currX, float currY)
+        private CombatAction RepositionAndAvoidCurrentTarget(float currX, float currY, DateTime now)
         {
             MarkCurrentTargetUnreachable();
 
-            DateTime now = DateTime.Now;
             _lastManaChangeAt = now;
             _lastMovementProgressAt = now;
             _movementProgressAnchor = (currX, currY);
@@ -777,12 +822,12 @@ namespace DriverScanTester.Services
         /// are ignored, so only real travel toward (or around) the selected mob refreshes the
         /// progress timestamp — a character that merely jitters in place still stalls.
         /// </summary>
-        private void UpdateMovementProgress(float currX, float currY)
+        private void UpdateMovementProgress(float currX, float currY, DateTime now)
         {
             if (!_movementProgressAnchor.HasValue)
             {
                 _movementProgressAnchor = (currX, currY);
-                _lastMovementProgressAt = DateTime.Now;
+                _lastMovementProgressAt = now;
                 return;
             }
 
@@ -792,7 +837,7 @@ namespace DriverScanTester.Services
                 return;
 
             _movementProgressAnchor = (currX, currY);
-            _lastMovementProgressAt = DateTime.Now;
+            _lastMovementProgressAt = now;
         }
     }
 }

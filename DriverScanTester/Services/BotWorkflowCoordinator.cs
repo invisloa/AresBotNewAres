@@ -1404,6 +1404,7 @@ namespace DriverScanTester.Services
                 return false; // stay on this step: next run starts from the top (teleport check + walk + shop + buy)
             }
             _postRepotVerifyRetryCount = 0;
+            _autoBuffController?.OnRepotCompleted();
 
             return true;
         }
