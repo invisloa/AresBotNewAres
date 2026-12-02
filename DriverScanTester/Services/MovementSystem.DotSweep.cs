@@ -7,7 +7,7 @@ namespace DriverScanTester.Services
 {
     public partial class MovementSystem
     {
-        private const short DotSweepCameraDistance = 17010;
+        private const short DotSweepCameraDistance = 17030;
         private static readonly TimeSpan DotTabSettle = TimeSpan.FromMilliseconds(BotConstants.Delays.CombatRetargetTabMs);
         private static readonly TimeSpan DotTabSameTargetSettle = DotTabSettle + DotTabSettle;
         private static readonly TimeSpan DotTargetSampleInterval = TimeSpan.FromMilliseconds(BotConstants.Delays.PreTabWaitMs);
