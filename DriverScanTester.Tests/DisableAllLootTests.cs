@@ -258,6 +258,42 @@ namespace DriverScanTester.Tests
             Assert.NotNull(runner.CurrentMovement);
             Assert.True(runner.CurrentMovement!.DisableAllLootOverride);
             Assert.True(runner.CurrentMovement.IsAutomaticLootDisabled);
+            Assert.DoesNotContain(log, line => line.Contains("Loot system attached", StringComparison.Ordinal));
+        }
+
+        [Theory]
+        [InlineData(BotMode.MoveAndAttackAndLoot, BotMode.OnlyMove)]
+        [InlineData(BotMode.OnlyMove, BotMode.MoveAndAttackAndLoot)]
+        public async Task NonLoopPathAttachesLootBeforeMovingAndDisposesItOnStop(BotMode first, BotMode second)
+        {
+            var log = new List<string>();
+            var pause = new BotPauseController();
+            pause.Pause();
+            var runner = new PathRunnerService(CreateStubMemory(log.Add), log.Add) { PauseController = pause };
+            var waypoints = new List<Waypoint>
+            {
+                new(100, 100, MovementPrecision.Medium, first),
+                new(110, 110, MovementPrecision.Medium, second)
+            };
+            using var cts = new CancellationTokenSource();
+            Task<bool> run = runner.RunPathAsync(waypoints, loop: false, cts.Token);
+
+            try
+            {
+                MovementSystem movement = Assert.IsType<MovementSystem>(runner.CurrentMovement);
+                LootSystem loot = Assert.IsType<LootSystem>(movement.LootSystemRef);
+                Assert.Equal(first, movement.CurrentMode);
+                Assert.Equal(first == BotMode.MoveAndAttackAndLoot, loot.MoveAndAttackAndLootMode);
+            }
+            finally
+            {
+                cts.Cancel();
+                await run.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            Assert.False(await run);
+            Assert.Equal(PathRunStopReason.Cancelled, runner.LastStopReason);
+            Assert.Null(runner.CurrentMovement!.LootSystemRef);
         }
 
         // ─────────────────────────── effective policy ───────────────────────────

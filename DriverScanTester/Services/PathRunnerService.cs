@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DriverScanTester.Models;
@@ -112,6 +113,9 @@ namespace DriverScanTester.Services
         /// profile. It is copied into the movement run only for the EXP loop; travel, repot,
         /// city and recovery routes never receive it.</param>
         /// <param name="autoBuffController">Workflow state shared by normal profile routes, including travel and EXP.</param>
+        /// <param name="lootPriority">Whether the profile prioritizes loot over combat.</param>
+        /// <param name="shouldStopOnOtherPlayerMarker">Live setting for the route's optional player-marker response.</param>
+        /// <param name="otherPlayerMarkerDetected">Host response to a confirmed other-player marker.</param>
         /// <returns>True if the path completed normally (non-loop); false if cancelled.</returns>
         public async Task<bool> RunPathAsync(
             List<Waypoint> waypoints,
@@ -125,7 +129,10 @@ namespace DriverScanTester.Services
             bool expHuntLoop = false,
             bool enableManaRegen = false,
             IReadOnlyDictionary<PlayerClass, DotOpeningSettings>? dotOpeningByClass = null,
-            AutoBuffController? autoBuffController = null)
+            AutoBuffController? autoBuffController = null,
+            bool lootPriority = false,
+            Func<bool>? shouldStopOnOtherPlayerMarker = null,
+            Action? otherPlayerMarkerDetected = null)
         {
             LastStopReason = PathRunStopReason.None;
             if (waypoints == null || waypoints.Count == 0)
@@ -196,7 +203,8 @@ namespace DriverScanTester.Services
                     ExpHuntLoopMode = expHuntLoop,
                     EnableManaRegen = enableManaRegen,
                     DotOpeningByClass = routeDotOpening,
-                    AutoBuffController = autoBuffController
+                    AutoBuffController = autoBuffController,
+                    LootPriorityMode = lootPriority
                 };
             }
             catch
@@ -211,14 +219,52 @@ namespace DriverScanTester.Services
             _movementSystem = movementSystem;
 
             using CancellationTokenRegistration stopRegistration = runToken.Register(movementSystem.Stop);
-            _log($"[PathRunner] Started path with {waypoints.Count} points, loop={loop}.");
-
+            using var lootCts = CancellationTokenSource.CreateLinkedTokenSource(runToken);
+            LootSystem? lootSystem = null;
+            Task? lootTask = null;
             try
             {
+                bool hasLootWaypoint = !disableAllLoot && waypoints.Any(w =>
+                    !w.DisableAllLoot && (w.Mode is BotMode.MoveAndAttack or BotMode.MoveAndAttackAndLoot));
+                bool needsMarkerResponse = otherPlayerMarkerDetected != null && waypoints.Any(w =>
+                    w.Mode is BotMode.MoveAndAttack or BotMode.MoveAndAttackAndLoot);
+                if (hasLootWaypoint || needsMarkerResponse)
+                {
+                    var routeLoot = new LootSystem(_memoryService, _log, WCameraController)
+                    {
+                        LootPriorityMode = lootPriority && hasLootWaypoint,
+                        AutomaticLootDisabled = movementSystem.IsAutomaticLootDisabled,
+                        PinkLootOnlyMode = !movementSystem.IsAutomaticLootDisabled &&
+                            initialMode == BotMode.MoveAndAttack,
+                        MoveAndAttackAndLootMode = !movementSystem.IsAutomaticLootDisabled &&
+                            initialMode == BotMode.MoveAndAttackAndLoot,
+                        IsPlayerDetectionEnabled = () => movementSystem.IsOtherPlayerDetectionEnabled,
+                        ShouldIgnoreOtherPlayerMarker = movementSystem.ShouldIgnoreOtherPlayerMarker,
+                        ShouldStopOnOtherPlayerMarker = shouldStopOnOtherPlayerMarker,
+                        OtherPlayerMarkerDetected = otherPlayerMarkerDetected
+                    };
+                    lootSystem = routeLoot;
+                    movementSystem.LootSystemRef = routeLoot;
+
+                    if (hasLootWaypoint)
+                    {
+                        lootTask = Task.Run(() => UpdateRouteLootAsync(movementSystem, routeLoot,
+                            needsMarkerResponse, lootCts.Token));
+                        _log("[PathRunner] Loot system attached to combat waypoints.");
+                    }
+                }
+
+                _log($"[PathRunner] Started path with {waypoints.Count} points, loop={loop}.");
                 _log("[PathRunner] Entering main loop.");
                 bool pauseLogged = false;
                 while (!runToken.IsCancellationRequested)
                 {
+                    if (lootTask?.IsCompleted == true)
+                    {
+                        LastStopReason = PathRunStopReason.Error;
+                        return false;
+                    }
+
                     // Pause checkpoint: hold the route in place. MovementSystem keeps its
                     // waypoint queue, so resume continues with the same waypoint.
                     if (PauseController?.IsPaused == true)
@@ -342,8 +388,12 @@ namespace DriverScanTester.Services
             {
                 try
                 {
+                    lootCts.Cancel();
+                    movementSystem.Stop();
+                    if (lootTask != null)
+                        await lootTask;
+
                     movementSystem?.SaveLocalMap();
-                    movementSystem?.Stop();
                     movementSystem?.CancelMobGrouping("path runner stopped");
                     movementSystem?.CancelWaypointSpecialRecovery();
                     // Release movement and combat ownership before the caller starts
@@ -354,6 +404,11 @@ namespace DriverScanTester.Services
                 }
                 finally
                 {
+                    if (lootSystem != null)
+                    {
+                        movementSystem.LootSystemRef = null;
+                        lootSystem.Dispose();
+                    }
                     lock (_runLock)
                     {
                         if (ReferenceEquals(_activeRunCts, runCts))
@@ -365,6 +420,44 @@ namespace DriverScanTester.Services
             }
 
             return false;
+        }
+
+        private async Task UpdateRouteLootAsync(
+            MovementSystem movement, LootSystem loot, bool scanPlayerMarkers, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    if (PauseController != null)
+                        await PauseController.WaitIfPausedAsync(token);
+                    token.ThrowIfCancellationRequested();
+
+                    if (!movement.IsAutoBuffCastActive)
+                    {
+                        BotMode mode = movement.CurrentMode;
+                        bool disabled = movement.IsAutomaticLootDisabled;
+                        bool canLoot = !disabled && !movement.IsRecoveryInputOwnershipActive &&
+                            !movement.IsWaypointSpecialRecoveryActive &&
+                            (mode is BotMode.MoveAndAttack or BotMode.MoveAndAttackAndLoot);
+                        loot.PinkLootOnlyMode = canLoot && mode == BotMode.MoveAndAttack;
+                        loot.MoveAndAttackAndLootMode = canLoot && mode == BotMode.MoveAndAttackAndLoot;
+                        loot.PlayerMarkerScanEnabled = canLoot && scanPlayerMarkers;
+
+                        if (canLoot)
+                            await loot.Update(token);
+                    }
+
+                    await (PauseController != null
+                        ? PauseController.PausableDelayAsync(BotConstants.Delays.LootUpdateMs, token)
+                        : Task.Delay(BotConstants.Delays.LootUpdateMs, token));
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                _log($"[PathRunner] Loot system error: {ex.Message}");
+            }
         }
 
         /// <summary>
