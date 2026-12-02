@@ -38,7 +38,7 @@ namespace DriverScanTester.Services
             ActiveClass = playerClass;
             Phase = DotOpeningPhase.Sweeping;
             _skippedTargets.Clear();
-            log("[DoT] Multi-target sweep started. Movement suspended.");
+            log("[DoT] Multi-target sweep started. Route movement suspended.");
             SelectTarget(targetId, durationMs);
         }
 

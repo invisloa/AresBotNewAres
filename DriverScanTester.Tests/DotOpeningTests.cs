@@ -394,28 +394,98 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task OutOfRangeAndPlayerSelectionsAreSkippedWithoutMovement()
+        public async Task PlayerSelectionsAreSkippedWithoutRouteMovement()
         {
             var client = new FakeClient();
-            client.TabResults.EnqueueAll([9_000_000, MonsterB, MonsterA, 9_000_000, MonsterB]);
+            client.TabResults.EnqueueAll([9_000_000, MonsterB, MonsterA]);
             var rig = new DotOpeningRig(client);
-            await rig.Tick();
-            client.Action = BotConstants.ActionValues.RunningWeapon;
-            await rig.Tick(100);
-            Assert.Equal(1, rig.SkillFourReleases);
-            client.Action = BotConstants.ActionValues.Attacking;
+            await rig.FinishDoT(MonsterA);
             await rig.SettleTab();
             await rig.SettleTab();
             await rig.FinishDoT(MonsterB);
             await rig.SettleTab();
-            await rig.SettleTab();
-            await rig.SettleTab();
             Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
-            Assert.Equal(5, rig.TabCount);
-            Assert.Equal(new[] { MonsterB }, rig.SkillThreeTargets);
-            Assert.Equal(1, rig.DottedCount);
+            Assert.Equal(3, rig.TabCount);
+            Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
+            Assert.Equal(2, rig.DottedCount);
             Assert.Equal(0, rig.MovementDowns);
             Assert.False(rig.IsSweeping);
+        }
+
+        [Fact]
+        public async Task SkillFourApproachAfterTabKeepsHoldingUntilTheCastCompletes()
+        {
+            var client = new FakeClient();
+            client.TabResults.EnqueueAll([MonsterB, MonsterA]);
+            using var rig = new DotOpeningRig(client);
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+
+            client.Action = BotConstants.ActionValues.RunningWeapon;
+            client.X++;
+            await rig.Tick(1000);
+            client.Action = 127;
+            client.X++;
+            await rig.Tick(1000);
+            client.X++;
+            await rig.Tick(1000);
+
+            Assert.True(rig.IsSweeping);
+            Assert.Equal(1, rig.SkillFourReleases);
+            Assert.Equal(1, rig.TabCount);
+            Assert.Equal(1, rig.DottedCount);
+
+            client.Action = BotConstants.ActionValues.Attacking;
+            client.Mana--;
+            await rig.Tick(100);
+            client.Y++;
+            await rig.Tick(499);
+            Assert.Equal(1, rig.SkillFourReleases);
+            Assert.Equal(1, rig.TabCount);
+            await rig.Tick(1);
+            await rig.SettleTab();
+
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+            Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
+            Assert.Equal(2, rig.SkillFourReleases);
+            Assert.Equal(2, rig.TabCount);
+            Assert.Equal(2, rig.DottedCount);
+            Assert.Equal(0, rig.MovementDowns);
+            Assert.DoesNotContain(rig.Logs, line => line.Contains("Skipping target"));
+        }
+
+        [Fact]
+        public async Task ResidualMovementAfterWUpDoesNotSkipTheSelectedMob()
+        {
+            var client = new FakeClient { Action = 127 };
+            using var rig = new DotOpeningRig(client, mode: BotMode.MoveAndAttackAndLoot);
+            Assert.True(rig.TryMoveForward());
+
+            await rig.Tick();
+            Assert.True(rig.IsSweeping);
+            Assert.True(rig.WUps > 0);
+            Assert.Empty(rig.SkillFourTargets);
+
+            client.X++;
+            await rig.Tick(60);
+            await rig.Tick(100);
+            client.Y++;
+            await rig.Tick(60);
+            await rig.Tick(199);
+            Assert.Empty(rig.SkillFourTargets);
+            Assert.Equal(0, rig.TabCount);
+            Assert.Equal(1, rig.MovementDowns);
+
+            await rig.Tick(1);
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+
+            Assert.Equal(new[] { MonsterA }, rig.SkillFourTargets);
+            Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
+            Assert.Equal(1, rig.DottedCount);
+            Assert.Equal(1, rig.MovementDowns);
+            Assert.DoesNotContain(rig.Logs, line => line.Contains("Skipping target"));
         }
 
         [Fact]
@@ -433,6 +503,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(BotConstants.Camera.StationaryVerticalLock, client.Vertical);
             Assert.False(rig.TryMoveForward());
             Assert.False(rig.Camera!.TryAcquireExternalCameraOwner(new object()));
+            await rig.Tick(200);
             await rig.Tick(1000);
             Assert.True(rig.IsSweeping);
             Assert.Equal(originalWDowns, rig.MovementDowns);
@@ -447,19 +518,63 @@ namespace DriverScanTester.Tests
             Assert.Equal(originalWDowns + 1, rig.MovementDowns);
         }
 
-        [Fact]
-        public async Task RejectedStationaryAttackUsesTheExistingTimeoutWithoutUnstuck()
+        [Theory]
+        [InlineData(BotMode.MoveAndAttack, 25, 1500, true)]
+        [InlineData(BotMode.MoveAndAttackAndLoot, 137, 2000, true)]
+        [InlineData(BotMode.MoveAndAttackAndLoot, 137, 2000, false)]
+        public async Task StalledDotRetargetsOnlyAfterVerifiedReposition(BotMode mode, byte action, int timeoutMs,
+            bool canReposition)
         {
-            var client = new FakeClient { Action = 25 };
-            var rig = new DotOpeningRig(client);
+            var client = new FakeClient { Action = action };
+            using var rig = new DotOpeningRig(client, mode: mode, sharedCamera: true);
+            using var loot = new LootSystem(client.CreateMemory(), rig.Logs.Add, rig.Camera);
+            long requestId = 0;
+            if (mode == BotMode.MoveAndAttackAndLoot)
+            {
+                rig.DisableAllLootOverride = false;
+                rig.LootSystemRef = loot;
+                typeof(MovementSystem).GetMethod("ArmMandatoryLootBarrier", PrivateInstance)!
+                    .Invoke(rig, [LootBarrierReason.PostKill]);
+                requestId = rig.LootBarrier.RequestId;
+                typeof(LootSystem).GetMethod("ServiceMandatoryLootRequest", PrivateInstance)!
+                    .Invoke(loot, [true]);
+            }
+
+            int releaseCountAtReposition = 0;
+            int tabCountAtReposition = -1;
+            rig.OnForwardDown = () =>
+            {
+                releaseCountAtReposition = rig.SkillFourReleases;
+                tabCountAtReposition = rig.TabCount;
+                if (canReposition)
+                    client.X = client.Y = 5005;
+            };
+
             await rig.Tick();
-            await rig.Tick(1500);
-            await rig.SettleTab();
+            await rig.Tick(timeoutMs - 1);
             Assert.Equal(0, rig.MovementDowns);
+            Assert.Equal(0, rig.TabCount);
+            await rig.Tick(1);
+
+            Assert.Equal(1, rig.MovementDowns);
+            Assert.Equal(1, releaseCountAtReposition);
+            Assert.Equal(0, tabCountAtReposition);
+            string expectedRepositionLog = canReposition ? "Reposition confirmed by" : "Reposition failed — moved only";
+            Assert.Contains(rig.Logs, line => line.Contains(expectedRepositionLog));
             Assert.Equal(0, rig.DottedCount);
-            Assert.Equal(1, rig.TabCount);
+            Assert.Equal(canReposition ? 1 : 0, rig.TabCount);
             Assert.Empty(rig.SkillThreeTargets);
+            Assert.Equal(new[] { MonsterA }, rig.SkillFourTargets);
             Assert.False(rig.IsSweeping);
+
+            if (mode == BotMode.MoveAndAttackAndLoot)
+            {
+                Assert.Contains(rig.Logs, line => line.Contains($"Authorized physical recovery movement request={requestId}"));
+                Assert.True(loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus status));
+                Assert.Equal(LootRequestState.Deferred, status.State);
+                Assert.False(status.CameraVerified);
+                Assert.False(rig.IsCombatRecoveryMovementAuthorized);
+            }
         }
 
         [Fact]
@@ -589,6 +704,7 @@ namespace DriverScanTester.Tests
             public readonly List<string> Logs;
             public readonly WKeyCameraController? Camera;
             public Action? OnSkillFourRelease;
+            public Action? OnForwardDown;
             public int TabCount => TabSources.Count;
             public int SkillFourReleases;
             public int MovementDowns;
@@ -660,7 +776,11 @@ namespace DriverScanTester.Tests
             protected override void SendSyntheticForwardKeyEvent(bool keyUp)
             {
                 if (keyUp) WUps++;
-                else MovementDowns++;
+                else
+                {
+                    MovementDowns++;
+                    OnForwardDown?.Invoke();
+                }
             }
             protected override void SendSyntheticBackwardKeyEvent(bool keyUp)
             {
@@ -703,6 +823,8 @@ namespace DriverScanTester.Tests
             public int? Target = MonsterA;
             public short Hp = 500;
             public short Mana = 1400;
+            public short X = 5000;
+            public short Y = 5000;
             public int Map = 5;
             public byte Action = BotConstants.ActionValues.Attacking;
             public short Distance = 17800;
@@ -727,7 +849,8 @@ namespace DriverScanTester.Tests
                         BotConstants.MemoryOffsets.Hp => BitConverter.GetBytes(Hp),
                         BotConstants.MemoryOffsets.Mana => BitConverter.GetBytes(Mana),
                         BotConstants.MemoryOffsets.CurrentMap => BitConverter.GetBytes(Map),
-                        BotConstants.MemoryOffsets.X or BotConstants.MemoryOffsets.Y => BitConverter.GetBytes((short)5000),
+                        BotConstants.MemoryOffsets.X => BitConverter.GetBytes(X),
+                        BotConstants.MemoryOffsets.Y => BitConverter.GetBytes(Y),
                         BotConstants.MemoryOffsets.CurrentAction => [Action],
                         _ => null
                     }

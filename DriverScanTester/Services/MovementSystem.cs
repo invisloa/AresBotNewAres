@@ -4947,7 +4947,7 @@ namespace DriverScanTester.Services
             if (dotSweepActive)
             {
                 RefreshLootBarrier();
-                if (TryTickDotOpening(CurrentMode, currX, currY, token))
+                if (await TryTickDotOpeningAsync(CurrentMode, currX, currY, token))
                     return;
             }
 
@@ -5262,7 +5262,7 @@ namespace DriverScanTester.Services
                 }
             }
 
-            if (TryTickDotOpening(currentMode, currX, currY, token))
+            if (await TryTickDotOpeningAsync(currentMode, currX, currY, token))
                 return;
 
             // Single authoritative combat-context read for both the active-grouping

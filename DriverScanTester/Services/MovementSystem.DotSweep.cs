@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Threading;
+using System.Threading.Tasks;
 using DriverScanTester.Models;
 
 namespace DriverScanTester.Services
@@ -10,6 +11,7 @@ namespace DriverScanTester.Services
         private static readonly TimeSpan DotTabSettle = TimeSpan.FromMilliseconds(BotConstants.Delays.CombatRetargetTabMs);
         private static readonly TimeSpan DotTabSameTargetSettle = DotTabSettle + DotTabSettle;
         private static readonly TimeSpan DotTargetSampleInterval = TimeSpan.FromMilliseconds(BotConstants.Delays.PreTabWaitMs);
+        private static readonly TimeSpan DotMovementSettle = TimeSpan.FromMilliseconds(200);
 
         private readonly object _dotSweepCameraOwner = new();
         private LootSystem? _dotSweepLootOwner;
@@ -24,11 +26,12 @@ namespace DriverScanTester.Services
         private DateTime _dotSelectionSampleAt;
         private int _dotEmptyTabResults;
         private DateTime _dotReadRetryAt;
-        private DateTime _dotAttackPressedAt;
+        private DateTime _dotLastAttackProgressAt;
         private DateTime? _dotAttackVerifiedAt;
-        private (float X, float Y) _dotAttackPosition;
+        private (float X, float Y)? _dotLastPosition;
         private DateTime? _dotTargetUnverifiedSince;
-        private DateTime? _dotMovementSettlingSince;
+        private DateTime? _dotPositionSettlingSince;
+        private bool _dotWasRunning;
         private bool _dotTargetHadAnimation;
         private bool _dotSweepSawKill;
         private int _dotLastNormalTarget;
@@ -49,8 +52,26 @@ namespace DriverScanTester.Services
                 BotProfile.IsDotOpeningClass(playerClass) && settings is { Enabled: true, IsValid: true };
         }
 
-        internal bool TryTickDotOpening(BotMode mode, float x, float y, CancellationToken token)
+        private async ValueTask<bool> TryTickDotOpeningAsync(BotMode mode, float x, float y, CancellationToken token)
         {
+            if (!TryTickDotOpening(mode, x, y, token, out int stalledTargetId))
+                return false;
+
+            // Key-up can change the selection. Only recover for the monster whose attack stalled.
+            if (stalledTargetId > 0 && !token.IsCancellationRequested && Volatile.Read(ref _stopRequested) == 0 &&
+                IsGameClientForegroundForRecovery() && ValidateDotTarget(stalledTargetId).AttackAllowed &&
+                _memoryService.TryGetSelectedTargetId(out int currentTargetId) && currentTargetId == stalledTargetId)
+            {
+                _log($"[DoT] Skill 4 stalled on 0x{stalledTargetId:X8} without mana consumption or movement progress. Starting combat recovery.");
+                RefreshLootBarrier();
+                await RunCombatRecoveryAsync(CombatAction.RepositionAndRetry, x, y, token);
+            }
+            return true;
+        }
+
+        private bool TryTickDotOpening(BotMode mode, float x, float y, CancellationToken token, out int stalledTargetId)
+        {
+            stalledTargetId = 0;
             lock (_inputLock)
             {
                 bool sweeping = _dotOpeningController.IsOpeningActive;
@@ -155,6 +176,7 @@ namespace DriverScanTester.Services
                     if (_combatHandler.IsAvoidingTarget(targetId) || !ValidateDotTarget(targetId).AttackAllowed)
                         return false;
 
+                    bool wasMoving = _isMovingForward;
                     _dotOpeningController.BeginEncounter(targetId, playerClass, settings!.AttackDurationMs);
                     _dotEncounterPlayerAddress = playerAddress;
                     _dotLastNormalTarget = 0;
@@ -168,7 +190,18 @@ namespace DriverScanTester.Services
                     SendSyntheticBackwardKeyEvent(keyUp: true);
                     ReleaseCombatKeys();
                     ResetDotMovementProgress();
+                    if (wasMoving)
+                    {
+                        now = DotOpeningNowProvider();
+                        _dotPositionSettlingSince = now;
+                        _log("[DoT] Waiting for the position to settle after releasing movement keys.");
+                    }
                 }
+
+                bool positionChanged = _dotLastPosition is { } lastPosition && lastPosition != (x, y);
+                if (_dotPositionSettlingSince.HasValue && (positionChanged || _dotLastPosition == null))
+                    _dotPositionSettlingSince = now;
+                _dotLastPosition = (x, y);
 
                 _lastCombatSeenAt = DateTime.UtcNow;
                 if (!EnsureDotSweepCamera())
@@ -187,14 +220,16 @@ namespace DriverScanTester.Services
                     return true;
                 }
 
-                TickDotSweepSelection(targetId, settings!.AttackDurationMs, mode, x, y, now, token);
+                TickDotSweepSelection(targetId, settings!.AttackDurationMs, mode, x, y, positionChanged, now, token,
+                    out stalledTargetId);
                 return true;
             }
         }
 
-        private void TickDotSweepSelection(int targetId, int durationMs, BotMode mode, float x, float y, DateTime now,
-            CancellationToken token)
+        private void TickDotSweepSelection(int targetId, int durationMs, BotMode mode, float x, float y,
+            bool positionChanged, DateTime now, CancellationToken token, out int stalledTargetId)
         {
+            stalledTargetId = 0;
             if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
                 return;
 
@@ -311,17 +346,13 @@ namespace DriverScanTester.Services
                 ReleaseSkillFour();
                 return;
             }
-            if (action is BotConstants.ActionValues.RunningWeapon or BotConstants.ActionValues.RunningNoWeapon ||
-                _isSkillFourHeld && (x != _dotAttackPosition.X || y != _dotAttackPosition.Y))
-            {
-                // The client may still report the last movement action just after W-up.
-                _dotMovementSettlingSince ??= now;
-                if (!_isSkillFourHeld && now - _dotMovementSettlingSince.Value < DotTabSettle)
-                    return;
-                SkipOrCycleDotTarget(targetId, "movement detected during stationary DoT");
+            // A new running action before key-down can still be the tail of route movement.
+            bool running = action is BotConstants.ActionValues.RunningWeapon or BotConstants.ActionValues.RunningNoWeapon;
+            if (running && !_dotWasRunning && !_isSkillFourHeld)
+                _dotPositionSettlingSince = now;
+            _dotWasRunning = running;
+            if (_dotPositionSettlingSince is DateTime settlingSince && now - settlingSince < DotMovementSettle)
                 return;
-            }
-            _dotMovementSettlingSince = null;
 
             short? mana = _memoryService.TryGetMana(out short sampledMana) ? sampledMana : null;
             if (!_memoryService.TryGetSelectedTargetId(out verifiedTarget) || verifiedTarget != targetId)
@@ -336,10 +367,10 @@ namespace DriverScanTester.Services
             {
                 _log($"[Key] 4 down (DoT target 0x{targetId:X8})");
                 _isSkillFourHeld = true;
-                _dotAttackPosition = (x, y);
-                _dotAttackPressedAt = DotOpeningNowProvider();
-                _dotAttackVerifiedAt = _dotAttackPressedAt;
-                encounter.StartHold(_dotAttackPressedAt, mana);
+                _dotPositionSettlingSince = null;
+                _dotLastAttackProgressAt = DotOpeningNowProvider();
+                _dotAttackVerifiedAt = _dotLastAttackProgressAt;
+                encounter.StartHold(_dotLastAttackProgressAt, mana);
                 try { SendSkillFourKeyEvent(keyUp: false); }
                 catch { ReleaseSkillFour(); throw; }
                 if (!_memoryService.TryGetSelectedTargetId(out verifiedTarget) || verifiedTarget != targetId)
@@ -361,11 +392,18 @@ namespace DriverScanTester.Services
                 return;
             }
 
+            // Skill 4 can make the client walk to the selected mob before it consumes mana.
+            // Keep the hold and give the cast a full timeout after the last displacement.
+            if (positionChanged)
+                _dotLastAttackProgressAt = now;
             _dotTargetHadAnimation |= action is not (0 or 100) && !StuckDetector.IsActionIdleOrStuck(action);
             double timeoutMs = _dotTargetHadAnimation
                 ? BotConstants.Combat.CombatManaStuckTimeoutMs : BotConstants.Combat.CombatNoAnimationTimeoutMs;
-            if (!encounter.CastConfirmed && (now - _dotAttackPressedAt).TotalMilliseconds >= timeoutMs)
-                SkipOrCycleDotTarget(targetId, "skill 4 did not consume mana before the attack timeout");
+            if (!encounter.CastConfirmed && (now - _dotLastAttackProgressAt).TotalMilliseconds >= timeoutMs)
+            {
+                ReleaseSkillFour();
+                stalledTargetId = targetId;
+            }
         }
 
         private CombatTargetValidation ValidateDotTarget(int targetId)
@@ -380,7 +418,6 @@ namespace DriverScanTester.Services
             _dotOpeningController.SelectTarget(targetId, durationMs);
             _dotTargetHadAnimation = false;
             _dotTargetUnverifiedSince = null;
-            _dotMovementSettlingSince = null;
         }
 
         private void SkipOrCycleDotTarget(int targetId, string reason)
@@ -469,6 +506,12 @@ namespace DriverScanTester.Services
                 ReleaseSkillFour();
                 ReleaseDotSweepOwnership();
                 _dotSelectionSample = null;
+                if (_dotOpeningController.IsOpeningActive)
+                {
+                    _dotLastPosition = null;
+                    _dotPositionSettlingSince = DotOpeningNowProvider();
+                    _dotWasRunning = false;
+                }
             }
         }
 
@@ -516,7 +559,9 @@ namespace DriverScanTester.Services
             _dotPendingTabFor = null;
             _dotSelectionSample = null;
             _dotTargetUnverifiedSince = null;
-            _dotMovementSettlingSince = null;
+            _dotLastPosition = null;
+            _dotPositionSettlingSince = null;
+            _dotWasRunning = false;
             _dotTargetHadAnimation = false;
             _dotEmptyTabResults = 0;
             _dotReadRetryAt = DateTime.MinValue;
