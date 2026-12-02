@@ -13,6 +13,22 @@ namespace DriverScanTester.Tests
     /// </summary>
     public sealed class ItemMouseOverScanAgreementTests
     {
+        [Fact]
+        public void AStableReadCanFinishCalibrationOnlyForTheMatchingSavedValue()
+        {
+            var agreement = new ItemMouseOverScanAgreement(requiredScans: 2);
+            const int itemValue = 72869344;
+            const int otherValue = 72867216;
+
+            Assert.False(agreement.CanConfirmWithScan(itemValue));
+            Assert.False(agreement.RecordScan(itemValue));
+            Assert.False(agreement.CanConfirmWithScan(otherValue));
+            Assert.True(agreement.CanConfirmWithScan(itemValue));
+            Assert.Equal(1, agreement.ScanCountFor(itemValue));
+            Assert.True(agreement.RecordScan(itemValue));
+            Assert.Equal(itemValue, agreement.ConfirmedValue);
+        }
+
         private const int ItemValue = 121498128;
 
         [Fact]
