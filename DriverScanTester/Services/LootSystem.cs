@@ -281,6 +281,8 @@ namespace DriverScanTester.Services
         private ItemMouseOverCalibration? _itemCalibration;
         private string _itemCalibrationReason = string.Empty;
         private DateTime _itemCalibrationStartedUtc = DateTime.MinValue;
+        private bool _canFinishInitialItemCalibrationEarly;
+        private bool _itemCalibrationNeedsConfirmationPass;
         private int _failedItemCandidates;
         private readonly HashSet<Point> _failedItemAnchors = new();
         private long _failedItemRequestId;
@@ -296,8 +298,8 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Mandatory loot request that already cast an item-calibration vote. A retry of the
-        /// SAME request (Incomplete / Cancelled) is not a new "scan after a kill" and must not
-        /// advance the agreement a second time.
+        /// same request can confirm the saved value with a stable live hover in a fresh scan.
+        /// It cannot contribute another end-of-pass vote.
         /// </summary>
         private long _lastItemCalibrationVotedRequestId;
 
@@ -3315,11 +3317,13 @@ namespace DriverScanTester.Services
         /// it does, creates the per-scan probe tracker. Called at the start of every bot loot
         /// pass.
         /// </summary>
-        private void BeginItemCalibrationIfNeeded()
+        private void BeginItemCalibrationIfNeeded(long mandatoryRequestId)
         {
             _itemCalibration = null;
             _itemCalibrationReason = string.Empty;
             _itemCalibrationStartedUtc = DateTime.MinValue;
+            _canFinishInitialItemCalibrationEarly = false;
+            _itemCalibrationNeedsConfirmationPass = false;
 
             if (_diagnosticScanActive != 0 || _automaticLootDisabled)
                 return;
@@ -3370,6 +3374,9 @@ namespace DriverScanTester.Services
                 BotConstants.Loot.ItemCalibrationRequiredDistinctItems,
                 MaxLootProbesPerRegion,
                 BotConstants.Loot.ItemCalibrationMinItemSeparationPx);
+            _canFinishInitialItemCalibrationEarly = mandatoryRequestId > 0 &&
+                ShouldCountItemCalibrationVote(false, mandatoryRequestId, _lastItemCalibrationVotedRequestId) &&
+                !agreement.HasPendingObservations;
             _itemCalibrationReason = reason;
             _itemCalibrationStartedUtc = DateTime.UtcNow;
 
@@ -3605,7 +3612,7 @@ namespace DriverScanTester.Services
                      $"{MouseOverValueDiscovery.Describe(scanValue)} " +
                      $"({agreement.ScanCountFor(scanValue)}/{agreement.RequiredScans} separate scans with this value; " +
                      $"saved for the next loot scan/bot run, reason={reason}, elapsed={elapsedMs}ms). " +
-                     "The active value is kept for now and the next loot request compares its value.");
+                     "The next fresh scan can confirm it with a stable mouseover reading.");
                 return;
             }
 
@@ -3648,7 +3655,7 @@ namespace DriverScanTester.Services
         /// feeds it to the active discovery. Never clicks. Values that are not an item (0 =
         /// nothing under the cursor, NPC/mob highlight flag) only consume the probe budget.
         /// </summary>
-        private void ObserveItemCalibrationCandidate(Point itemAnchor)
+        private void ObserveItemCalibrationCandidate(Point itemAnchor, LootScanMode scanMode)
         {
             ItemMouseOverCalibration? calibration = _itemCalibration;
             if (calibration is not { IsActive: true })
@@ -3679,6 +3686,22 @@ namespace DriverScanTester.Services
                 ApplyCalibratedItemMouseOverValue(
                     calibration.ConfirmedValue!.Value,
                     $"confirmed on {calibration.DistinctItemCountFor(hoveredValue)} different item candidates in one scan",
+                    _itemCalibrationStartedUtc);
+                return;
+            }
+
+            // A fresh frame can corroborate an earlier pass of the same loot request.
+            // Require a second live read at this cursor position before promoting the value.
+            ItemMouseOverScanAgreement agreement = GetOrCreateItemScanAgreement();
+            if (hoveredValue != BotConstants.GameMagicValues.LootMouseOverValue &&
+                agreement.CanConfirmWithScan(hoveredValue) &&
+                !_scanToken.WaitHandle.WaitOne(BotConstants.Delays.NormalLootMouseOverExtraPollMs) &&
+                _memoryService.TryReadIsSellerPointed(out int rereadValue) && rereadValue == hoveredValue &&
+                !_memoryService.IsNpcMousePointed() && CheckProbeCaptureOwnership(scanMode) == LootProbeResult.Miss &&
+                ReferenceEquals(agreement, GetOrCreateItemScanAgreement()) && agreement.RecordScan(hoveredValue))
+            {
+                ApplyCalibratedItemMouseOverValue(
+                    hoveredValue, $"confirmed by a stable hover in a fresh loot scan ({agreement.RequiredScans}/{agreement.RequiredScans})",
                     _itemCalibrationStartedUtc);
                 return;
             }
@@ -3770,7 +3793,7 @@ namespace DriverScanTester.Services
             }
 
             _itemCalibrationAppliedThisScan = false;
-            BeginItemCalibrationIfNeeded();
+            BeginItemCalibrationIfNeeded(mandatoryRequestId);
 
             LootScanPassOutcome outcome = default;
             bool hasOutcome = false;
@@ -3792,14 +3815,16 @@ namespace DriverScanTester.Services
             // new value instead of reporting an empty pass and walking away from the items
             // that were just used as evidence — otherwise the very first proof that the
             // calibration works would only appear after the next kill.
-            if (_itemCalibrationAppliedThisScan &&
+            if ((_itemCalibrationAppliedThisScan || _itemCalibrationNeedsConfirmationPass) &&
                 outcome.Result is LootScanPassResult.NoItem or LootScanPassResult.Incomplete)
             {
+                bool needsConfirmation = _itemCalibrationNeedsConfirmationPass;
                 _itemCalibrationAppliedThisScan = false;
-                _log($"[Item Calibration] Re-running the loot scan with the confirmed value " +
-                     $"{MouseOverValueDiscovery.Describe(BotConstants.GameMagicValues.LootMouseOverValue)} so the visible items are collected now.");
+                if (!needsConfirmation)
+                    _log($"[Item Calibration] Re-running the loot scan with the confirmed value " +
+                         $"{MouseOverValueDiscovery.Describe(BotConstants.GameMagicValues.LootMouseOverValue)} so the visible items are collected now.");
                 ClearLootProbeProgress();
-                BeginItemCalibrationIfNeeded();
+                BeginItemCalibrationIfNeeded(mandatoryRequestId);
 
                 hasOutcome = false;
                 try
@@ -3820,7 +3845,7 @@ namespace DriverScanTester.Services
                 {
                     _log("[Item Calibration] Confirmed value verified — the item was collected with it.");
                 }
-                else
+                else if (!needsConfirmation || _itemCalibrationAppliedThisScan)
                 {
                     _log($"[Item Calibration] WARNING: the verification pass did not collect an item (status={outcome.Result}). " +
                          "The value stays active; if loot still fails, the failed-item trigger starts the discovery again.");
@@ -4469,6 +4494,21 @@ namespace DriverScanTester.Services
                     {
                         ClearLootProbeProgress();
                         return FinishRegion(ProbeOutcomeToScanResult(probeResult), ProbeOutcomeName(probeResult));
+                    }
+
+                    if (!isPinkCandidate && _canFinishInitialItemCalibrationEarly &&
+                        _itemValueDiscoveryPending && _itemCalibration is { } calibration &&
+                        calibration.TryGetDominantValue(out int observedValue) &&
+                        observedValue != BotConstants.GameMagicValues.LootMouseOverValue &&
+                        calibration.ObservationCountFor(observedValue) >= 2)
+                    {
+                        LootProbeResult guard = CheckProbeCaptureOwnership(scanMode);
+                        ClearLootProbeProgress();
+                        if (guard != LootProbeResult.Miss)
+                            return FinishRegion(ProbeOutcomeToScanResult(guard), ProbeOutcomeName(guard));
+                        _itemCalibrationNeedsConfirmationPass = true;
+                        _log($"[Item Calibration] Repeated MouseOver reading after {probesUsed} probes; requesting a fresh scan for confirmation.");
+                        return FinishRegion(LootScanPassResult.Incomplete, "item-calibration-confirmation-pending");
                     }
 
                     if (addDiagonals)
@@ -5938,7 +5978,7 @@ namespace DriverScanTester.Services
             // cursor position on this item candidate. No click, no pickup — the value is only
             // accepted after several different items agree (see ItemMouseOverCalibration).
             if (candidateKind == LootCandidateKind.NormalAquamarine && itemAnchor.HasValue)
-                ObserveItemCalibrationCandidate(itemAnchor.Value);
+                ObserveItemCalibrationCandidate(itemAnchor.Value, scanMode);
 
             // Confirm lootability with the calibrated mouseover, not the separate
             // highlighted-type field, which need not describe the ground item under

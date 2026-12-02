@@ -72,6 +72,9 @@ namespace DriverScanTester.Services
         public int ScanCountFor(int value)
             => _scanCountsByValue.TryGetValue(value, out int count) ? count : 0;
 
+        internal bool CanConfirmWithScan(int value)
+            => !IsComplete && value != 0 && ScanCountFor(value) == RequiredScans - 1;
+
         /// <summary>
         /// Records the value observed in ONE loot scan. Call this at most once per scan.
         /// Returns true when THIS observation completed the required agreement.
