@@ -107,7 +107,8 @@ namespace DriverScanTester.Services
         /// <summary>Key 7 — the white (movement-speed) potion on the current client mapping.</summary>
         protected virtual void PressWhitePotion() => GameInput.PressKey(GameInput.VK_7, GameInput.SCAN_7);
 
-        internal async Task<WeightDumpResult> TryDumpSurplusAsync(CancellationToken token, bool reserveKeySix = false)
+        internal async Task<WeightDumpResult> TryDumpSurplusAsync(CancellationToken token, bool reserveKeySix = false,
+            Func<bool>? waypointStillCollecting = null)
         {
             token.ThrowIfCancellationRequested();
             if (!_memoryService.TryReserveWeightDumpInput())
@@ -123,7 +124,7 @@ namespace DriverScanTester.Services
             try
             {
                 _deferralReported = false;
-                return await DumpSurplusAsync(reserveKeySix, token);
+                return await DumpSurplusAsync(reserveKeySix, token, waypointStillCollecting);
             }
             finally
             {
@@ -131,7 +132,8 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task<WeightDumpResult> DumpSurplusAsync(bool reserveKeySix, CancellationToken token)
+        private async Task<WeightDumpResult> DumpSurplusAsync(bool reserveKeySix, CancellationToken token,
+            Func<bool>? waypointStillCollecting)
         {
             PotionCounts before = ReadPotionCounts();
 
@@ -148,9 +150,9 @@ namespace DriverScanTester.Services
             DateTime dumpDeadline = UtcNow.AddMilliseconds(BotConstants.Repot.LootPriorityWeightDumpMaxDurationMs);
 
             PotionCounts counts = before;
-            counts = await DumpBuffPotionsAsync(counts, dumpDeadline, reserveKeySix, token);
-            counts = await DumpSinglePotionTypeAsync(WeightDumpPotion.Mana, counts, dumpDeadline, token);
-            counts = await DumpSinglePotionTypeAsync(WeightDumpPotion.Hp, counts, dumpDeadline, token);
+            counts = await DumpBuffPotionsAsync(counts, dumpDeadline, reserveKeySix, token, waypointStillCollecting);
+            counts = await DumpSinglePotionTypeAsync(WeightDumpPotion.Mana, counts, dumpDeadline, token, waypointStillCollecting);
+            counts = await DumpSinglePotionTypeAsync(WeightDumpPotion.Hp, counts, dumpDeadline, token, waypointStillCollecting);
 
             int drunk = Math.Max(0, before.Hp - counts.Hp)
                       + Math.Max(0, before.Mana - counts.Mana)
@@ -164,7 +166,8 @@ namespace DriverScanTester.Services
 
         private enum BuffStack { Unknown, White, Red }
 
-        private async Task<PotionCounts> DumpBuffPotionsAsync(PotionCounts counts, DateTime dumpDeadline, bool reserveKeySix, CancellationToken token)
+        private async Task<PotionCounts> DumpBuffPotionsAsync(PotionCounts counts, DateTime dumpDeadline, bool reserveKeySix,
+            CancellationToken token, Func<bool>? waypointStillCollecting)
         {
             (Action Press, string Key)[] keys = reserveKeySix
                 ? [(PressWhitePotion, "7")]
@@ -180,7 +183,7 @@ namespace DriverScanTester.Services
                 bool pressed = false;
                 for (int i = 0; i < keys.Length && presses < maxPresses; i++)
                 {
-                    if (ShouldStopDump("buff", dumpDeadline, token))
+                    if (ShouldStopDump("buff", dumpDeadline, token, waypointStillCollecting))
                         return counts;
                     if (stalledPresses[i] >= maxStalledPresses)
                         continue;
@@ -237,14 +240,15 @@ namespace DriverScanTester.Services
         /// times and then abandoned.
         /// </summary>
         private async Task<PotionCounts> DumpSinglePotionTypeAsync(
-            WeightDumpPotion potion, PotionCounts counts, DateTime dumpDeadline, CancellationToken token)
+            WeightDumpPotion potion, PotionCounts counts, DateTime dumpDeadline, CancellationToken token,
+            Func<bool>? waypointStillCollecting)
         {
             int stalledPresses = 0;
             int presses = 0;
 
             while (IsAboveKeep(potion, counts))
             {
-                if (ShouldStopDump(PotionName(potion), dumpDeadline, token))
+                if (ShouldStopDump(PotionName(potion), dumpDeadline, token, waypointStillCollecting))
                     break;
 
                 if (presses >= BotConstants.Repot.LootPriorityWeightDumpMaxPressesPerType)
@@ -357,9 +361,10 @@ namespace DriverScanTester.Services
         /// drink sequence — the workflow owns death/city recovery and no further drink keys
         /// may be sent once it has to react.
         /// </summary>
-        private bool ShouldStopDump(string phase, DateTime dumpDeadline, CancellationToken token)
+        private bool ShouldStopDump(string phase, DateTime dumpDeadline, CancellationToken token,
+            Func<bool>? waypointStillCollecting)
         {
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || waypointStillCollecting?.Invoke() == false)
                 return true;
 
             var (hp, _) = _memoryService.GetHealManaValues();

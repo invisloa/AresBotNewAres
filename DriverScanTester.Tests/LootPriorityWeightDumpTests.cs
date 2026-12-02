@@ -75,6 +75,26 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task DumpStopsWhenTheActiveWaypointStopsCollecting()
+        {
+            var simulation = new SimulatedPotions
+            {
+                HpPotions = 20,
+                ManaPotions = 20,
+                WhitePotions = 3,
+                RedPotions = 3
+            };
+            var service = new RecordingWeightDumpService(simulation, _ => { });
+
+            await service.TryDumpSurplusAsync(CancellationToken.None,
+                waypointStillCollecting: () => service.Presses.Count == 0);
+
+            Assert.Single(service.Presses);
+            Assert.Equal(20, simulation.HpPotions);
+            Assert.Equal(20, simulation.ManaPotions);
+        }
+
+        [Fact]
         public async Task Dump_IsSkippedWhenAnyStackIsAlreadyAtItsKeepValue()
         {
             var simulation = new SimulatedPotions

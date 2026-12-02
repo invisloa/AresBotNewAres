@@ -43,7 +43,7 @@ namespace DriverScanTester.Services
         {
             playerClass = PlayerClass.Unknown;
             settings = null;
-            if (!_hasEnabledDotOpeningConfiguration || !ExpHuntLoopMode || !IsDotOpeningCombatMode(mode) ||
+            if (!_hasEnabledDotOpeningConfiguration || !IsDotOpeningCombatMode(mode) ||
                 !IsDotOpeningCombatMode(CurrentMode))
                 return false;
 
@@ -94,7 +94,7 @@ namespace DriverScanTester.Services
                 if (!TryGetDotSettings(mode, out PlayerClass playerClass, out DotOpeningSettings? settings))
                 {
                     if (_dotOpeningController.HasEncounter && playerClass == PlayerClass.Unknown && IsDotOpeningCombatMode(mode) &&
-                        IsDotOpeningCombatMode(CurrentMode) && ExpHuntLoopMode && _hasEnabledDotOpeningConfiguration)
+                        IsDotOpeningCombatMode(CurrentMode) && _hasEnabledDotOpeningConfiguration)
                     {
                         PauseDotSweepInput();
                         ReleaseSkillThree();

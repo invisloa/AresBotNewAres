@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace DriverScanTester.Models
 {
-    /// <summary>Per-class skill-4 opening duration for the EXP loop.</summary>
+    /// <summary>Per-class skill-4 opening duration for combat waypoints.</summary>
     public class DotOpeningSettings
     {
         public const int MinAttackDurationMs = 500;

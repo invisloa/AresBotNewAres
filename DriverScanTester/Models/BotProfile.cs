@@ -91,7 +91,7 @@ namespace DriverScanTester.Models
             PlayerClass.Knight or PlayerClass.Archer or PlayerClass.Mage or PlayerClass.Spear;
 
         /// <summary>
-        /// Optional class-specific DoT opening settings for the EXP loop. Missing classes
+        /// Optional class-specific DoT opening settings for combat waypoints. Missing classes
         /// (and old profiles without this dictionary) never use the feature. Reading a
         /// value never creates or mutates a dictionary entry.
         /// </summary>

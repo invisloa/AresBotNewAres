@@ -1066,7 +1066,7 @@ namespace DriverScanTester.Services
                     return false;
 
                 case TravelRouteRunResult.WaypointRepotRequested:
-                    if (!RedirectToRepotStep("waypoint special recovery requested Repot"))
+                    if (!RedirectToRepotStep("waypoint requested Repot"))
                         return false;
                     return false;
 
@@ -1608,8 +1608,6 @@ namespace DriverScanTester.Services
                 // mana regen (key 6). Travel, repot, city and recovery
                 // routes never pass it, regardless of their loop flag.
                 expHuntLoop: true,
-                // DoT opening is scoped to this EXP route execution only; the
-                // path runner copies the class settings before the run starts.
                 dotOpeningByClass: _profile.DotOpeningByClass,
                 autoBuffController: _autoBuffController,
                 lootPriority: _profile.LootPriority,
@@ -1746,68 +1744,11 @@ namespace DriverScanTester.Services
                     lastRepotCheckAt = repotCheckTime;
 
                     ApplyClassRepotSettings();
-                    RepotReason repotReason = _repotDetector.Diagnose(snapshot);
-
-                    // LOOT PRIORITY weight relief: the bag is full, but the potion stacks may
-                    // still hold a large surplus. Drinking white/red buff potions first, then
-                    // mana down to 4, then HP down to 4 frees weight and lets the hunt
-                    // continue instead of paying a town teleport + repot for a full bag.
-                    //
-                    // Only the pure WEIGHT trigger dumps potions: a low-potion trigger means
-                    // the bot is almost out of supplies and must repot immediately. When any
-                    // stack is already at its keep value the dump is skipped and the weight
-                    // repot runs exactly as before.
-                    if (repotReason == RepotReason.Weight && _profile.LootPriority)
+                    RepotReason? repotReason = await CheckWaypointRepotAsync(snapshot, WaypointCollectsLoot, expToken);
+                    if (repotReason == null)
                     {
-                        _weightDumpService ??= new LootPriorityWeightDumpService(_memoryService, _log, PausableDelayAsync);
-
-                        // The dump keeps HP/mana at 4. When the profile's potion repot limit is
-                        // at/above 4 the next repot check fires a low-potion repot right after
-                        // the dump, so drinking would only waste potions before the same town
-                        // teleport — keep the old behaviour for such profiles.
-                        if (!LootPriorityWeightDumpService.IsDumpUseful(_repotDetector.MinHpPotions, _repotDetector.MinManaPotions))
-                        {
-                            _log($"[ExpLoop] Weight repot: potion dump skipped — the profile potion limit (HP {_repotDetector.MinHpPotions}, mana {_repotDetector.MinManaPotions}) is at/above the dump keep values (HP {BotConstants.Repot.LootPriorityWeightDumpKeepHpPotions}, mana {BotConstants.Repot.LootPriorityWeightDumpKeepManaPotions}), so a repot would follow the dump immediately.");
-                        }
-                        else
-                        {
-                            bool reserveKeySix = _autoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.VK_6) == true &&
-                                _memoryService.GetPlayerClass() is PlayerClass.Mage or PlayerClass.Unknown;
-                            var dumpResult = await _weightDumpService.TryDumpSurplusAsync(token, reserveKeySix);
-                            if (dumpResult == WeightDumpResult.Deferred)
-                                continue;
-
-                            if (dumpResult == WeightDumpResult.Consumed)
-                            {
-                                // The client applies the weight of the drunk potions
-                                // asynchronously, so give the weight value a bounded moment to
-                                // settle before deciding whether the town teleport is still needed.
-                                var (weightAfterDump, maxWeightAfterDump) = _memoryService.GetWeight();
-                                DateTime weightSettleDeadline = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.WeightReliefTimeoutMs);
-                                while (_repotDetector.IsWeightLimitReached(weightAfterDump, maxWeightAfterDump)
-                                    && !token.IsCancellationRequested
-                                    && DateTime.UtcNow < weightSettleDeadline)
-                                {
-                                    await PausableDelayAsync(BotConstants.Delays.WeightReliefPollMs, token);
-                                    (weightAfterDump, maxWeightAfterDump) = _memoryService.GetWeight();
-                                }
-
-                                // The dump changed the potion stocks substantially, so every
-                                // decision after it uses a fresh snapshot (a fresh low-potion
-                                // trigger must still fire normally).
-                                snapshot = _memoryService.GetSnapshot();
-
-                                if (!_repotDetector.IsWeightRepotNeeded(snapshot))
-                                {
-                                    _log($"[ExpLoop] Weight limit relieved by drinking surplus potions (weight now {snapshot.CurrentWeight}/{snapshot.MaxWeight}) — continuing EXP instead of teleporting to the city.");
-                                    lastRepotCheckAt = ExpRepotUtcNow();
-                                    continue;
-                                }
-
-                                _log($"[ExpLoop] Weight still at the limit after the potion dump ({snapshot.CurrentWeight}/{snapshot.MaxWeight}) — proceeding with the repot.");
-                                repotReason = _repotDetector.Diagnose(snapshot);
-                            }
-                        }
+                        lastRepotCheckAt = ExpRepotUtcNow();
+                        continue;
                     }
 
                     if (repotReason != RepotReason.None)
@@ -1820,6 +1761,11 @@ namespace DriverScanTester.Services
                         break;
                     }
                 }
+
+                bool WaypointCollectsLoot() => ExpPathOverride == null
+                    ? _pathRunner.CurrentMovement is { } movement &&
+                        ChecksWaypointWeight(movement.CurrentMode, movement.IsAutomaticLootDisabled)
+                    : ChecksWaypointWeight(waypoints[0].Mode, _profile.DisableAllLoot || waypoints[0].DisableAllLoot);
             }
             catch (OperationCanceledException) when (expToken.IsCancellationRequested) { }
             finally
@@ -2440,8 +2386,7 @@ namespace DriverScanTester.Services
                 disableAllLoot: _profile.DisableAllLoot,
                 ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                 ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
-                lootPriority: _profile.LootPriority,
-                lootWeightLimitReached: _repotDetector.IsWeightLimitReached);
+                lootPriority: _profile.LootPriority);
             if (completed)
                 _log($"[Coordinator] {stageName}: path completed.");
             else
@@ -2457,11 +2402,82 @@ namespace DriverScanTester.Services
             return completed ? RouteRunResult.Completed : RouteRunResult.Incomplete;
         }
 
-        /// <summary>
-        /// Executes one Path flow step. FinalWaypoint steps complete through normal
-        /// non-loop path completion; ExpectedMapReached steps complete when the
-        /// configured destination map is stably detected, without requiring the final waypoint.
-        /// </summary>
+        internal static bool ChecksWaypointWeight(BotMode mode, bool lootDisabled)
+            => mode == BotMode.MoveAndAttackAndLoot && !lootDisabled;
+
+        internal async Task<bool> MonitorWaypointWeightAsync(MovementSystem movement, CancellationToken token)
+        {
+            bool WaypointCollectsLoot() => ChecksWaypointWeight(movement.CurrentMode, movement.IsAutomaticLootDisabled);
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (WaypointCollectsLoot())
+                {
+                    ApplyClassRepotSettings();
+                    GameSnapshot snapshot = _memoryService.GetSnapshot();
+                    if (!snapshot.IsInCity &&
+                        _repotDetector.IsWeightLimitReached(snapshot.CurrentWeight, snapshot.MaxWeight, checkWeight: true))
+                    {
+                        RepotReason? reason = await CheckWaypointRepotAsync(snapshot, WaypointCollectsLoot, token);
+                        if (reason is not null and not RepotReason.None && WaypointCollectsLoot())
+                            return true;
+                    }
+                }
+
+                await PausableDelayAsync(BotConstants.Delays.ExpLoopRepotCheckIntervalMs, token);
+            }
+        }
+
+        // Shared by active collecting waypoints in Path and ExpLoop. A null result
+        // keeps the route active while automatic buff input owns the potion keys.
+        private async Task<RepotReason?> CheckWaypointRepotAsync(
+            GameSnapshot snapshot, Func<bool> waypointCollectsLoot, CancellationToken token)
+        {
+            RepotReason reason = _repotDetector.Diagnose(snapshot, checkWeight: waypointCollectsLoot());
+            if (reason != RepotReason.Weight)
+                return reason;
+
+            if (!LootPriorityWeightDumpService.IsDumpUseful(_repotDetector.MinHpPotions, _repotDetector.MinManaPotions))
+            {
+                _log("[WeightDump] Profile potion minimum is at or above the dump reserve. Proceeding with Repot.");
+                return reason;
+            }
+
+            _weightDumpService ??= new LootPriorityWeightDumpService(_memoryService, _log, PausableDelayAsync);
+            bool reserveKeySix = _autoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.VK_6) == true &&
+                _memoryService.GetPlayerClass() is PlayerClass.Mage or PlayerClass.Unknown;
+            WeightDumpResult result = await _weightDumpService.TryDumpSurplusAsync(token, reserveKeySix, waypointCollectsLoot);
+            token.ThrowIfCancellationRequested();
+            if (result == WeightDumpResult.Deferred || !waypointCollectsLoot())
+                return null;
+            if (result != WeightDumpResult.Consumed)
+                return reason;
+
+            // Potion consumption and the carried-weight update can arrive separately.
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.WeightReliefTimeoutMs);
+            var (currentWeight, maxWeight) = _memoryService.GetWeight();
+            while (_repotDetector.IsWeightLimitReached(currentWeight, maxWeight, checkWeight: true) &&
+                waypointCollectsLoot() &&
+                DateTime.UtcNow < deadline)
+            {
+                await PausableDelayAsync(BotConstants.Delays.WeightReliefPollMs, token);
+                (currentWeight, maxWeight) = _memoryService.GetWeight();
+            }
+
+            if (!waypointCollectsLoot())
+                return null;
+
+            snapshot = _memoryService.GetSnapshot();
+            if (!_repotDetector.IsWeightLimitReached(snapshot.CurrentWeight, snapshot.MaxWeight, checkWeight: true))
+            {
+                _log($"[WeightDump] Weight limit relieved by drinking surplus potions ({snapshot.CurrentWeight}/{snapshot.MaxWeight}). Continuing route.");
+                return null;
+            }
+
+            _log($"[WeightDump] Weight still at the limit ({snapshot.CurrentWeight}/{snapshot.MaxWeight}). Proceeding with Repot.");
+            return _repotDetector.Diagnose(snapshot, checkWeight: true);
+        }
+
         private async Task<TravelRouteRunResult> RunTravelRouteAsync(
             BotFlowStep step,
             BotRouteStep route,
@@ -2512,7 +2528,6 @@ namespace DriverScanTester.Services
                 return TravelRouteRunResult.MissingSegment;
             }
 
-            ApplyClassRepotSettings();
             if (step.CompletionMode != TravelRouteCompletionMode.ExpectedMapReached)
             {
                 // FinalWaypoint: normal non-loop execution.
@@ -2521,9 +2536,10 @@ namespace DriverScanTester.Services
                     disableAllLoot: _profile.DisableAllLoot,
                     ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                     ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
+                    dotOpeningByClass: _profile.DotOpeningByClass,
                     autoBuffController: _autoBuffController,
                     lootPriority: _profile.LootPriority,
-                    lootWeightLimitReached: _repotDetector.IsWeightLimitReached);
+                    monitorWaypointWeight: MonitorWaypointWeightAsync);
                 if (token.IsCancellationRequested) return TravelRouteRunResult.Cancelled;
 
                 if (completed)
@@ -2596,9 +2612,10 @@ namespace DriverScanTester.Services
                 disableAllLoot: _profile.DisableAllLoot,
                 ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                 ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
+                dotOpeningByClass: _profile.DotOpeningByClass,
                 autoBuffController: _autoBuffController,
                 lootPriority: _profile.LootPriority,
-                lootWeightLimitReached: _repotDetector.IsWeightLimitReached);
+                monitorWaypointWeight: MonitorWaypointWeightAsync);
 
             int consecutiveDestReads = 0;
             bool destinationConfirmed = false;

@@ -111,15 +111,14 @@ namespace DriverScanTester.Services
         /// <param name="enableManaRegen">Profile switch for Mage mana regeneration;
         /// false for old profiles and all non-EXP routes.</param>
         /// <param name="dotOpeningByClass">Per-class DoT opening configuration of the active
-        /// profile. It is copied into the movement run only for the EXP loop; travel, repot,
-        /// city and recovery routes never receive it.</param>
+        /// profile. It applies to combat waypoints on Path and ExpLoop routes.</param>
         /// <param name="autoBuffController">Workflow state shared by normal profile routes, including travel and EXP.</param>
         /// <param name="lootPriority">Whether the profile prioritizes loot over combat.</param>
         /// <param name="shouldStopOnOtherPlayerMarker">Live setting for the route's optional player-marker response.</param>
         /// <param name="otherPlayerMarkerDetected">Host response to a confirmed other-player marker.</param>
         /// <param name="expectMapTransition">Stops the walk locally if movement becomes unresponsive
         /// so the caller can wait for a portal to finish loading.</param>
-        /// <param name="lootWeightLimitReached">Profile weight threshold for loot pickups on travel routes.</param>
+        /// <param name="monitorWaypointWeight">Monitors weight while the path is active and returns true for a repot.</param>
         /// <returns>True if the path completed normally (non-loop); false if cancelled.</returns>
         public async Task<bool> RunPathAsync(
             List<Waypoint> waypoints,
@@ -138,7 +137,7 @@ namespace DriverScanTester.Services
             Func<bool>? shouldStopOnOtherPlayerMarker = null,
             Action? otherPlayerMarkerDetected = null,
             bool expectMapTransition = false,
-            Func<int, int, bool>? lootWeightLimitReached = null)
+            Func<MovementSystem, CancellationToken, Task<bool>>? monitorWaypointWeight = null)
         {
             LastStopReason = PathRunStopReason.None;
             if (waypoints == null || waypoints.Count == 0)
@@ -156,11 +155,9 @@ namespace DriverScanTester.Services
             // Determine initial mode from first waypoint
             var initialMode = waypoints[0].Mode;
 
-            // DoT opening is EXP-only: copy the per-class settings for this route execution
-            // so later profile edits cannot mutate a run that is already in progress. Every
-            // non-EXP caller (travel, repot, operations, recovery) leaves this null.
+            // Copy the class settings so profile edits cannot mutate an active route.
             IReadOnlyDictionary<PlayerClass, DotOpeningSettings>? routeDotOpening = null;
-            if (expHuntLoop && dotOpeningByClass != null)
+            if (dotOpeningByClass != null)
             {
                 var copy = new Dictionary<PlayerClass, DotOpeningSettings>();
                 foreach (var entry in dotOpeningByClass)
@@ -230,6 +227,7 @@ namespace DriverScanTester.Services
             using var lootCts = CancellationTokenSource.CreateLinkedTokenSource(runToken);
             LootSystem? lootSystem = null;
             Task? lootTask = null;
+            Task<bool>? weightTask = null;
             try
             {
                 bool hasLootWaypoint = !disableAllLoot && waypoints.Any(w =>
@@ -241,7 +239,6 @@ namespace DriverScanTester.Services
                     var routeLoot = new LootSystem(_memoryService, _log, WCameraController)
                     {
                         LootPriorityMode = lootPriority && hasLootWaypoint,
-                        ProfileWeightLimitReached = lootWeightLimitReached,
                         AutomaticLootDisabled = movementSystem.IsAutomaticLootDisabled,
                         PinkLootOnlyMode = !movementSystem.IsAutomaticLootDisabled &&
                             initialMode == BotMode.MoveAndAttack,
@@ -358,6 +355,14 @@ namespace DriverScanTester.Services
                         return true;
                     }
 
+                    weightTask ??= monitorWaypointWeight?.Invoke(movementSystem, lootCts.Token);
+                    if (weightTask?.IsCompleted == true && await weightTask)
+                    {
+                        LastStopReason = PathRunStopReason.WaypointRepotRequested;
+                        _log("[PathRunner] Route stopped for waypoint weight repot.");
+                        return false;
+                    }
+
                     // Zone-block watchdog: when the player is in a zone the current waypoints
                     // forbid (e.g. teleported to the city while the route expects the
                     // wilderness), the movement system stops and would idle here forever.
@@ -407,6 +412,12 @@ namespace DriverScanTester.Services
                     movementSystem.Stop();
                     if (lootTask != null)
                         await lootTask;
+                    if (weightTask != null)
+                    {
+                        try { await weightTask; }
+                        catch (OperationCanceledException) when (lootCts.IsCancellationRequested) { }
+                        catch (Exception ex) { _log($"[PathRunner] Waypoint weight check failed: {ex.Message}"); }
+                    }
 
                     movementSystem?.SaveLocalMap();
                     movementSystem?.CancelMobGrouping("path runner stopped");

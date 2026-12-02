@@ -325,9 +325,8 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Route-scoped DoT opening configuration (per class). Assigned by
-        /// <see cref="PathRunnerService"/> only for the workflow ExpLoop step; travel,
-        /// repot, city and recovery routes always leave it null. Entries are independent
-        /// copies, never process-global state.
+        /// <see cref="PathRunnerService"/> for workflow Path and ExpLoop steps.
+        /// The active combat waypoint determines when the opening can run.
         /// </summary>
         public IReadOnlyDictionary<PlayerClass, DotOpeningSettings>? DotOpeningByClass
         {
@@ -1723,7 +1722,7 @@ namespace DriverScanTester.Services
         private int _attackRetryTargetId;
         private bool _attackSuppressedForCurrentWaypoint = false;
 
-        // ── DoT opening attack (skill 4 → skill 3, Sorcerer/Archer, EXP loop only) ──
+        // ── DoT opening attack (skill 4 → skill 3, Sorcerer/Archer) ──
         // Configuration is route-scoped (assigned by PathRunnerService) and the live class
         // is resolved from GameMemoryService during the hold. The controller only
         // holds sequence state; all input and safety checks stay in this movement loop.

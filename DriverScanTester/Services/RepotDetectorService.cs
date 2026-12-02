@@ -95,9 +95,9 @@ namespace DriverScanTester.Services
         /// Weight-only variant for re-reading the weight after a potion dump.
         /// An unreadable max weight (≤ 0) never triggers the ratio check.
         /// </summary>
-        public bool IsWeightLimitReached(int currentWeight, int maxWeight)
+        public bool IsWeightLimitReached(int currentWeight, int maxWeight, bool? checkWeight = null)
         {
-            if (!WeightRepotEnabled)
+            if (!(checkWeight ?? WeightRepotEnabled))
                 return false;
 
             // An exact weight limit for the current class takes precedence over the
@@ -125,7 +125,7 @@ namespace DriverScanTester.Services
         /// repot checks always used) and logs it. <see cref="RepotReason.None"/> means no
         /// repot is needed.
         /// </summary>
-        public RepotReason Diagnose(GameSnapshot snapshot)
+        public RepotReason Diagnose(GameSnapshot snapshot, bool? checkWeight = null)
         {
             if (snapshot.HpPotions <= MinHpPotions)
             {
@@ -142,7 +142,7 @@ namespace DriverScanTester.Services
             // The weight check only applies with loot priority enabled (the profile's
             // "Loot Priority" flag). Without loot priority the bot keeps exp'ing as the
             // profile states and a full bag never forces a repot.
-            if (IsWeightRepotNeeded(snapshot))
+            if (IsWeightLimitReached(snapshot.CurrentWeight, snapshot.MaxWeight, checkWeight))
             {
                 if (MaxWeightValue > 0)
                 {

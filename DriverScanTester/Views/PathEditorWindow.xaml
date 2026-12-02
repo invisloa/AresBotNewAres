@@ -654,7 +654,7 @@
                                 </Grid>
                             </GroupBox>
 
-                            <!-- ─────────── DOT OPENING ATTACK (EXP LOOP) ─────────── -->
+                            <!-- ─────────── DOT OPENING ATTACK ─────────── -->
                             <GroupBox Header="Multi-Target DoT" Margin="0,0,0,10" BorderBrush="#FF99CCFF" BorderThickness="1" Padding="4">
                                 <StackPanel Margin="3">
                                     <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
@@ -684,7 +684,7 @@
                                                  ToolTip="How long to hold skill 4 after the first observed mana drop (500 to 3000 ms)."/>
 
                                         <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" TextWrapping="Wrap" Foreground="Gray" Margin="2,4,2,0"
-                                                   Text="Enabled only during the profile's EXP loop on MoveAndAttack / MoveAndAttackAndLoot waypoints. Knight, Spearman and unknown classes keep skill 3 only. Values here are stored per class even when the checkbox is off."/>
+                                                   Text="Applies to MoveAndAttack and MoveAndAttackAndLoot waypoints in Path and ExpLoop. Settings are saved per class."/>
                                     </Grid>
                                 </StackPanel>
                             </GroupBox>

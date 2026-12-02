@@ -466,7 +466,7 @@ namespace DriverScanTester.ViewModels
             set { SetRepotValue(p => p.WhiteBuyTarget = value, s => s.WhiteBuyTarget = value); OnPropertyChanged(); }
         }
 
-        // ──────────────────── DoT opening attack (EXP loop) ────────────────────
+        // ──────────────────── DoT opening attack ────────────────────
 
         /// <summary>
         /// Only the classes that support the DoT opening are selectable here. This is a

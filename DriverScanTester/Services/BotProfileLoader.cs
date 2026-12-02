@@ -318,7 +318,7 @@ namespace DriverScanTester.Services
                 }
             }
 
-            // --- DoT opening attack (EXP loop, Sorcerer/Archer only) ---
+            // --- DoT opening attack (Sorcerer/Archer) ---
             if (profile.DotOpeningByClass != null)
             {
                 foreach (var entry in profile.DotOpeningByClass)

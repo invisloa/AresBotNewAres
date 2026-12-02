@@ -20,7 +20,7 @@ namespace DriverScanTester.Tests
         private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
         private const int MonsterA = 700;
         private const int MonsterB = 701;
-        private const short ExpectedDotCameraDistance = 17010;
+        private const short ExpectedDotCameraDistance = 17030;
 
         // ─────────────────────────── profile model / persistence ───────────────────────────
 
@@ -737,9 +737,11 @@ namespace DriverScanTester.Tests
         [InlineData(PlayerClass.Knight, true, true, BotMode.MoveAndAttack, false, true)]
         [InlineData(PlayerClass.Spear, true, true, BotMode.MoveAndAttack, false, true)]
         [InlineData(PlayerClass.Unknown, true, true, BotMode.MoveAndAttack, false, true)]
-        [InlineData(PlayerClass.Mage, true, false, BotMode.MoveAndAttack, false, true)]
+        [InlineData(PlayerClass.Mage, true, false, BotMode.MoveAndAttack, true, false)]
+        [InlineData(PlayerClass.Archer, true, false, BotMode.MoveAndAttackAndLoot, true, false)]
+        [InlineData(PlayerClass.Archer, true, false, BotMode.OnlyMove, false, false)]
         [InlineData(PlayerClass.Mage, true, true, BotMode.OnlyMove, false, false)]
-        public async Task OnlyConfiguredExpCombatClassesRunTheSweep(PlayerClass playerClass, bool enabled,
+        public async Task ConfiguredCombatClassesRunTheSweepOnPathAndExpWaypoints(PlayerClass playerClass, bool enabled,
             bool exp, BotMode mode, bool useDot, bool useNormal)
         {
             var client = new FakeClient { Class = playerClass };

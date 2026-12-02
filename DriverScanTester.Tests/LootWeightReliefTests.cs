@@ -34,11 +34,10 @@ namespace DriverScanTester.Tests
         [InlineData(0, 0, false)]
         [InlineData(50, 0, false)]
         [InlineData(50, -1, false)]
-        public void NeedsWeightRelief_WhenBagLacksCapacityForLoot(
+        public void NeedsWeightReliefForScroll_WhenBagLacksCapacity(
             int currentWeight, int maxWeight, bool expected)
         {
-            Assert.Equal(expected, LootSystem.NeedsWeightRelief(currentWeight, maxWeight, LootSystem.LootCandidateKind.SodSopPink));
-            Assert.Equal(expected, LootSystem.NeedsWeightRelief(currentWeight, maxWeight, LootSystem.LootCandidateKind.NormalAquamarine));
+            Assert.Equal(expected, LootSystem.NeedsWeightReliefForScroll(currentWeight, maxWeight));
         }
 
         [Theory]
@@ -46,21 +45,23 @@ namespace DriverScanTester.Tests
         [InlineData(1823, 0, true, true)]
         [InlineData(1918, 0, true, true)]
         [InlineData(1918, 0, false, false)]
-        [InlineData(1960, 0, false, true)]
+        [InlineData(1960, 0, false, false)]
         [InlineData(1770, 1771, true, false)]
         [InlineData(1771, 1771, true, true)]
-        public void NormalLootOnTravelUsesProfileWeightLimit(int currentWeight, int exactLimit,
-            bool lootPriority, bool expected)
+        public void CollectingWaypointUsesClassWeightLimit(int currentWeight, int exactLimit,
+            bool collectLoot, bool expected)
         {
             var detector = new RepotDetectorService(_ => { })
             {
                 MaxWeightRatio = 0.93f,
                 MaxWeightValue = exactLimit,
-                WeightRepotEnabled = lootPriority
+                WeightRepotEnabled = false
             };
 
-            Assert.Equal(expected, LootSystem.NeedsWeightRelief(currentWeight, 1960,
-                LootSystem.LootCandidateKind.NormalAquamarine, detector.IsWeightLimitReached));
+            BotMode mode = collectLoot ? BotMode.MoveAndAttackAndLoot : BotMode.OnlyMove;
+            bool checkWeight = BotWorkflowCoordinator.ChecksWaypointWeight(mode, lootDisabled: false);
+            Assert.Equal(expected, detector.IsWeightLimitReached(currentWeight, 1960, checkWeight));
+            Assert.False(BotWorkflowCoordinator.ChecksWaypointWeight(mode, lootDisabled: true));
         }
 
         // WeightReliefPotion: None = 0, Hp = 1, Mana = 2.

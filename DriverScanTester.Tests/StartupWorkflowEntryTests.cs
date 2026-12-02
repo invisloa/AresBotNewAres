@@ -561,13 +561,54 @@ namespace DriverScanTester.Tests
         // ─────────────────────── route entry gates / resumption ───────────────────────
 
         [Theory]
+        [InlineData(BotMode.MoveAndAttackAndLoot, false, true)]
+        [InlineData(BotMode.OnlyMove, false, false)]
+        [InlineData(BotMode.MoveAndAttackAndLoot, true, false)]
+        public async Task TravelUsesExpPotionDumpOnlyForAnActiveCollectingWaypoint(
+            BotMode mode, bool disableLoot, bool expectDump)
+        {
+            var profile = new BotProfile { MaxWeightRatio = 0.93f, MinHpPotions = 2, MinManaPotions = 2 };
+            var memory = new FakeMemory
+            {
+                Map = 36, Weight = 1872, MaxWeight = 1960,
+                HpPotions = 6, ManaPotions = 5, RedPotions = 3, WhitePotions = 3
+            };
+            var rig = CreateRig(profile, memory);
+            var movement = new MovementSystem(rig.MemoryService, rig.Log.Add, 67, 205, initialMode: mode)
+            {
+                DisableAllLootOverride = disableLoot
+            };
+            var dump = new LootPriorityWeightDumpTests.RecordingWeightDumpService(
+                rig.MemoryService, rig.Log.Add, () => DateTime.UtcNow, (_, _) => Task.CompletedTask, key =>
+                {
+                    switch (key)
+                    {
+                        case "Red": memory.RedPotions--; break;
+                        case "White": memory.WhitePotions--; break;
+                        case "Mana": memory.ManaPotions--; break;
+                        case "Hp": memory.HpPotions--; break;
+                    }
+                    memory.Weight -= 15;
+                });
+            typeof(BotWorkflowCoordinator).GetField("_weightDumpService", PrivateInstance)!.SetValue(rig.Coordinator, dump);
+            using var stop = new CancellationTokenSource();
+            var monitor = rig.Coordinator.MonitorWaypointWeightAsync(movement, stop.Token);
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => monitor);
+
+            Assert.Equal(expectDump ? new[] { "Red", "White", "Red", "White", "Mana", "Hp", "Hp" }
+                : Array.Empty<string>(), dump.Presses);
+            Assert.Equal(expectDump ? 1767 : 1872, memory.Weight);
+        }
+
+        [Theory]
         [InlineData("mana")]
         [InlineData("death")]
         [InlineData("stop")]
         [InlineData("map")]
         public async Task DeferredWeightDumpKeepsExpRunningAndTheNextRepotCheckRetries(string ending)
         {
-            string pathFile = CreateCsvPathFile();
+            string pathFile = CreateCsvPathFile(collectLoot: true);
             using var workflow = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             using var death = new CancellationTokenSource();
             try
@@ -1299,19 +1340,20 @@ namespace DriverScanTester.Tests
         /// Creates a 6-point hunting path in the test SavedPaths so the initial route resync
         /// can pick a waypoint in the MIDDLE of the route for a player at (100,100).
         /// </summary>
-        private static string CreateCsvPathFile()
+        private static string CreateCsvPathFile(bool collectLoot = false)
         {
             Directory.CreateDirectory(SaveDirectory);
             string fileName = $"StartupEntryRoute_{Guid.NewGuid():N}.json";
-            File.WriteAllText(
-                Path.Combine(SaveDirectory, fileName),
-                "{\"Name\":\"startup-entry-route\",\"LoopRoute\":true,\"Points\":[" +
+            string route = "{\"Name\":\"startup-entry-route\",\"LoopRoute\":true,\"Points\":[" +
                 "{\"X\":40,\"Y\":40,\"Precision\":2,\"Mode\":0}," +
                 "{\"X\":60,\"Y\":60,\"Precision\":2,\"Mode\":0}," +
                 "{\"X\":80,\"Y\":80,\"Precision\":2,\"Mode\":0}," +
                 "{\"X\":100,\"Y\":100,\"Precision\":2,\"Mode\":0}," +
                 "{\"X\":120,\"Y\":120,\"Precision\":2,\"Mode\":0}," +
-                "{\"X\":140,\"Y\":140,\"Precision\":2,\"Mode\":0}]}");
+                "{\"X\":140,\"Y\":140,\"Precision\":2,\"Mode\":0}]}";
+            if (collectLoot)
+                route = route.Replace("\"Mode\":0", "\"Mode\":2");
+            File.WriteAllText(Path.Combine(SaveDirectory, fileName), route);
             return fileName;
         }
 
