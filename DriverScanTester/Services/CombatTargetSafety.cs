@@ -109,6 +109,7 @@ namespace DriverScanTester.Services
 
         private CombatPlayerPresence _last = new(
             CombatPlayerPresenceStatus.NotScanned, null, DateTime.MinValue, "not scanned yet");
+        private PlayerMarkerCandidates _lastMarkers;
         private CombatPlayerPresenceStatus _loggedStatus = CombatPlayerPresenceStatus.NotScanned;
         private string _loggedIgnoredFaction = string.Empty;
 
@@ -131,9 +132,11 @@ namespace DriverScanTester.Services
             lock (_gate)
             {
                 DateTime now = _now();
+                // The active waypoint can change while the previous frame is still fresh.
                 if (!forceCapture &&
                     _last.HasAnswer &&
-                    (now - _last.CapturedAtUtc).TotalMilliseconds < _scanIntervalMs)
+                    (now - _last.CapturedAtUtc).TotalMilliseconds < _scanIntervalMs &&
+                    _lastMarkers.FirstNotIgnored(_shouldIgnoreOtherPlayer) == _last.Candidate)
                 {
                     return _last;
                 }
@@ -161,15 +164,14 @@ namespace DriverScanTester.Services
                 PointF anchor = PlayerMarkerPixelDetector.GetCombatLocalCharacterAnchor(frame.Width, frame.Height);
                 float radius = PlayerMarkerPixelDetector.GetCombatLocalCharacterExclusionRadius(frame.Height);
 
-                bool found = _detector.TryFindOtherPlayerMarker(
+                _lastMarkers = _detector.FindOtherPlayerMarkers(
                     frame,
                     Rectangle.Empty,
                     anchor,
                     radius,
-                    allowClassEmblems: true,
-                    out PlayerMarkerCandidate candidate);
+                    allowClassEmblems: true);
 
-                if (!found)
+                if (_lastMarkers.First is not { } first)
                 {
                     _loggedIgnoredFaction = string.Empty;
                     return new CombatPlayerPresence(
@@ -177,25 +179,25 @@ namespace DriverScanTester.Services
                         "no other-player faction marker on screen");
                 }
 
-                if (_shouldIgnoreOtherPlayer(candidate))
+                if (_lastMarkers.FirstNotIgnored(_shouldIgnoreOtherPlayer) is not { } candidate)
                 {
                     // The ignore option for this faction is enabled: report the marker as
                     // absent so the target validation keeps authorizing attacks and no
                     // diagnostic screenshot is written for a player the bot must ignore.
                     // The transition is logged here (once per faction) because LogTransition
                     // only knows the status, not the ignored faction.
-                    if (!string.Equals(_loggedIgnoredFaction, candidate.Faction, StringComparison.Ordinal))
+                    if (!string.Equals(_loggedIgnoredFaction, first.Faction, StringComparison.Ordinal))
                     {
-                        _loggedIgnoredFaction = candidate.Faction;
-                        _log($"[PlayerDetection] IgnoredOtherPlayerDetected Faction={candidate.Faction} " +
-                             $"Bounds={candidate.Bounds} — the other-player ignore option for this " +
+                        _loggedIgnoredFaction = first.Faction;
+                        _log($"[PlayerDetection] IgnoredOtherPlayerDetected Faction={first.Faction} " +
+                             $"Bounds={first.Bounds} — the other-player ignore option for this " +
                              "faction is enabled, so the bot keeps working.");
                     }
 
                     _loggedStatus = CombatPlayerPresenceStatus.NoOtherPlayer;
                     return new CombatPlayerPresence(
                         CombatPlayerPresenceStatus.NoOtherPlayer, null, now,
-                        $"{candidate.Faction} faction marker ignored by the other-player ignore option");
+                        $"{first.Faction} faction marker ignored by the other-player ignore option");
                 }
 
                 _loggedIgnoredFaction = string.Empty;

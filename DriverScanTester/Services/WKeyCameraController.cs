@@ -112,9 +112,11 @@ namespace DriverScanTester.Services
         /// <summary>
         /// The first owner applies and verifies the movement lock and then presses W.
         /// Later owners share the already verified movement view and the existing
-        /// physical W-down. Repeated acquisition by the same owner is idempotent.
+        /// physical W-down. Pass <paramref name="requireExclusive"/> to wait for a
+        /// fresh physical W-down. Repeated acquisition by the same owner is idempotent.
         /// </summary>
-        public bool TryAcquireW(WKeyCameraOwner owner, bool authorizedDuringLootBarrier = false)
+        public bool TryAcquireW(
+            WKeyCameraOwner owner, bool authorizedDuringLootBarrier = false, bool requireExclusive = false)
         {
             lock (_gate)
             {
@@ -137,6 +139,9 @@ namespace DriverScanTester.Services
 
                 if (_wOwners.Contains(owner))
                     return true;
+
+                if (requireExclusive && _wOwners.Count != 0)
+                    return false;
 
                 if (_externalCameraOwners.Count != 0)
                 {

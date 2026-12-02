@@ -293,24 +293,6 @@ namespace DriverScanTester.Services
         /// <summary>Reads the live UI setting for stopping on a confirmed other-player marker.</summary>
         public Func<bool>? ShouldStopOnOtherPlayerDetected { get; set; }
 
-        /// <summary>
-        /// Live other-player ignore policy used by the EXP-loop loot system. The running route
-        /// wins (path-level flag + profile-level override + global option); between routes the
-        /// profile and the global options still apply, so a profile-level ignore never depends
-        /// on whether a route is currently moving.
-        /// </summary>
-        internal bool ShouldIgnoreDetectedPlayerMarker(PlayerMarkerCandidate candidate)
-        {
-            MovementSystem? movement = _pathRunner.CurrentMovement;
-            if (movement != null)
-                return movement.ShouldIgnoreOtherPlayerMarker(candidate);
-
-            return OtherPlayerIgnoreSettings.ShouldIgnore(
-                candidate.Faction,
-                OtherPlayerIgnoreSettings.IgnoreAlliancePlayers || _profile.IgnoreAlliancePlayers,
-                OtherPlayerIgnoreSettings.IgnoreEmpirePlayers || _profile.IgnoreEmpirePlayers);
-        }
-
         /// <summary>Whether the coordinator is running.</summary>
         public bool IsRunning => _isRunning;
 
@@ -1465,6 +1447,7 @@ namespace DriverScanTester.Services
             }
 
             PlayerStateSnapshot beforeOperation = _positionSync.CaptureCurrentState();
+            long transitionBeforeOperation = _positionSync.TransitionId;
 
             if (!await RunOperationWithRetryAsync(step.OperationName, token))
             {
@@ -1501,7 +1484,8 @@ namespace DriverScanTester.Services
             bool transitionWasMarked = _positionSync.HasPendingTransition;
             if (operationChangedMap || transitionWasMarked)
             {
-                if (operationChangedMap && !transitionWasMarked)
+                if (operationChangedMap && !transitionWasMarked &&
+                    !_positionSync.HasValidatedTransitionSince(transitionBeforeOperation, afterOperation.Map))
                 {
                     _positionSync.BeginTransition(
                         $"Operation '{step.OperationName}' map change",
@@ -1627,158 +1611,23 @@ namespace DriverScanTester.Services
                 // DoT opening is scoped to this EXP route execution only; the
                 // path runner copies the class settings before the run starts.
                 dotOpeningByClass: _profile.DotOpeningByClass,
-                autoBuffController: _autoBuffController);
-
-            // The EXP route is a hunting route: run the loot system in parallel so drops
-            // are collected while walking and after kills. MoveAndAttackAndLoot routes use
-            // the normal white-pixel loot cycle; MoveAndAttack routes use the SOD/SOP
-            // pink-only post-kill scan (single big region, repeated until no pink left).
-            // A profile-level or path-level Disable All Loot policy suppresses every
-            // automatic loot operation while keeping the component available for the
-            // existing player-marker safety callbacks.
-            LootSystem? lootSystem = null;
-            Task? lootTask = null;
-            bool hasAttackLootRoute = waypoints.Any(w => w.Mode == BotMode.MoveAndAttackAndLoot);
-            bool hasAttackOnlyRoute = waypoints.Any(w => w.Mode == BotMode.MoveAndAttack);
-            bool pathDisablesAllLoot = waypoints.TrueForAll(w => w.DisableAllLoot);
-            bool disableAllLoot = _profile.DisableAllLoot || pathDisablesAllLoot;
-            if (hasAttackLootRoute || hasAttackOnlyRoute)
-            {
-                lootSystem = new LootSystem(_memoryService, _log, _pathRunner.WCameraController)
+                autoBuffController: _autoBuffController,
+                lootPriority: _profile.LootPriority,
+                shouldStopOnOtherPlayerMarker: () => ShouldStopOnOtherPlayerDetected?.Invoke() ?? true,
+                otherPlayerMarkerDetected: () =>
                 {
-                    LootPriorityMode = _profile.LootPriority && !disableAllLoot,
-                    PinkLootOnlyMode = !hasAttackLootRoute && hasAttackOnlyRoute,
-                    AutomaticLootDisabled = disableAllLoot,
-                    ShouldStopOnOtherPlayerMarker = () => ShouldStopOnOtherPlayerDetected?.Invoke() ?? true,
-                    ShouldIgnoreOtherPlayerMarker = ShouldIgnoreDetectedPlayerMarker,
-                    // Live movement-mode gate: OnlyMove is pure navigation and must never
-                    // start, continue or confirm an other-player marker scan.
-                    IsPlayerDetectionEnabled = () =>
-                        _pathRunner.CurrentMovement?.IsOtherPlayerDetectionEnabled ?? true,
-                    OtherPlayerMarkerDetected = () =>
+                    if (_pathRunner.CurrentMovement?.IsOtherPlayerDetectionEnabled == false)
                     {
-                        // A detection obtained in a previous combat waypoint may arrive after
-                        // the route switched to OnlyMove. It must not interrupt the EXP loop.
-                        if (_pathRunner.CurrentMovement?.IsOtherPlayerDetectionEnabled == false)
-                        {
-                            _log("[PlayerPixels] Delayed other-player result ignored — the active " +
-                                 "movement mode is OnlyMove (player detection disabled).");
-                            return;
-                        }
-
-                        if (Interlocked.Exchange(ref otherPlayerMarkerDetected, 1) == 0)
-                        {
-                            _log("[ExpLoop] Other player pixels detected — interrupting EXP and returning to the city.");
-                            expCts.Cancel();
-                        }
+                        _log("[PlayerPixels] Delayed other-player result ignored for the OnlyMove waypoint.");
+                        return;
                     }
-                };
 
-                // Give the movement system a reference to the loot system so it can hold
-                // waypoint advancement until a full loot scan pass finishes after a kill.
-                if (_pathRunner.CurrentMovement != null)
-                {
-                    _pathRunner.CurrentMovement.LootSystemRef = lootSystem;
-                    _pathRunner.CurrentMovement.LootPriorityMode = _profile.LootPriority;
-                }
-
-                if (disableAllLoot)
-                {
-                    _log("[ExpLoop] Automatic loot disabled by profile/path policy — no loot scans, camera changes, screenshots or collection. Movement and combat continue; player safety detection stays active.");
-                }
-                else
-                {
-                    lootTask = Task.Run(async () =>
+                    if (Interlocked.Exchange(ref otherPlayerMarkerDetected, 1) == 0)
                     {
-                        try
-                        {
-                            while (!expToken.IsCancellationRequested && lootSystem != null)
-                            {
-                                if (_pathRunner.CurrentMovement?.IsAutoBuffCastActive == true)
-                                {
-                                    await PausableDelayAsync(BotConstants.Delays.LootUpdateMs, expToken);
-                                    continue;
-                                }
-
-                                // Profile/path policy is authoritative for this tick. It is
-                                // re-evaluated so a mixed path can suspend loot on a disabled
-                                // waypoint and resume normally on an enabled one.
-                                bool automaticLootDisabled =
-                                    _profile.DisableAllLoot ||
-                                    _pathRunner.CurrentMovement?.IsAutomaticLootDisabled == true;
-                                lootSystem.AutomaticLootDisabled = automaticLootDisabled;
-                                if (automaticLootDisabled)
-                                {
-                                    lootSystem.PinkLootOnlyMode = false;
-                                    lootSystem.MoveAndAttackAndLootMode = false;
-                                    lootSystem.PlayerMarkerScanEnabled = false;
-                                    await PausableDelayAsync(BotConstants.Delays.LootUpdateMs, expToken);
-                                    continue;
-                                }
-
-                                // OnlyMove is mandatory above all movement-option actions:
-                                // never try to loot (or attack) while the current waypoint
-                                // is OnlyMove. Heal stays always on (separate task).
-                                if (_pathRunner.CurrentMovement?.IsMoveOnlyActive == true)
-                                {
-                                    lootSystem.PinkLootOnlyMode = false;
-                                    lootSystem.MoveAndAttackAndLootMode = false;
-                                    lootSystem.PlayerMarkerScanEnabled = false;
-                                    await PausableDelayAsync(BotConstants.Delays.LootUpdateMs, expToken);
-                                    continue;
-                                }
-                                if (_pathRunner.CurrentMovement?.IsRecoveryInputOwnershipActive == true)
-                                {
-                                    // Recovery (reverse diagonal, waypoint special recovery,
-                                    // map-transition hold) owns movement and camera exclusively:
-                                    // no new scan may start, and the MovementSystem has already
-                                    // quiesced any in-flight scan when it took ownership.
-                                    lootSystem.PinkLootOnlyMode = false;
-                                    lootSystem.MoveAndAttackAndLootMode = false;
-                                    lootSystem.PlayerMarkerScanEnabled = false;
-                                    await PausableDelayAsync(BotConstants.Delays.LootUpdateMs, expToken);
-                                    continue;
-                                }
-                                if (_pathRunner.CurrentMovement?.IsWaypointSpecialRecoveryActive == true)
-                                {
-                                    lootSystem.PinkLootOnlyMode = false;
-                                    lootSystem.MoveAndAttackAndLootMode = false;
-                                    lootSystem.PlayerMarkerScanEnabled = false;
-                                    await PausableDelayAsync(BotConstants.Delays.LootUpdateMs, expToken);
-                                    continue;
-                                }
-
-                                // Track the current waypoint mode: MoveAndAttack waypoints use
-                                // the SOD/SOP pink-only scan; MoveAndAttackAndLoot is
-                                // request-driven (passive moving pre-scan + post-kill scans).
-                                BotMode? currentMode = _pathRunner.CurrentMovement?.CurrentMode;
-                                lootSystem.PinkLootOnlyMode = currentMode == BotMode.MoveAndAttack;
-                                lootSystem.MoveAndAttackAndLootMode =
-                                    currentMode == BotMode.MoveAndAttackAndLoot;
-                                lootSystem.PlayerMarkerScanEnabled =
-                                    currentMode == BotMode.MoveAndAttack || currentMode == BotMode.MoveAndAttackAndLoot;
-
-                                await lootSystem.Update(expToken);
-                                await PausableDelayAsync(BotConstants.Delays.LootUpdateMs, expToken);
-                            }
-                        }
-                        catch (OperationCanceledException) { }
-                        catch (Exception ex)
-                        {
-                            _log($"[ExpLoop] Loot system error: {ex.Message}");
-                        }
-                        finally
-                        {
-                            lootSystem?.Stop();
-                        }
-                    }, expToken);
-                    _log(hasAttackLootRoute
-                        ? "[ExpLoop] Loot system started (MoveAndAttackAndLoot route — post-kill shared scan with SOD/SOP priority after the close-mob check)."
-                        : "[ExpLoop] Loot system started (MoveAndAttack route — SOD/SOP pink-pixel scan only, big region, after each kill).");
-                    if (_profile.LootPriority)
-                        _log("[ExpLoop] LOOT PRIORITY MODE ON — looting outranks combat; attack and waypoint movement are suspended while loot is being scanned/collected.");
-                }
-            }
+                        _log("[ExpLoop] Other player pixels detected. Interrupting EXP and returning to the city.");
+                        expCts.Cancel();
+                    }
+                });
 
             bool repotNeeded = false;
             bool cityDetected = false;
@@ -1832,7 +1681,7 @@ namespace DriverScanTester.Services
                         break;
                     }
 
-                    if (pathTask.IsCompleted || lootTask?.IsCompleted == true)
+                    if (pathTask.IsCompleted)
                         break;
 
                     await (ExpPollDelayOverride?.Invoke(expToken) ?? PausableDelayAsync(500, expToken));
@@ -1867,7 +1716,7 @@ namespace DriverScanTester.Services
                         break;
                     }
 
-                    if (pathTask.IsCompleted || lootTask?.IsCompleted == true)
+                    if (pathTask.IsCompleted)
                         break;
 
                     var snapshot = _memoryService.GetSnapshot();
@@ -1975,19 +1824,16 @@ namespace DriverScanTester.Services
             catch (OperationCanceledException) when (expToken.IsCancellationRequested) { }
             finally
             {
-                // Both workers must finish before the workflow changes phase or recovery
-                // releases the client attachment, including when either worker faults.
+                // PathRunner joins movement and loot before the workflow changes phase
+                // or recovery releases the client attachment.
                 try
                 {
                     expCts.Cancel();
-                    await Task.WhenAll(pathTask, lootTask ?? Task.CompletedTask);
+                    await pathTask;
                 }
                 catch (OperationCanceledException) when (expToken.IsCancellationRequested) { }
                 finally
                 {
-                    if (lootTask == null)
-                        lootSystem?.Stop();
-
                     _pathRunner.CurrentMovement?.ReleaseCombatKeys();
                     _pathRunner.Stop();
                     _log("[ExpLoop] Exp hunting loop ended.");
@@ -2593,7 +2439,8 @@ namespace DriverScanTester.Services
                 waypoints, loop: false, token,
                 disableAllLoot: _profile.DisableAllLoot,
                 ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
-                ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers);
+                ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
+                lootPriority: _profile.LootPriority);
             if (completed)
                 _log($"[Coordinator] {stageName}: path completed.");
             else
@@ -2672,7 +2519,8 @@ namespace DriverScanTester.Services
                     disableAllLoot: _profile.DisableAllLoot,
                     ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                     ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
-                    autoBuffController: _autoBuffController);
+                    autoBuffController: _autoBuffController,
+                    lootPriority: _profile.LootPriority);
                 if (token.IsCancellationRequested) return TravelRouteRunResult.Cancelled;
 
                 if (completed)
@@ -2738,63 +2586,78 @@ namespace DriverScanTester.Services
             // baseline for the destination position; it is refreshed while walking so
             // it reflects the player's position just before the portal is crossed.
             PlayerStateSnapshot? lastSourceState = _positionSync.CaptureCurrentState();
+            long transitionBeforePath = _positionSync.TransitionId;
 
             var pathTask = _pathRunner.RunPathAsync(
                 waypoints, loop: false, routeToken,
                 disableAllLoot: _profile.DisableAllLoot,
                 ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                 ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
-                autoBuffController: _autoBuffController);
+                autoBuffController: _autoBuffController,
+                lootPriority: _profile.LootPriority);
 
             int consecutiveDestReads = 0;
             bool destinationConfirmed = false;
 
-            while (!routeToken.IsCancellationRequested && !destinationConfirmed)
+            try
             {
-                if (pathTask.IsCompleted)
-                    break; // path finished before the map changed — handled by the grace period below
-
-                await PausableDelayAsync(BotConstants.Delays.MapTransitionPollMs, routeToken);
-
-                PlayerStateSnapshot state = _memoryService.GetPlayerStateSnapshot();
-                int map = state.Map;
-                if (!state.MapReadSucceeded || map == 0)
-                    continue; // ignore unreadable map reads
-
-                if (map == sourceMap)
-                    lastSourceState = state;
-
-                if (map == expectedMap)
+                while (!routeToken.IsCancellationRequested && !destinationConfirmed)
                 {
-                    consecutiveDestReads++;
-                    if (consecutiveDestReads >= BotConstants.Delays.MapTransitionStableReadCount)
+                    if (pathTask.IsCompleted)
+                        break; // path finished before the map changed — handled by the grace period below
+
+                    await PausableDelayAsync(BotConstants.Delays.MapTransitionPollMs, routeToken);
+
+                    // A waypoint operation may still be verifying movement on the new map.
+                    // Let it release its W input and finish before cancelling the route.
+                    if (_memoryService.IsPortalTraversalActive)
                     {
-                        _log($"[Path] Step {stepIndex}/{stepCount}: destination map {expectedMap} confirmed. Stopping movement.");
-                        destinationConfirmed = true;
-                        _pathRunner.Stop();
-                        routeCts.Cancel();
-                        try { await pathTask; } catch (OperationCanceledException) { }
+                        consecutiveDestReads = 0;
+                        continue;
+                    }
+
+                    PlayerStateSnapshot state = _memoryService.GetPlayerStateSnapshot();
+                    int map = state.Map;
+                    if (!state.MapReadSucceeded || map == 0)
+                        continue; // ignore unreadable map reads
+
+                    if (map == sourceMap)
+                        lastSourceState = state;
+
+                    if (map == expectedMap)
+                    {
+                        consecutiveDestReads++;
+                        if (consecutiveDestReads >= BotConstants.Delays.MapTransitionStableReadCount)
+                        {
+                            _log($"[Path] Step {stepIndex}/{stepCount}: destination map {expectedMap} confirmed. Stopping movement.");
+                            destinationConfirmed = true;
+                        }
+                    }
+                    else if (map != sourceMap)
+                    {
+                        _log($"[Path] Step {stepIndex}/{stepCount}: unexpected map {map} (expected {expectedMap}). Stopping route.");
+                        return TravelRouteRunResult.UnexpectedMapReached;
+                    }
+                    else
+                    {
+                        consecutiveDestReads = 0;
                     }
                 }
-                else if (map != sourceMap)
-                {
-                    _log($"[Path] Step {stepIndex}/{stepCount}: unexpected map {map} (expected {expectedMap}). Stopping route.");
-                    _pathRunner.Stop();
+            }
+            finally
+            {
+                if (!pathTask.IsCompleted)
                     routeCts.Cancel();
-                    try { await pathTask; } catch (OperationCanceledException) { }
-                    return TravelRouteRunResult.UnexpectedMapReached;
-                }
-                else
-                {
-                    consecutiveDestReads = 0;
-                }
+                try { await pathTask; }
+                catch (OperationCanceledException) when (routeToken.IsCancellationRequested) { }
             }
 
             if (token.IsCancellationRequested)
                 return TravelRouteRunResult.Cancelled;
 
             if (destinationConfirmed)
-                return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token, lastSourceState);
+                return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token,
+                    _positionSync.HasValidatedTransitionSince(transitionBeforePath, expectedMap) ? null : lastSourceState);
 
             // The path finished before the expected destination map was confirmed:
             // give the portal a bounded grace period to activate.
@@ -2837,7 +2700,8 @@ namespace DriverScanTester.Services
                     if (graceConsecutiveReads >= BotConstants.Delays.MapTransitionStableReadCount)
                     {
                         _log($"[Path] Step {stepIndex}/{stepCount}: destination map {expectedMap} confirmed during grace period.");
-                        return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token, graceSourceState);
+                        return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token,
+                            _positionSync.HasValidatedTransitionSince(transitionBeforePath, expectedMap) ? null : graceSourceState);
                     }
                 }
                 else if (map != sourceMap)

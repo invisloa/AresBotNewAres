@@ -50,6 +50,9 @@ namespace DriverScanTester.Services
         /// <summary>Maximum attempts configured for the operation currently executing.</summary>
         public int CurrentOperationMaxAttempts { get; internal set; } = OperationRunnerService.MaxAttempts;
 
+        // Retains the portal source when an operation retry starts on the destination map.
+        internal PlayerStateSnapshot? Cot2TransitionSource { get; set; }
+
         /// <summary>
         /// Shared pause switch of the running workflow, published by
         /// <see cref="OperationRunnerService"/> when it invokes an operation. Operations that

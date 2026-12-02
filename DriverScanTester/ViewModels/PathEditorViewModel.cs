@@ -628,8 +628,8 @@ namespace DriverScanTester.ViewModels
                 p.IsOperationStep,
                 p.SteeringMode,
                 DisableAllLoot,
-                IgnoreAlliancePlayers,
-                IgnoreEmpirePlayers,
+                ignoreAlliancePlayers: IgnoreAlliancePlayers || p.IgnoreAlliancePlayers,
+                ignoreEmpirePlayers: IgnoreEmpirePlayers || p.IgnoreEmpirePlayers,
                 startCameraAngleBits: p.StartCameraAngleBits)).ToList();
             OnRunPath?.Invoke(list, LoopRoute);
             StatusText = "Running current editor path...";

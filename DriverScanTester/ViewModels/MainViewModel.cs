@@ -994,11 +994,6 @@ namespace DriverScanTester.ViewModels
             if (moduleBase == 0)
                 throw new InvalidOperationException("Could not resolve the Ares.exe module base for camera setup.");
 
-            short cameraDistance = testKind switch
-            {
-                PixelDetectionTestKind.OtherPlayerMarkers => BotConstants.Camera.OtherPlayerMarkerScanDistance,
-                _ => BotConstants.Camera.SodSopLootScanDistance
-            };
             short verticalLock = BotConstants.Camera.StationaryVerticalLock;
 
             var memoryService = new GameMemoryService(
@@ -1008,6 +1003,9 @@ namespace DriverScanTester.ViewModels
                 moduleBase,
                 GetPointerSize(),
                 AppendBotLog);
+            short cameraDistance = testKind == PixelDetectionTestKind.OtherPlayerMarkers
+                ? BotConstants.Camera.OtherPlayerMarkerScanDistance
+                : LootScanCameraSettings.Shared.GetDistance(memoryService.GetCurrentMap(), AppendBotLog);
             bool distanceSet = memoryService.TrySetCameraDistance(cameraDistance);
             bool verticalLockSet = _wKeyCameraController is { IsAcceptingOperations: true }
                 ? _wKeyCameraController.TrySetStationaryWhenIdle("manual pixel-detection camera setup")
@@ -3984,7 +3982,9 @@ namespace DriverScanTester.ViewModels
                     bool botRuntimeActive = _isMovementBotRunning || _isHealManaBotRunning ||
                         _isLootBotRunning || _workflowCoordinator?.IsRunning == true;
 
-                    if (memoryService != null && botRuntimeActive)
+                    // The player pointer can be unreadable while a portal loads. Keep
+                    // checking the disconnect dialog during that bounded operation.
+                    if (memoryService != null && botRuntimeActive && !memoryService.IsPortalTraversalActive)
                     {
                         bool attackReadable = memoryService.TryGetAttackSpeed(out _);
                         if (!attackReadable && !attackReadFailureLogged)
@@ -4000,7 +4000,7 @@ namespace DriverScanTester.ViewModels
 
                         if (attackReadWatchdog.Observe(attackReadable, DateTime.UtcNow))
                         {
-                            if (!monitorCts.IsCancellationRequested && HandleGameConnectionFailure(
+                            if (!monitorCts.IsCancellationRequested && !memoryService.IsPortalTraversalActive && HandleGameConnectionFailure(
                                 $"{attackDescription} stayed unreadable (\"?\") for {BotConstants.Connection.AttackReadFailureTimeoutMs / 1000.0:F0} seconds; the game client has likely crashed."))
                                 return true;
 

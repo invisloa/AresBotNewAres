@@ -35,6 +35,15 @@ namespace DriverScanTester.Services
         private readonly ulong _moduleBase;
         private readonly int _pointerSize;
         private readonly Action<string> _log;
+        private int _portalTraversalActive;
+
+        internal bool IsPortalTraversalActive => Volatile.Read(ref _portalTraversalActive) != 0;
+
+        internal bool TryBeginPortalTraversal()
+            => Interlocked.CompareExchange(ref _portalTraversalActive, 1, 0) == 0;
+
+        internal void EndPortalTraversal()
+            => Volatile.Write(ref _portalTraversalActive, 0);
 
         internal (uint ProcessId, ulong ModuleBase) CameraSessionIdentity => (_pid, _moduleBase);
 

@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -591,7 +592,6 @@ namespace DriverScanTester.Tests
             Assert.True(result.LootPixels > 0);
             Assert.False(result.CandidateBounds.IsEmpty);
             Assert.Equal((short)17050, BotConstants.Camera.LootScanDistance);
-            Assert.Equal(BotConstants.Camera.LootScanDistance, LootSystem.NormalLootScanDistance);
         }
 
         [Fact]
@@ -836,9 +836,8 @@ namespace DriverScanTester.Tests
         {
             Assert.Equal((short)17050, BotConstants.Camera.LootScanDistance);
             Assert.Equal((short)17050, BotConstants.Camera.SodSopLootScanDistance);
-            Assert.Equal(BotConstants.Camera.LootScanDistance, LootSystem.NormalLootScanDistance);
 
-            short distance = LootSystem.NormalLootScanDistance;
+            short distance = BotConstants.Camera.LootScanDistance;
             short lockValue = BotConstants.Camera.StationaryVerticalLock;
             Assert.Equal((short)16310, lockValue);
             Assert.Equal((short)16160, BotConstants.Camera.MovementVerticalLock);
@@ -864,16 +863,22 @@ namespace DriverScanTester.Tests
                 stabilizationElapsed: true, ownershipHeld: false));
         }
 
-        [Fact]
-        public void VerifiedLootScanUsesStationaryLockAndBlocksWCameraWritesUntilRelease()
+        [Theory]
+        [InlineData(0, 17050)]
+        [InlineData(44, 17050)]
+        [InlineData(45, 16950)]
+        public void VerifiedLootScanUsesMapDistanceAndBlocksWCameraWritesUntilRelease(int mapId, short expectedDistance)
         {
             const uint pid = 909;
             const ulong moduleBase = 0x710000;
             const ulong cameraBase = 0x3700000;
+            const ulong playerBase = 0x4500000;
             var memoryBytes = new Dictionary<ulong, byte[]>
             {
+                [moduleBase + BotConstants.MemoryOffsets.PlayerPtr] = BitConverter.GetBytes(playerBase),
+                [playerBase + BotConstants.MemoryOffsets.CurrentMap] = BitConverter.GetBytes(mapId),
                 [moduleBase + BotConstants.MemoryOffsets.CameraPtr] = BitConverter.GetBytes(cameraBase),
-                [cameraBase + BotConstants.MemoryOffsets.CameraDistance] = BitConverter.GetBytes((short)17050),
+                [cameraBase + BotConstants.MemoryOffsets.CameraDistance] = BitConverter.GetBytes((short)17020),
                 [cameraBase + BotConstants.MemoryOffsets.CameraVerticalLockOffset] =
                     BitConverter.GetBytes(BotConstants.Camera.StationaryVerticalLock)
             };
@@ -896,30 +901,63 @@ namespace DriverScanTester.Tests
                     return true;
                 };
 
-            var memory = new GameMemoryService(pid, read, write, moduleBase, 8, _ => { });
-            using var controller = new WKeyCameraController(memory, _ => { });
-            using var loot = new LootSystem(memory, _ => { }, controller);
-            MethodInfo ensure = typeof(LootSystem).GetMethod("EnsureLootScanCamera", PrivateInstance)
-                ?? throw new InvalidOperationException("EnsureLootScanCamera was not found.");
-            object?[] arguments = { null };
+            string path = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(path, """{"45":16950}""");
+                var settings = new LootScanCameraSettings(path);
+                var memory = new GameMemoryService(pid, read, write, moduleBase, 8, _ => { });
+                using var controller = new WKeyCameraController(memory, _ => { });
+                using var loot = new LootSystem(memory, _ => { }, controller, settings);
+                MethodInfo ensure = typeof(LootSystem).GetMethod("EnsureLootScanCamera", PrivateInstance)
+                    ?? throw new InvalidOperationException("EnsureLootScanCamera was not found.");
+                object?[] arguments = { null };
 
-            Assert.True((bool)(ensure.Invoke(loot, arguments) ?? false));
-            Assert.Equal((short)17050,
-                BitConverter.ToInt16(memoryBytes[cameraBase + BotConstants.MemoryOffsets.CameraDistance], 0));
-            Assert.Equal(BotConstants.Camera.StationaryVerticalLock,
-                BitConverter.ToInt16(memoryBytes[cameraBase + BotConstants.MemoryOffsets.CameraVerticalLockOffset], 0));
+                Assert.True((bool)(ensure.Invoke(loot, arguments) ?? false));
+                Assert.Equal(expectedDistance,
+                    BitConverter.ToInt16(memoryBytes[cameraBase + BotConstants.MemoryOffsets.CameraDistance], 0));
+                Assert.Equal(BotConstants.Camera.StationaryVerticalLock,
+                    BitConverter.ToInt16(memoryBytes[cameraBase + BotConstants.MemoryOffsets.CameraVerticalLockOffset], 0));
 
-            WKeyCameraOwner movementOwner = controller.CreateOwner("loot scan race regression", _ => { });
-            Assert.False(controller.TryAcquireW(movementOwner));
+                WKeyCameraOwner movementOwner = controller.CreateOwner("loot scan race regression", _ => { });
+                Assert.False(controller.TryAcquireW(movementOwner));
 
-            MethodInfo release = typeof(LootSystem).GetMethod("ReleaseLootScanCameraLocked", PrivateInstance)
-                ?? throw new InvalidOperationException("ReleaseLootScanCameraLocked was not found.");
-            release.Invoke(loot, new object[] { "test scan complete" });
+                MethodInfo release = typeof(LootSystem).GetMethod("ReleaseLootScanCameraLocked", PrivateInstance)
+                    ?? throw new InvalidOperationException("ReleaseLootScanCameraLocked was not found.");
+                release.Invoke(loot, new object[] { "test scan complete" });
 
-            Assert.True(controller.TryAcquireW(movementOwner));
-            controller.ReleaseW(movementOwner);
-            Assert.Equal(BotConstants.Camera.StationaryVerticalLock,
-                BitConverter.ToInt16(memoryBytes[cameraBase + BotConstants.MemoryOffsets.CameraVerticalLockOffset], 0));
+                Assert.True(controller.TryAcquireW(movementOwner));
+                controller.ReleaseW(movementOwner);
+                Assert.Equal(BotConstants.Camera.StationaryVerticalLock,
+                    BitConverter.ToInt16(memoryBytes[cameraBase + BotConstants.MemoryOffsets.CameraVerticalLockOffset], 0));
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        [Fact]
+        public void LootCameraSettingsPersistUpdatesAndUseDefaultAfterRemovingOverride()
+        {
+            string path = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(path, """{"45":16950,"72":16900}""");
+                var settings = new LootScanCameraSettings(path);
+                Action<string> log = message => throw new InvalidOperationException(message);
+
+                settings.Update(45, 16890);
+                Assert.Equal((short)16890, new LootScanCameraSettings(path).GetDistance(45, log));
+
+                settings.Update(45, null);
+                Assert.Equal((short)17050, settings.GetDistance(45, log));
+                Assert.Equal((short)16900, settings.GetDistance(72, log));
+            }
+            finally
+            {
+                File.Delete(path);
+            }
         }
 
         [Fact]

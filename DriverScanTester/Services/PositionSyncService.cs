@@ -311,6 +311,37 @@ namespace DriverScanTester.Services
             BeginTransitionCore(reason, effectiveSource, requireWRefresh: requireWRefresh);
         }
 
+        /// <summary>Completes a transition whose position was verified by the portal operation.</summary>
+        internal bool TryCompleteTransition(long transitionId, PlayerStateSnapshot verifiedPosition)
+        {
+            lock (_lock)
+            {
+                if (!_transitionPending || _transitionId != transitionId || !verifiedPosition.HasCoherentState)
+                    return false;
+
+                CompleteTransition(verifiedPosition);
+                return true;
+            }
+        }
+
+        internal bool HasValidatedTransitionSince(long previousTransitionId, int map)
+        {
+            lock (_lock)
+                return !_transitionPending && _transitionId > previousTransitionId && _lastValidatedState?.Map == map;
+        }
+
+        // Caller holds _lock and has verified the transition ID.
+        private void CompleteTransition(PlayerStateSnapshot verifiedPosition)
+        {
+            _transitionPending = false;
+            _transitionReason = "";
+            _transitionRequiresWRefresh = false;
+            _preTransitionState = null;
+            _lastValidatedState = verifiedPosition;
+            _lastObservedState = verifiedPosition;
+            _state = PositionSyncState.PositionReady;
+        }
+
         /// <summary>
         /// Drops a transition that was marked but did not actually occur (for example an
         /// operation that clicked an entry option but the map never changed). This keeps
@@ -709,13 +740,7 @@ namespace DriverScanTester.Services
 
                         if (result.IsReady)
                         {
-                            _transitionPending = false;
-                            _transitionReason = "";
-                            _transitionRequiresWRefresh = false;
-                            _preTransitionState = null;
-                            _lastValidatedState = result.State;
-                            _lastObservedState = result.State;
-                            _state = PositionSyncState.PositionReady;
+                            CompleteTransition(result.State);
                         }
                         else if (result.Kind != PositionSyncResultKind.Cancelled)
                         {

@@ -155,6 +155,25 @@
 
                             <GroupBox Header="Selected Point" Margin="0,0,0,8" Padding="5">
                                 <StackPanel>
+                                    <StackPanel Margin="0,0,0,4">
+                                        <StackPanel.Style>
+                                            <Style TargetType="StackPanel">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding SelectedPoint}" Value="{x:Null}">
+                                                        <Setter Property="IsEnabled" Value="False"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </StackPanel.Style>
+                                        <CheckBox Content="Ignore Alliance players (green)"
+                                                  IsChecked="{Binding SelectedPoint.IgnoreAlliancePlayers, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, FallbackValue=False}"
+                                                  Margin="2,2,2,3"
+                                                  ToolTip="Skip the other-player response to Alliance players while this waypoint is active. Path and profile settings can also ignore this faction."/>
+                                        <CheckBox Content="Ignore Empire players (yellow)"
+                                                  IsChecked="{Binding SelectedPoint.IgnoreEmpirePlayers, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, FallbackValue=False}"
+                                                  Margin="2,2,2,3"
+                                                  ToolTip="Skip the other-player response to Empire players while this waypoint is active. Path and profile settings can also ignore this faction."/>
+                                    </StackPanel>
                                     <Label Content="Start camera angle (left/right yaw, raw value at +0x1A8):" Padding="2,2,2,0"/>
                                     <TextBox Text="{Binding SelectedPoint.StartCameraAngleText, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
                                              Margin="2,2,2,3" Padding="3"
