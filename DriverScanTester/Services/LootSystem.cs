@@ -5986,19 +5986,12 @@ namespace DriverScanTester.Services
             if (WaitForLootMouseOver(candidateKind))
             {
                 if (candidateKind == LootCandidateKind.SodSopPink)
-                {
                     _log("[Loot] Pink candidate mouseover matches calibration — collecting.");
-
-                    // A SOD/SOP scroll weighs 1 lb: when the bag is at the weight limit
-                    // the pickup would fail, so free weight BEFORE clicking the scroll.
-                    MakeRoomForScrollIfFull();
-                }
 
                 guard = CheckProbeCaptureOwnership(scanMode);
                 if (guard != LootProbeResult.Miss)
                     return guard;
-                if (_automaticLootDisabled)
-                    return LootProbeResult.Cancelled;
+                MakeRoomForLootIfFull(candidateKind, scanMode);
                 return CollectionClick(scanMode, probeCursor, allowPickupRecovery);
             }
             return LootProbeResult.Miss;
@@ -6041,18 +6034,19 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Which potion stack the bot drinks to free weight for a SOD/SOP scroll.
+        /// Which potion stack the bot drinks to free weight for a pickup.
         /// </summary>
         internal enum WeightReliefPotion { None, Hp, Mana }
 
         /// <summary>
-        /// True when the player's bag has no room for one SOD/SOP scroll
-        /// (<see cref="BotConstants.Loot.ScrollWeightPounds"/> lb). An unreadable
-        /// weight (max ≤ 0) never requests relief.
+        /// Uses the known scroll weight for SOD/SOP. Normal mouseover gives no item
+        /// weight, so relief there starts when the bag has no spare capacity.
         /// </summary>
-        internal static bool NeedsWeightReliefForScroll(int currentWeight, int maxWeight)
-            => maxWeight > 0 &&
-               currentWeight + BotConstants.Loot.ScrollWeightPounds > maxWeight;
+        internal static bool NeedsWeightRelief(int currentWeight, int maxWeight, LootCandidateKind candidateKind)
+        {
+            int minimumRoom = candidateKind == LootCandidateKind.SodSopPink ? BotConstants.Loot.ScrollWeightPounds : 1;
+            return maxWeight > 0 && maxWeight - currentWeight < minimumRoom;
+        }
 
         /// <summary>
         /// Picks the potion stack to drink for weight relief: the type the player has
@@ -6074,30 +6068,18 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Frees weight for one SOD/SOP scroll when the bag is full. The pink scan
-        /// already confirmed a loot item under the cursor; without relief the click
-        /// would walk to the scroll and fail with the game's "too heavy" message.
-        /// The potion type the player has more of is drunk (key 1 = HP, key 2 = mana)
-        /// — one potion is enough for one 1-lb scroll — and the weight is polled until
-        /// the scroll fits or the timeout expires. The last potion of each type is
-        /// always kept as the inventory-slot reserve; when both stacks are at the
-        /// reserve nothing can be drunk and the pickup is attempted anyway.
+        /// Tries one potion before a confirmed pickup when the bag lacks capacity.
         /// </summary>
-        private void MakeRoomForScrollIfFull()
+        private void MakeRoomForLootIfFull(LootCandidateKind candidateKind, LootScanMode scanMode)
         {
-            if (_automaticLootDisabled)
-                return;
-
             var (currentWeight, maxWeight) = _memoryService.GetWeight();
-            if (!NeedsWeightReliefForScroll(currentWeight, maxWeight))
+            if (!NeedsWeightRelief(currentWeight, maxWeight, candidateKind))
                 return;
-
-            _log($"[Loot] SOD/SOP found but weight is full ({currentWeight}/{maxWeight}) — drinking a potion to free {BotConstants.Loot.ScrollWeightPounds} lb.");
 
             int hpPotions = _memoryService.GetHpPotionCount();
             int manaPotions = _memoryService.GetManaPotionCount();
             WeightReliefPotion choice = ChooseWeightReliefPotion(hpPotions, manaPotions);
-            if (_scanToken.IsCancellationRequested || ShouldAbortLoot() || !IsGameWindowFocused())
+            if (GetCollectionAbortReason(scanMode) != null)
                 return;
             if (choice == WeightReliefPotion.None)
             {
@@ -6110,24 +6092,24 @@ namespace DriverScanTester.Services
             else
                 GameInput.PressKey(GameInput.VK_2, GameInput.SCAN_2);
 
-            _log($"[Loot] Drank {(choice == WeightReliefPotion.Hp ? "HP" : "mana")} potion (had HP {hpPotions}, mana {manaPotions}) — waiting for the weight to drop.");
+            _log($"[Loot] Weight full ({currentWeight}/{maxWeight}) before {candidateKind} pickup. Potion tried: {choice} (HP {hpPotions}, mana {manaPotions}).");
 
             // The game applies the drink and updates the weight value asynchronously;
-            // poll briefly until the scroll fits (or the timeout / abort hits).
+            // poll briefly until capacity is available or the wait ends.
             var deadline = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.WeightReliefTimeoutMs);
             do
             {
                 Thread.Sleep(BotConstants.Delays.WeightReliefPollMs);
-                if (_automaticLootDisabled || _scanToken.IsCancellationRequested || ShouldAbortLoot())
+                if (GetCollectionAbortReason(scanMode) != null)
                     return;
                 (currentWeight, maxWeight) = _memoryService.GetWeight();
             }
-            while (NeedsWeightReliefForScroll(currentWeight, maxWeight) && DateTime.UtcNow < deadline);
+            while ((maxWeight <= 0 || NeedsWeightRelief(currentWeight, maxWeight, candidateKind)) && DateTime.UtcNow < deadline);
 
-            if (NeedsWeightReliefForScroll(currentWeight, maxWeight))
-                _log($"[Loot] Weight still full ({currentWeight}/{maxWeight}) after the potion — attempting the pickup anyway.");
+            if (maxWeight <= 0 || NeedsWeightRelief(currentWeight, maxWeight, candidateKind))
+                _log($"[Loot] Extra carrying capacity unconfirmed after the potion (weight {currentWeight}/{maxWeight}) — attempting pickup.");
             else
-                _log($"[Loot] Weight now {currentWeight}/{maxWeight} — room for the SOD/SOP scroll.");
+                _log($"[Loot] Weight now {currentWeight}/{maxWeight} before pickup.");
         }
 
         private static long _nextLootCollectionAttemptId;

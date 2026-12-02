@@ -5,11 +5,10 @@ using Xunit;
 namespace DriverScanTester.Tests
 {
     /// <summary>
-    /// Tests for the SOD/SOP weight-relief decision used by the pink loot scan.
+    /// Tests for the weight-relief decision used before confirmed loot pickups.
     ///
     /// A SOD/SOP scroll weighs 1 lb. When the player's bag is at the weight limit
-    /// the pickup would fail with the game's "too heavy" message, so before clicking
-    /// a confirmed pink drop the loot system drinks the potion type the player has
+    /// the loot system tries to drink the potion type the player has
     /// MORE of (HP key 1 / mana key 2) — one potion is enough for one scroll. The
     /// last potion of each type is never drunk because it is the inventory-slot
     /// reserve; when both stacks are at the reserve no relief is possible.
@@ -35,10 +34,11 @@ namespace DriverScanTester.Tests
         [InlineData(0, 0, false)]
         [InlineData(50, 0, false)]
         [InlineData(50, -1, false)]
-        public void NeedsWeightReliefForScroll_OnlyWhenScrollDoesNotFit(
+        public void NeedsWeightRelief_WhenBagLacksCapacityForLoot(
             int currentWeight, int maxWeight, bool expected)
         {
-            Assert.Equal(expected, LootSystem.NeedsWeightReliefForScroll(currentWeight, maxWeight));
+            Assert.Equal(expected, LootSystem.NeedsWeightRelief(currentWeight, maxWeight, LootSystem.LootCandidateKind.SodSopPink));
+            Assert.Equal(expected, LootSystem.NeedsWeightRelief(currentWeight, maxWeight, LootSystem.LootCandidateKind.NormalAquamarine));
         }
 
         // WeightReliefPotion: None = 0, Hp = 1, Mana = 2.
