@@ -7,7 +7,7 @@ namespace DriverScanTester.Services
 {
     public partial class MovementSystem
     {
-        private const short DotSweepCameraDistance = 16910;
+        private const short DotSweepCameraDistance = 17010;
         private static readonly TimeSpan DotTabSettle = TimeSpan.FromMilliseconds(BotConstants.Delays.CombatRetargetTabMs);
         private static readonly TimeSpan DotTabSameTargetSettle = DotTabSettle + DotTabSettle;
         private static readonly TimeSpan DotTargetSampleInterval = TimeSpan.FromMilliseconds(BotConstants.Delays.PreTabWaitMs);
@@ -315,20 +315,7 @@ namespace DriverScanTester.Services
             {
                 if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
                     return;
-                ReleaseSkillFour();
-                encounter.FinishSweep(targetId);
-                ClearDotSweepSelectionState();
-                ResetDotMovementProgress();
-                _dotLastNormalTarget = targetId;
-                try
-                {
-                    _combatHandler.StartAttackEpisode(targetId, x, y);
-                    HoldSkillThreeForTarget(targetId);
-                }
-                finally
-                {
-                    ReleaseDotSweepOwnership();
-                }
+                ResumeNormalCombatAfterDot(targetId, x, y);
                 return;
             }
 
@@ -387,7 +374,10 @@ namespace DriverScanTester.Services
                     _memoryService.TryGetSelectedTargetId(out verifiedTarget) && verifiedTarget == targetId)
                 {
                     encounter.RegisterTarget();
-                    CycleDotTarget(targetId);
+                    if (encounter.HasStartedNormalCombat)
+                        ResumeNormalCombatAfterDot(targetId, x, y);
+                    else
+                        CycleDotTarget(targetId);
                 }
                 return;
             }
@@ -403,6 +393,24 @@ namespace DriverScanTester.Services
             {
                 ReleaseSkillFour();
                 stalledTargetId = targetId;
+            }
+        }
+
+        private void ResumeNormalCombatAfterDot(int targetId, float x, float y)
+        {
+            ReleaseSkillFour();
+            _dotOpeningController.ResumeNormalCombat(targetId);
+            ClearDotSweepSelectionState();
+            ResetDotMovementProgress();
+            _dotLastNormalTarget = targetId;
+            try
+            {
+                _combatHandler.StartAttackEpisode(targetId, x, y);
+                HoldSkillThreeForTarget(targetId);
+            }
+            finally
+            {
+                ReleaseDotSweepOwnership();
             }
         }
 

@@ -9836,6 +9836,7 @@ namespace DriverScanTester.Services
                 _log("[Key] 3 hold (attack skill)");
                 SendSkillThreeKeyEvent(keyUp: false);
                 _isSkillThreeHeld = true;
+                _dotOpeningController.NotifyNormalAttackStarted();
                 _attackRetryStartedAt = DateTime.UtcNow;
                 _combatHandler.NotifyAttackInputPressed(_attackRetryHasManaBaseline ? mana : null);
                 _log("[Combat] Attack key 3 activated; retry check in 1000ms.");

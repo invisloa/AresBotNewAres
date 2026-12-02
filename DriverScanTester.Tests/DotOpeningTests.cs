@@ -20,6 +20,7 @@ namespace DriverScanTester.Tests
         private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
         private const int MonsterA = 700;
         private const int MonsterB = 701;
+        private const short ExpectedDotCameraDistance = 17010;
 
         // ─────────────────────────── profile model / persistence ───────────────────────────
 
@@ -310,10 +311,10 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task DottedTargetsStayDottedAndNewMobResumesSweepAfterNormalCombat()
+        public async Task DottedTargetsStayDottedAcrossASelectionGapAndDirectReplacement()
         {
             var client = new FakeClient();
-            client.TabResults.EnqueueAll([MonsterB, MonsterA, MonsterB]);
+            client.TabResults.EnqueueAll([MonsterB, MonsterA]);
             var rig = new DotOpeningRig(client);
             await rig.FinishDoT(MonsterA);
             await rig.SettleTab();
@@ -330,9 +331,74 @@ namespace DriverScanTester.Tests
 
             client.Target = MonsterB + 1;
             await rig.FinishDoT(MonsterB + 1);
-            await rig.SettleTab();
             Assert.Equal(3, rig.DottedCount);
-            Assert.Equal(new[] { MonsterA, MonsterB, MonsterB }, rig.SkillThreeTargets);
+            Assert.Equal(new[] { MonsterA, MonsterB, MonsterB + 1 }, rig.SkillThreeTargets);
+            Assert.Equal(2, rig.TabCount);
+        }
+
+        [Theory]
+        [InlineData(BotMode.MoveAndAttack)]
+        [InlineData(BotMode.MoveAndAttackAndLoot)]
+        public async Task PostKillTabDotsANewMobThenAttacksItAndReusesPriorDots(BotMode mode)
+        {
+            const int newMob = MonsterB + 1;
+            var client = new FakeClient();
+            client.TabResults.EnqueueAll([MonsterB, MonsterA]);
+            using var rig = new DotOpeningRig(client, mode: mode);
+            using var loot = new LootSystem(client.CreateMemory(), rig.Logs.Add);
+            bool useLoot = mode == BotMode.MoveAndAttackAndLoot;
+            if (useLoot)
+            {
+                rig.DisableAllLootOverride = false;
+                rig.LootSystemRef = loot;
+            }
+
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            await rig.FinishDoT(MonsterB);
+            await rig.SettleTab();
+            Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
+
+            await RetargetAfterKill(newMob);
+            Assert.Equal(new[] { MonsterA, MonsterB, newMob }, rig.SkillFourTargets);
+            Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
+            Assert.Equal(3, rig.TabCount);
+            client.Mana--;
+            await rig.Tick(100);
+            await rig.Tick(499);
+            Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
+            await rig.Tick(1);
+            Assert.Equal(new[] { MonsterA, newMob }, rig.SkillThreeTargets);
+            Assert.Equal(3, rig.TabCount);
+
+            await RetargetAfterKill(MonsterB);
+            Assert.Equal(new[] { MonsterA, MonsterB, newMob }, rig.SkillFourTargets);
+            Assert.Equal(new[] { MonsterA, newMob, MonsterB }, rig.SkillThreeTargets);
+            Assert.Equal(4, rig.TabCount);
+            Assert.False(rig.IsSweeping);
+            Assert.Equal(0, rig.MovementDowns);
+
+            async Task RetargetAfterKill(int nextTarget)
+            {
+                client.Target = -1;
+                client.TabResults.Enqueue(nextTarget);
+                await rig.Tick(100);
+                await rig.Tick(100);
+                Assert.Contains(rig.Logs, line => line.Contains("Combat: TabAfterKill"));
+
+                if (useLoot)
+                {
+                    long requestId = rig.LootBarrier.RequestId;
+                    typeof(LootSystem).GetMethod("ServiceMandatoryLootRequest", PrivateInstance)!.Invoke(loot, [false]);
+                    Assert.True(loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus status));
+                    Assert.Equal(LootRequestState.Deferred, status.State);
+                    await rig.Tick(100); // The deferred request starts the close-mob search.
+                }
+
+                await rig.Tick(100); // TAB at the close-mob camera distance.
+                await rig.Tick(100); // Process the selected monster.
+                Assert.Equal(nextTarget, client.Target);
+            }
         }
 
         [Fact]
@@ -499,7 +565,7 @@ namespace DriverScanTester.Tests
             Assert.True(rig.WUps > 0);
             Assert.True(rig.SUps > 0);
             Assert.True(rig.TurnUps > 0);
-            Assert.Equal(16910, client.Distance);
+            Assert.Equal(ExpectedDotCameraDistance, client.Distance);
             Assert.Equal(BotConstants.Camera.StationaryVerticalLock, client.Vertical);
             Assert.False(rig.TryMoveForward());
             Assert.False(rig.Camera!.TryAcquireExternalCameraOwner(new object()));
@@ -510,7 +576,7 @@ namespace DriverScanTester.Tests
             client.Mana--;
             await rig.Tick(100);
             await rig.Tick(500);
-            Assert.Equal(16910, client.Distance);
+            Assert.Equal(ExpectedDotCameraDistance, client.Distance);
             Assert.Equal(BotConstants.Camera.StationaryVerticalLock, client.Vertical);
             await rig.SettleTab();
             Assert.False(rig.IsSweeping);
@@ -683,7 +749,7 @@ namespace DriverScanTester.Tests
 
             Assert.Equal(useDot ? 1 : 0, rig.SkillFourTargets.Count);
             Assert.Equal(useNormal ? 1 : 0, rig.SkillThreeTargets.Count);
-            Assert.Equal(useDot, client.Distance == 16910);
+            Assert.Equal(useDot, client.Distance == ExpectedDotCameraDistance);
         }
 
         private static Dictionary<PlayerClass, DotOpeningSettings> Settings(bool enabled = true, int durationMs = 500) => new()
