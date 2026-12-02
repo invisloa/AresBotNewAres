@@ -12,15 +12,23 @@ FX/agility_aura_e_g002.n3fxpart,Quickening aura,135a0bf691d085aed02a631b111ee809
 FX/agility_aura_empire.fxb,Quickening aura,9c277c0ed7397c9b202b2085801fe0efe77f5d47caeb51b09e479479324342fc,white-quickening-black-backup/manifest.json
 FX/agility_aura_empire_g001.n3fxpart,Quickening aura,225a222fbf044f69cde3b3057977900ff839f2c75a4796be417c5e2bd631a02d,white-quickening-black-backup/manifest.json
 FX/agility_aura_empire_g002.n3fxpart,Quickening aura,1b245b273a88d45281ac7f77121ae4a6757c0b4323eef384b05ff50c1d4da65a,white-quickening-black-backup/manifest.json
+FX/ba05pa_h01_fxh.fxb,Archer Poison Arrow red,05213b6fa90ae1baaa525b77322dd6b2893fad7c5ceb40a47fe7a3acb128bade,archer-poison-arrow-red-backup-20261202-160902/manifest.json
+FX/ba05pa_s01_fxh.fxb,Archer Poison Arrow red,15a0fffbe32dc6a321555bb9d1732d38be8694e998f1cd1661c3d23964ebdc62,archer-poison-arrow-red-backup-20261202-160902/manifest.json
 FX/ba15su_s01_fxh.fxb,Speed Up aura objects,6d9c86bd870152a86342409f2a95e6c7f39e5aeb5924ba8c90b9902b353b1085,white-quick-speedup-objects-black-backup/manifest.json
 FX/bundle_item_bora_fxh.fxb,Ground loot glow,551f1f2eea965fda77df99b9b7b3467c1be33c4c6305e64bcd49b1dd6a6e65bb,loot-glow-backup/manifest.json
+FX/ca05pa_h01_fxh.fxb,Archer Poison Arrow red,c3a14b9763880f6a6dff421fbe8a6376c109d641cb3c6919ee556bebe797e809,archer-poison-arrow-red-backup-20261202-160902/manifest.json
+FX/ca05pa_s01_fxh.fxb,Archer Poison Arrow red,15a0fffbe32dc6a321555bb9d1732d38be8694e998f1cd1661c3d23964ebdc62,archer-poison-arrow-red-backup-20261202-160902/manifest.json
 FX/ca15su_s01_fxh.fxb,Speed Up aura objects,1cde3a5325e9307193d616b5f1fdebf3a649590e69302ccfeb030932b89aca3c,white-quick-speedup-objects-black-backup/manifest.json
 FX/goblinelder-casting.fxb,Goblin Priest fire,bb280381dac342c9a4e130cbab0c0309b79d5ea314653a52e798d7953dbdbbdc,goblin-priest-red-fire-backup/manifest.json
+FX/object/ba05pa_m01_h.n3shape,Archer Poison Arrow red,d13cb00a2f420b6469ccaa7dd829da14259e671711302673fabe6411adf2e939,archer-poison-arrow-red-backup-20261202-160902/manifest.json
 FX/object/ba15su_black0001_128.dxt,Speed Up aura objects,d1656fcaf6bd8dab6441950d825d232d8e2b86253bf772e94d9a5a8da36a8654,white-quick-speedup-objects-black-backup/manifest.json
 FX/object/ba15su_m01_h.n3shape,Speed Up aura objects,124552f5f94a0a18b8661f26dc26f7cde5077980a0b536632dc30f411e177c27,white-quick-speedup-objects-black-backup/manifest.json
 FX/object/bw15m_b01_h.n3shape,Speed Up aura objects,b17030e92ae8a2ead1a769c1c79a46f1816255b7e336b9c42464e83f400b3845,white-quick-speedup-objects-black-backup/manifest.json
 FX/object/bw15m_black01_1280000.dxt,Speed Up aura objects,fa897da12305b2855e2410bf92fb00f5b16f7e3a85a39b8f130b9e5d057c2aea,white-quick-speedup-objects-black-backup/manifest.json
+FX/object/ca05pa_m01_h.n3shape,Archer Poison Arrow red,b87be6abc42faefaef43d6857eca57188cfd035af9d3e1dcd544da567065cf11,archer-poison-arrow-red-backup-20261202-160902/manifest.json
 FX/object/podo_white01_128.dxt,White Quick Potion ground rune,afe040b42b8af8af677d51c0a436494c521360ec0ab7619a9e59b48e793eedf9,white-quick-rune-black-backup/manifest.json
+FX/object/poison_arrow_hit_red.dxt,Archer Poison Arrow red,5f93a22c109e70c9e649de59401e9a208f13b21ec6138c311dd3a255da654bb1,archer-poison-arrow-red-backup-20261202-160902/manifest.json
+FX/object/poison_arrow_launch_red.dxt,Archer Poison Arrow red,7f7f6f814ca8bf637f74508e911f08806adb8ad6685b3b00bfc0f66289179d45,archer-poison-arrow-red-backup-20261202-160902/manifest.json
 FX/ord_cokblat_h01_fxh.fxb,Cork Blatta poison,4df7a9184fd07812106f69904046e255c91ef43491133943a251bf31586f85d9,cork-blatta-poison-red-backup/manifest.json
 FX/ord_cokblat_s01_fxh.fxb,Cork Blatta poison,29d61ab5b2bffa3a792cd33e90adf7ea022fb3b7777465bd1bf21bdfeece3902,cork-blatta-poison-red-backup/manifest.json
 FX/Particle/ba15su_big01_256_0000.dxt,Speed Up aura particles,87271766cc1388dd53d7f1c4c3a7633bf78ed8e9589c03777155173aac00aaa6,white-quick-speedup-aura-black-backup/manifest.json
@@ -32,6 +40,7 @@ FX/Particle/dark_g001_0003.dxt,Quickening aura,59c8018b4fd9e617558aed1361f5e483f
 FX/Particle/dark_g001_0004.dxt,Quickening aura,22f0196ce67b94811c9ed76cb44e9dba3df15fbd426bc7207a5fefee735362ee,white-quickening-black-backup/manifest.json
 FX/Particle/dark_g002_0000.dxt,Quickening aura,22f0196ce67b94811c9ed76cb44e9dba3df15fbd426bc7207a5fefee735362ee,white-quickening-black-backup/manifest.json
 FX/Particle/goblinelder_fire_0000.dxt,Goblin Priest fire,9a57dd1c69295f176bb62de20c3ccd17548a450d7ec1f3b1312522535843253d,goblin-priest-red-fire-backup/manifest.json
+FX/Particle/poison_arrow_red_0000.dxt,Archer Poison Arrow red,7e0cd9aa13be008575a9693f7eef66d8267e03e115d94b5ec0a50a2b5d317218,archer-poison-arrow-red-backup-20261202-160902/manifest.json
 FX/Particle/surt_g001_0000.dxt,Surt aura runes,3640b675c7ba3fc952529817b3b347379ab3a3a0a83d9f1727cd06f958eb7d93,white-quick-surt-rune-black-backup/manifest.json
 FX/Particle/surt_g001_0001.dxt,Surt aura runes,3640b675c7ba3fc952529817b3b347379ab3a3a0a83d9f1727cd06f958eb7d93,white-quick-surt-rune-black-backup/manifest.json
 FX/Particle/surt_g001_0002.dxt,Surt aura runes,3640b675c7ba3fc952529817b3b347379ab3a3a0a83d9f1727cd06f958eb7d93,white-quick-surt-rune-black-backup/manifest.json

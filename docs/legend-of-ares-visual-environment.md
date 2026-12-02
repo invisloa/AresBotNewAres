@@ -1,8 +1,8 @@
 # Legend of Ares visual environment
 
-Snapshot of `C:\Reforgix\Legend of Ares` from December 2, 2026. The installed client reports file version `1.0.0.181` and `Ares.ini` reports `Version=144`. The [file inventory](legend-of-ares-visual-files.csv) records the source-relative paths, live SHA-256 hashes, and backup evidence for 1,412 confirmed files, including 35 `.dxt` textures. It includes the meshes, effects, and tables needed to reproduce the textures in use.
+Snapshot of `C:\Reforgix\Legend of Ares` from December 2, 2026. The installed client reports file version `1.0.0.181` and `Ares.ini` reports `Version=144`. The [file inventory](legend-of-ares-visual-files.csv) records the source-relative paths, live SHA-256 hashes, and backup evidence for 1,421 confirmed files, including 38 `.dxt` textures. It includes the meshes, effects, and tables needed to reproduce the textures in use.
 
-The audit enumerated 6,061 textures across the game asset directories and compared documented changes with the live files. A clean copy of this exact build was unavailable for a complete stock-to-live comparison. Recent textures outside the backup manifests include the four `FX/Particle/warn_{fill,ring}_{blue,red}_256_0000.dxt` files, the `Item/{1111,1211,2111,2211}_1500_{1,3,4}.dxt` files, and `UI/icons/icon_200115.dxt` through `icon_200120.dxt` plus `icon_200115_sp.dxt`. Those files are present in the source installation, but their origins are unconfirmed. The full-folder transfer below carries those files too.
+The initial audit enumerated 6,061 textures across the game asset directories and compared documented changes with the live files. A clean copy of this exact build was unavailable for a complete stock-to-live comparison. Recent textures outside the backup manifests include the four `FX/Particle/warn_{fill,ring}_{blue,red}_256_0000.dxt` files, the `Item/{1111,1211,2111,2211}_1500_{1,3,4}.dxt` files, and `UI/icons/icon_200115.dxt` through `icon_200120.dxt` plus `icon_200115_sp.dxt`. Those files are present in the source installation, but their origins are unconfirmed. The full-folder transfer below carries those files too.
 
 ## Ground drops and item textures
 
@@ -50,6 +50,7 @@ The item table stores the ground bundle in zero-based column 50 and the grade in
 | Quickening aura | Six `FX/Particle/dark_g*.dxt` files and eleven linked `FX/agility_aura_*` effect files | Rotating rune textures are black. The backup manifest records the active files. |
 | Goblin Priest and Goblin Elder Master fire | `FX/Particle/goblinelder_fire_0000.dxt`, `FX/goblinelder-casting.fxb`, `FX/pillaroffire.fxb` | Warm gold, yellow, and orange in the copied texture become red. Cyan and grayscale pixels are preserved. The cast and hit color ramps are red. |
 | Cork Blatta poison | `FX/ord_cokblat_s01_fxh.fxb`, `FX/ord_cokblat_h01_fxh.fxb` | Green cast and hit color ramps recolored red. |
+| Archer Poison Arrow | `FX/{ba,ca}05pa_{s,h}01_fxh.fxb`, the two `FX/object/{ba,ca}05pa_m01_h.n3shape` files, `FX/Particle/poison_arrow_red_0000.dxt`, and `FX/object/poison_arrow_{launch,hit}_red.dxt` | Red projectile and impact visuals. All 40 Poison Arrow rows in the skill tree use launch FX 463 and hit FX 464. The edited files redirect the particles and shapes to private red textures and recolor the green impact ramps. Backup `archer-poison-arrow-red-backup-20261202-160902` contains the six original files, all nine installed files, and their hashes. |
 
 The live scroll inventory atlases `UI/icon25.dxt`, `UI/icon26.dxt`, `UI/icon27.dxt`, and `UI/icon36.dxt` match their original backups. The earlier G9 Axel Spear texture experiment and older player-marker shapes are historical. The current G9 appearance comes from the ground bundle.
 
