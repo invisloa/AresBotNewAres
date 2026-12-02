@@ -254,13 +254,10 @@ namespace DriverScanTester.Services
             try
             {
                 PlayerStateSnapshot source = ctx.Memory.GetPlayerStateSnapshot();
-                if (source.HasCoherentState && source.Map == destinationMap)
+                if (source.MapReadSucceeded && source.Map == destinationMap)
                 {
-                    if (ctx.Cot2TransitionSource.HasValue)
-                        return await RefreshCot2PositionAsync(ctx, destinationMap, token);
-
-                    ctx.Log($"[{operation}] Already on map {destinationMap}.");
-                    return true;
+                    ctx.Log($"[{operation}] Already on map {destinationMap}; refreshing arrival position with W.");
+                    return await RefreshCot2PositionAsync(ctx, destinationMap, token);
                 }
 
                 if (!source.HasCoherentState || source.Map != sourceMap)
@@ -317,8 +314,11 @@ namespace DriverScanTester.Services
             OperationContext ctx, int destinationMap, CancellationToken token)
         {
             const int cameraAngleBits = 1078677768;
-            const int tapIntervalMs = 100;
-            const int keyDownMs = 50;
+            const int arrivalX = 106;
+            const int arrivalY = 144;
+            const int arrivalRadius = 5;
+            const int pollMs = 100;
+            const int keyDownMs = 100;
             WKeyCameraController? camera = ctx.WCameraController ?? ctx.PathRunner.WCameraController;
             if (camera == null)
             {
@@ -327,25 +327,29 @@ namespace DriverScanTester.Services
             }
 
             ctx.FocusGameWindow();
-            ctx.PositionSync?.BeginTransition(nameof(GoInsideCOT2), ctx.Cot2TransitionSource);
+            ctx.PositionSync?.BeginTransition(nameof(GoInsideCOT2), ctx.Cot2TransitionSource, requireWRefresh: true);
             long transitionId = ctx.PositionSync?.TransitionId ?? 0;
             WKeyCameraOwner owner = camera.CreateOwner(nameof(GoInsideCOT2), ctx.SendWKeyEvent);
             PlayerStateSnapshot? beforeFirstTap = null;
             bool cameraSet = false;
-            for (int elapsed = 0; ; elapsed += tapIntervalMs)
+            PlayerStateSnapshot current;
+            for (int elapsed = 0; ; elapsed += pollMs)
             {
                 if (ctx.PauseController != null)
                     await ctx.PauseController.WaitIfPausedAsync(token);
                 token.ThrowIfCancellationRequested();
 
-                PlayerStateSnapshot current = ctx.Memory.GetPlayerStateSnapshot();
-                if (current.HasCoherentState && current.Map != destinationMap)
+                current = ctx.Memory.GetPlayerStateSnapshot();
+                if (current.MapReadSucceeded && current.Map != 0 && current.Map != destinationMap)
                 {
                     ctx.Log($"[GoInsideCOT2] Map changed to {current.Map} during position refresh.");
                     return false;
                 }
 
-                if (current.HasCoherentState && beforeFirstTap is { } baseline && current.PositionChangedFrom(baseline))
+                double dx = current.X - arrivalX;
+                double dy = current.Y - arrivalY;
+                if (current.HasCoherentState && beforeFirstTap is { } baseline &&
+                    dx * dx + dy * dy <= arrivalRadius * arrivalRadius)
                 {
                     if (ctx.PositionSync?.TryCompleteTransition(transitionId, current) == false)
                         return false;
@@ -358,8 +362,7 @@ namespace DriverScanTester.Services
                 if (elapsed >= BotConstants.Delays.MapTransitionSettleTimeoutMs)
                     break;
 
-                int keyUpWaitMs = tapIntervalMs;
-                if (current.HasCoherentState)
+                if (current.HasCoherentState && !beforeFirstTap.HasValue)
                 {
                     cameraSet = cameraSet || camera.TrySetCameraAngleBits(cameraAngleBits);
                     if (cameraSet && camera.TryAcquireW(owner, requireExclusive: true))
@@ -373,17 +376,16 @@ namespace DriverScanTester.Services
                         {
                             camera.ReleaseW(owner);
                         }
-                        keyUpWaitMs -= keyDownMs;
                     }
 
                     if (camera.HasUnresolvedPhysicalWRelease)
                         return false;
                 }
 
-                await (ctx.PauseController?.PausableDelayAsync(keyUpWaitMs, token) ?? Task.Delay(keyUpWaitMs, token));
+                await (ctx.PauseController?.PausableDelayAsync(pollMs, token) ?? Task.Delay(pollMs, token));
             }
 
-            ctx.Log($"[GoInsideCOT2] Position refresh timed out on map {destinationMap}. Camera set={cameraSet}, W tapped={beforeFirstTap.HasValue}.");
+            ctx.Log($"[GoInsideCOT2] Position refresh timed out waiting for ({arrivalX},{arrivalY}) within {arrivalRadius} units on map {destinationMap}. Last read: {current.Describe()}. Camera set={cameraSet}, W tapped={beforeFirstTap.HasValue}.");
             return false;
         }
 

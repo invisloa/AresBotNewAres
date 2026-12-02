@@ -11,15 +11,19 @@ namespace DriverScanTester.Tests
     public sealed class GoInsideCOT2Tests
     {
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task PortalLoadingTapsWUntilPositionChangesOrTheOperationIsCancelled(bool cancelDuringTap)
+        [InlineData(false, false, 144, true)]
+        [InlineData(false, true, 144, false)]
+        [InlineData(true, false, 149, true)]
+        [InlineData(true, false, 150, false)]
+        public async Task ConfirmsArrivalOnlyWithinFiveUnitsAfterOneWTap(
+            bool startOnDestinationMap, bool cancelDuringTap, short postTapY, bool expectedSuccess)
         {
             const ulong moduleBase = 0x100000;
             const ulong playerBase = 0x200000;
             const ulong cameraBase = 0x300000;
-            int map = 36;
-            short destinationY = 120;
+            int map = startOnDestinationMap ? 37 : 36;
+            short destinationX = 69;
+            short destinationY = 147;
             int yawBits = 0;
             short verticalLock = 0;
             int recoveryRequests = 0;
@@ -41,20 +45,21 @@ namespace DriverScanTester.Tests
             bool success = await new OperationRunnerService(context, Log)
                 .RunOnceAsync("GoInsideCOT2", timeout.Token);
 
-            Assert.Equal(!cancelDuringTap, success);
-            Assert.True(portalWasActiveAtMovementStop);
-            Assert.Equal(PathRunStopReason.GameUnresponsive, runner.LastStopReason);
+            Assert.Equal(expectedSuccess, success);
+            Assert.Equal(!startOnDestinationMap, portalWasActiveAtMovementStop);
+            Assert.Equal(startOnDestinationMap ? PathRunStopReason.None : PathRunStopReason.GameUnresponsive, runner.LastStopReason);
             Assert.Equal(0, recoveryRequests);
             Assert.Equal(0, camera.ActiveWOwnerCount);
             Assert.False(memory.IsPortalTraversalActive);
-            Assert.Equal(cancelDuringTap, sync.HasPendingTransition);
-            Assert.Equal(cancelDuringTap ? new[] { false, true } : new[] { false, true, false, true }, wEvents);
+            Assert.Equal(!expectedSuccess, sync.HasPendingTransition);
+            Assert.Equal(new[] { false, true }, wEvents);
             Assert.All(yawAtKeyDown, bits => Assert.Equal(1078677768, bits));
-            if (!cancelDuringTap)
+            if (expectedSuccess)
             {
                 PlayerStateSnapshot validated = Assert.IsType<PlayerStateSnapshot>(sync.LastValidatedState);
                 Assert.Equal(37, validated.Map);
-                Assert.Equal(121, validated.Y);
+                Assert.Equal(106, validated.X);
+                Assert.Equal(postTapY, validated.Y);
             }
 
             void SendW(bool keyUp)
@@ -66,8 +71,11 @@ namespace DriverScanTester.Tests
                     if (cancelDuringTap)
                         timeout.Cancel();
                 }
-                else if (wEvents.Count == 4)
-                    destinationY++;
+                else if (!cancelDuringTap)
+                {
+                    destinationX = 106;
+                    destinationY = postTapY;
+                }
             }
 
             void Log(string message)
@@ -86,7 +94,7 @@ namespace DriverScanTester.Tests
                     moduleBase + BotConstants.MemoryOffsets.PlayerPtr when map > 0 => BitConverter.GetBytes(playerBase),
                     moduleBase + BotConstants.MemoryOffsets.CameraPtr => BitConverter.GetBytes(cameraBase),
                     playerBase + BotConstants.MemoryOffsets.CurrentMap => BitConverter.GetBytes(map),
-                    playerBase + BotConstants.MemoryOffsets.X => BitConverter.GetBytes((short)67),
+                    playerBase + BotConstants.MemoryOffsets.X => BitConverter.GetBytes(map == 36 ? (short)67 : destinationX),
                     playerBase + BotConstants.MemoryOffsets.Y => BitConverter.GetBytes(map == 36 ? (short)198 : destinationY),
                     cameraBase + BotConstants.MemoryOffsets.CameraAngle => BitConverter.GetBytes(yawBits),
                     cameraBase + BotConstants.MemoryOffsets.CameraVerticalLockOffset => BitConverter.GetBytes(verticalLock),
