@@ -136,7 +136,7 @@
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
                                     <Button Grid.Row="0" Grid.ColumnSpan="2" Content="Capture Position" Command="{Binding CapturePositionCommand}"
-                                            Style="{StaticResource SecondaryActionButtonStyle}" ToolTip="Capture the current player position as a path point. Press Home while the Path Editor is open."/>
+                                            Style="{StaticResource SecondaryActionButtonStyle}" ToolTip="Press Home in the game to capture a path point while the Path Editor is open."/>
                                     <Button Grid.Row="1" Grid.Column="0" Content="Add Point (0,0)" Command="{Binding AddPointCommand}"
                                             Style="{StaticResource SecondaryActionButtonStyle}"/>
                                     <Button Grid.Row="1" Grid.Column="1" Content="Add Method Step" Command="{Binding AddMethodStepCommand}"

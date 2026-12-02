@@ -186,6 +186,7 @@ namespace DriverScanTester.ViewModels
         // attaches. Plain editing/saving of paths never touches the game at all.
         private readonly BotGameAccess _gameAccess;
         private readonly Action<string> _log;
+        internal uint AttachedGameProcessId => _gameAccess.IsAttached() ? _gameAccess.GetPid() : 0;
 
         // --- Commands ---
         // Editor
