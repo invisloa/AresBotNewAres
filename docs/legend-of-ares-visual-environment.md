@@ -1,10 +1,11 @@
-# Legend of Ares visual environment
+﻿# Legend of Ares visual environment
 
 Snapshot of `C:\Reforgix\Legend of Ares` from December 2, 2026. The installed client reports file version `1.0.0.181` and `Ares.ini` reports `Version=144`. The [file inventory](legend-of-ares-visual-files.csv) records the source-relative paths, live SHA-256 hashes, and backup evidence for 1,421 confirmed files, including 38 `.dxt` textures. It includes the meshes, effects, and tables needed to reproduce the textures in use.
 
 The initial audit enumerated 6,061 textures across the game asset directories and compared documented changes with the live files. A clean copy of this exact build was unavailable for a complete stock-to-live comparison. Recent textures outside the backup manifests include the four `FX/Particle/warn_{fill,ring}_{blue,red}_256_0000.dxt` files, the `Item/{1111,1211,2111,2211}_1500_{1,3,4}.dxt` files, and `UI/icons/icon_200115.dxt` through `icon_200120.dxt` plus `icon_200115_sp.dxt`. Those files are present in the source installation, but their origins are unconfirmed. The full-folder transfer below carries those files too.
 
 ## Ground drops and item textures
+
 
 The item table stores the ground bundle in zero-based column 50 and the grade in column 56. `DATA/BattomItem.tbl` maps bundle IDs to the models in `object`. Transfer both tables together, along with the assets they reference. The color values below describe the texture pixels. In-game lighting can affect how they appear.
 
