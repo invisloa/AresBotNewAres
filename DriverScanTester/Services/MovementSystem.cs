@@ -411,6 +411,7 @@ namespace DriverScanTester.Services
         // State
         private Queue<Waypoint> _waypoints = new Queue<Waypoint>();
         private List<Waypoint> _initialPath = new List<Waypoint>();
+        private int _combatManaBacktrackWaypointsRemaining;
         private Waypoint? _lastReachedWaypoint;
         // A return stays spent until the blocked point is actually reached,
         // even if resynchronizing skips the point in the meantime.
@@ -4497,7 +4498,7 @@ namespace DriverScanTester.Services
             ApplyAutomaticLootDisabledPolicy();
             if (!IsDotOpeningCombatMode(CurrentMode))
             {
-                _combatManaStallRecovery.Reset();
+                _combatManaStallRecovery.ResetObservations();
                 _combatManaReverseStart = null;
             }
 
@@ -5731,7 +5732,7 @@ namespace DriverScanTester.Services
             // ── Route resync after combat ──
             // The resync request is preserved while loot is pending; this branch can only
             // run after the mandatory barrier released navigation.
-            if (CanRunRouteResyncAfterCombat(
+            if (_combatManaBacktrackWaypointsRemaining == 0 && CanRunRouteResyncAfterCombat(
                     _routeResyncPendingAfterCombat,
                     !IsAutomaticLootDisabled && _lootBarrier.IsBlockingNavigation))
             {
@@ -5784,7 +5785,10 @@ namespace DriverScanTester.Services
                     }
                 }
 
+                bool wasBacktracking = _combatManaBacktrackWaypointsRemaining > 0;
                 await AdvanceReachedWaypoints(currX, currY, token);
+                if (wasBacktracking && _combatManaBacktrackWaypointsRemaining == 0)
+                    return;
 
                 if (_goalReached)
                 {
@@ -6104,6 +6108,14 @@ namespace DriverScanTester.Services
                 }
 
                 _waypoints.Dequeue();
+                bool completedCombatManaBacktrack = _combatManaBacktrackWaypointsRemaining > 0 &&
+                    --_combatManaBacktrackWaypointsRemaining == 0;
+                if (completedCombatManaBacktrack)
+                {
+                    StopMoving();
+                    _combatManaStallRecovery.CompleteBacktrack();
+                    _log("[CombatRecovery] Backtrack complete. Resuming the route in its normal mode.");
+                }
                 // A consumed waypoint ends its leg; the next target must be able to apply
                 // its own start camera even when it repeats the same coordinates.
                 ClearStartCameraAngleApplication();
@@ -6142,6 +6154,9 @@ namespace DriverScanTester.Services
                 ResetCombatStateForWaypointChange();
 
                 advanced = true;
+
+                if (completedCombatManaBacktrack)
+                    break;
 
                 if (_waypoints.Count == 0)
                 {
@@ -8271,6 +8286,12 @@ namespace DriverScanTester.Services
         /// </summary>
         private void ResetStuckAndUnstuckState(string reason, bool preserveDotEncounter = false)
         {
+            while (_combatManaBacktrackWaypointsRemaining > 0 && _waypoints.Count > 0)
+            {
+                _waypoints.Dequeue();
+                _combatManaBacktrackWaypointsRemaining--;
+            }
+            _combatManaBacktrackWaypointsRemaining = 0;
             _combatManaStallRecovery.Reset();
             _combatManaReverseStart = null;
             CancelCombatGateWaypointReturn($"route reset: {reason}");
@@ -9249,14 +9270,14 @@ namespace DriverScanTester.Services
 
         private bool TryHandleCombatManaStall(int targetId, CancellationToken token)
         {
-            if (Volatile.Read(ref _stopRequested) != 0 || _memoryService.GetIsInCity())
+            if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0 || _memoryService.GetIsInCity())
                 return false;
 
-            bool requestRepot = _combatManaStallRecovery.RecordStalledAttack(targetId);
+            bool stalledOnTwoTargets = _combatManaStallRecovery.RecordStalledAttack(targetId);
             _log($"[CombatRecovery] No mana drop on target {targetId}. " +
-                 $"Repositions={_combatManaStallRecovery.Repositions}/{CombatManaStallRecovery.RequiredRepositions}, " +
+                 $"verified repositions={_combatManaStallRecovery.Repositions}, " +
                  $"distinct stalled targets={_combatManaStallRecovery.StalledTargets}/{CombatManaStallRecovery.RequiredTargets}.");
-            if (!requestRepot || InternalRepotEnabled)
+            if (!stalledOnTwoTargets || InternalRepotEnabled)
             {
                 if (_combatManaStallRecovery.ConsecutiveStallsOnTarget <= CombatManaStallRecovery.RequiredRepositions)
                     return false;
@@ -9276,13 +9297,102 @@ namespace DriverScanTester.Services
                 return true;
             }
 
+            if (!_combatManaStallRecovery.BacktrackCompleted)
+            {
+                if (TryStartCombatManaBacktrack())
+                    return true;
+
+                _log("[CombatRecovery] No earlier waypoint on this route leg is available for a backtrack.");
+                _combatManaStallRecovery.ResetObservations();
+                return false;
+            }
+
             _log($"[CombatRecovery] No mana drop on {CombatManaStallRecovery.RequiredTargets} distinct targets after " +
-                 $"{CombatManaStallRecovery.RequiredRepositions} verified repositions. Requesting Repot.");
+                 "the OnlyMove backtrack. Requesting Repot.");
             _waypointRepotRequested = true;
             CaptureStuckScreenshot();
             CancelDotOpening("combat mana stall requested Repot");
             ReleaseCombatKeys();
             StopMoving();
+            return true;
+        }
+
+        private bool TryStartCombatManaBacktrack()
+        {
+            bool goBackward = LoopPath && !IsClosedLoop() && !_loopForward;
+            int currentIndex = _finalStandbyActive
+                ? _initialPath.IndexOf(_finalStandbyWaypoint)
+                : GetCurrentWaypointIndex(goBackward);
+            if (currentIndex < 0)
+                return false;
+
+            const int backtrackWaypointCount = 2;
+            int previousIndexStep = goBackward ? 1 : -1;
+            var previousWaypoints = new List<Waypoint>(backtrackWaypointCount);
+            for (int step = 1; step <= backtrackWaypointCount; step++)
+            {
+                int index = currentIndex + step * previousIndexStep;
+                if (index < 0 || index >= _initialPath.Count)
+                    break;
+
+                Waypoint previous = _initialPath[index];
+                // Never backtrack across an operation that may have changed the map or
+                // require executing it again from the opposite direction.
+                if (previous.IsOperationStep || !string.IsNullOrWhiteSpace(previous.OnArrivalOperation))
+                    break;
+
+                previousWaypoints.Add(previous);
+            }
+            if (previousWaypoints.Count == 0)
+                return false;
+
+            CancelDotOpening("combat mana backtrack");
+            CancelMobGrouping("combat mana backtrack");
+            StopMoving();
+            ResetCombatStateForWaypointChange();
+            ResetSpecialRecoveryAttempt();
+            ResetBearingState();
+            ClearStartCameraAngleApplication();
+            ResetActionStuckTracking();
+            ResetNavigationProgressTracking();
+            _routeResyncPendingAfterCombat = false;
+            _repositionRetryCount = 0;
+            _lastRepositionPos = null;
+            _consecutiveStuckAttempts = 0;
+            _lastStuckAttemptPos = null;
+
+            var retreatRoute = new Queue<Waypoint>();
+            foreach (Waypoint previous in previousWaypoints)
+            {
+                Waypoint retreat = previous;
+                retreat.Mode = BotMode.OnlyMove;
+                retreat.StartCameraAngleBits = null;
+                retreat.StuckRecoveryType = WaypointStuckRecoveryType.Default;
+                retreatRoute.Enqueue(retreat);
+            }
+
+            // Once at the retreat destination, retrace the same bends in the
+            // original mode and then continue the unconsumed portion of the route.
+            for (int i = previousWaypoints.Count - 2; i >= 0; i--)
+                retreatRoute.Enqueue(previousWaypoints[i]);
+            foreach (Waypoint waypoint in _waypoints)
+                retreatRoute.Enqueue(waypoint);
+            if (_finalStandbyActive)
+            {
+                Waypoint returnToStandby = _finalStandbyWaypoint;
+                returnToStandby.OnArrivalOperation = string.Empty;
+                retreatRoute.Enqueue(returnToStandby);
+                _finalStandbyActive = false;
+            }
+
+            _waypoints = retreatRoute;
+            _combatManaBacktrackWaypointsRemaining = previousWaypoints.Count;
+            _initialResyncDone = true;
+            RearmInitialHeadingAlignment("combat mana backtrack");
+            RefreshLootBarrier();
+            Waypoint destination = previousWaypoints[^1];
+            _log($"[CombatRecovery] No mana drop on {CombatManaStallRecovery.RequiredTargets} distinct targets. " +
+                 $"Backtracking {previousWaypoints.Count} waypoint(s) in OnlyMove to ({destination.X:F1},{destination.Y:F1}).");
             return true;
         }
 

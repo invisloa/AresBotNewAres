@@ -11,6 +11,7 @@ namespace DriverScanTester.Services
         internal int Repositions { get; private set; }
         internal int StalledTargets { get; private set; }
         internal int ConsecutiveStallsOnTarget { get; private set; }
+        internal bool BacktrackCompleted { get; private set; }
 
         internal void RecordReposition(float displacement)
         {
@@ -36,18 +37,30 @@ namespace DriverScanTester.Services
                 StalledTargets = RequiredTargets;
             }
 
-            return Repositions == RequiredRepositions && StalledTargets == RequiredTargets;
+            return StalledTargets == RequiredTargets;
         }
 
         internal void ResetConsecutiveStalls() => ConsecutiveStallsOnTarget = 0;
 
-        internal void Reset()
+        internal void CompleteBacktrack()
+        {
+            ResetObservations();
+            BacktrackCompleted = true;
+        }
+
+        internal void ResetObservations()
         {
             _firstStalledTarget = 0;
             _lastStalledTarget = 0;
             ResetConsecutiveStalls();
             Repositions = 0;
             StalledTargets = 0;
+        }
+
+        internal void Reset()
+        {
+            ResetObservations();
+            BacktrackCompleted = false;
         }
     }
 }

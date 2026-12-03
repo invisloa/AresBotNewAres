@@ -679,32 +679,53 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task PersistentDotStallsRequestRepotOnSecondMobAfterTwoVerifiedMoves()
+        public async Task SecondStalledMobBacktracksTwoWaypointsThenARepeatRequestsRepot()
         {
             var client = new FakeClient();
             using var rig = new DotOpeningRig(client, mode: BotMode.MoveAndAttackAndLoot, sharedCamera: true);
+            var route = new[] { 4980, 4990, 5005, 5030 }.Select(coordinate =>
+                new Waypoint(coordinate, coordinate, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot)).ToList();
+            typeof(MovementSystem).GetField("_initialPath", PrivateInstance)!.SetValue(rig, route);
+            typeof(MovementSystem).GetField("_waypoints", PrivateInstance)!.SetValue(rig, new Queue<Waypoint>(route.Skip(2)));
+            typeof(MovementSystem).GetField("_initialResyncDone", PrivateInstance)!.SetValue(rig, true);
             rig.OnForwardDown = () => client.X = client.Y = 5005;
-            client.TabResults.Enqueue(MonsterA);
             client.TabResults.Enqueue(MonsterB);
 
-            for (int attempt = 0; attempt < 3; attempt++)
+            for (int attempt = 0; attempt < 2; attempt++)
             {
                 client.X = client.Y = 5000;
                 await rig.Tick();
                 await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
-                Assert.Equal(attempt == 2, rig.IsWaypointRepotRequested);
-                Assert.Equal(attempt == 2 ? 1 : 0, rig.StuckScreenshots);
+                Assert.False(rig.IsWaypointRepotRequested);
             }
 
-            Assert.Equal(new[] { MonsterA, MonsterA, MonsterB }, rig.SkillFourTargets);
-            Assert.Equal(2, rig.MovementDowns);
-            Assert.Equal(2, rig.TabCount);
-            Assert.Equal(3, rig.SkillFourReleases);
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+            Assert.Equal(1, rig.TabCount);
+            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
             Assert.False(rig.IsSweeping);
+            rig.OnForwardDown = null;
+            client.X = client.Y = 4990;
+            await rig.Tick();
+            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
+            client.X = client.Y = 4980;
+            await rig.Tick();
+            Assert.Equal(BotMode.MoveAndAttackAndLoot, rig.CurrentMode);
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+            Assert.Equal(1, rig.TabCount);
+
+            rig.OnForwardDown = () => client.X = client.Y = 4990;
+            client.TabResults.Enqueue(MonsterA);
+            await rig.Tick();
+            await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+            Assert.False(rig.IsWaypointRepotRequested);
+            await rig.Tick();
+            await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+            Assert.True(rig.IsWaypointRepotRequested);
+            Assert.Equal(1, rig.StuckScreenshots);
         }
 
         [Fact]
-        public void CombatManaStallNeedsBothCountersAndResetsAfterProgress()
+        public void CombatManaStallRequiresTwoTargetsAndClearsBacktrackAfterManaProgress()
         {
             var recovery = new CombatManaStallRecovery();
             Assert.False(recovery.RecordStalledAttack(MonsterA));
@@ -717,9 +738,15 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, recovery.StalledTargets);
 
             recovery.RecordReposition(2);
-            Assert.False(recovery.RecordStalledAttack(MonsterB));
+            Assert.True(recovery.RecordStalledAttack(MonsterB));
             Assert.Equal(2, recovery.StalledTargets);
+            recovery.CompleteBacktrack();
+            Assert.True(recovery.BacktrackCompleted);
+            Assert.Equal(0, recovery.StalledTargets);
+            recovery.ResetObservations();
+            Assert.True(recovery.BacktrackCompleted);
             recovery.Reset();
+            Assert.False(recovery.BacktrackCompleted);
             Assert.Equal(0, recovery.Repositions);
             Assert.Equal(0, recovery.StalledTargets);
 
