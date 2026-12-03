@@ -368,6 +368,38 @@
     "LockGroup": 0
   },
   {
+    "AddressText": "0x16C4379E",
+    "NameText": "Vendor_FirstSlotItem_Type (inventory layout candidate)",
+    "ValueText": "",
+    "ValueType": 1,
+    "Priority": 2,
+    "LockGroup": 0
+  },
+  {
+    "AddressText": "0x16C437A0",
+    "NameText": "Vendor_FirstSlotItem_FirstStatCode (inventory layout candidate)",
+    "ValueText": "",
+    "ValueType": 0,
+    "Priority": 2,
+    "LockGroup": 0
+  },
+  {
+    "AddressText": "0x16C437A2",
+    "NameText": "Vendor_FirstSlotItem_SecondStatCode (inventory layout candidate)",
+    "ValueText": "",
+    "ValueType": 0,
+    "Priority": 2,
+    "LockGroup": 0
+  },
+  {
+    "AddressText": "0x16C437A3",
+    "NameText": "Vendor_FirstSlotItem_SecondStatNextByte (inventory layout candidate)",
+    "ValueText": "",
+    "ValueType": 0,
+    "Priority": 2,
+    "LockGroup": 0
+  },
+  {
     "AddressText": "0x16C437A4",
     "NameText": "Vendor_FirstSlotItem_Quantity (session address)",
     "ValueText": "",

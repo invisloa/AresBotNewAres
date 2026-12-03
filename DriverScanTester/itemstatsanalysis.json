@@ -1,7 +1,7 @@
 [
     {
         "AddressText":  "0x16C43784",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x20 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x20 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -13,11 +13,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43785",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x1F - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x1F - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -29,11 +29,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43786",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x1E - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x1E - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -45,11 +45,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43787",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x1D - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x1D - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -61,11 +61,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43788",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x1C - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x1C - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -77,11 +77,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43789",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x1B - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x1B - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -93,11 +93,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4378A",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x1A - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x1A - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -109,11 +109,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4378B",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x19 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x19 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -125,11 +125,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4378C",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x18 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x18 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -141,11 +141,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4378D",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x17 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x17 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -157,11 +157,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4378E",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x16 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x16 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -173,11 +173,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4378F",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x15 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x15 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -189,11 +189,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43790",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x14 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x14 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -205,11 +205,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43791",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x13 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x13 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -221,11 +221,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43792",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x12 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x12 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -237,11 +237,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43793",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x11 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x11 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -253,11 +253,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43794",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x10 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x10 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -269,11 +269,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43795",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x0F - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x0F - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -285,11 +285,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43796",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x0E - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x0E - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -301,11 +301,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43797",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x0D - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x0D - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -317,11 +317,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43798",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x0C - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x0C - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -333,11 +333,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C43799",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x0B - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x0B - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -349,11 +349,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4379A",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x0A - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x0A - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -365,11 +365,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4379B",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x09 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x09 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -381,11 +381,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4379C",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x08 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x08 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -397,11 +397,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4379D",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x07 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x07 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -413,11 +413,31 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4379E",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x06 - Unknown byte",
+        "NameText":  "Vendor Slot 1 - Item type ID [Inventory sell slot candidate]",
+        "ValueText":  "",
+        "ValueType":  1,
+        "Priority":  2,
+        "LockGroup":  0,
+        "RelativeAddressExpression":  "0x16C437A4 - 0x6",
+        "OffsetFromQuantityBytes":  -6,
+        "OffsetFromQuantityHex":  "-0x06",
+        "FieldStatus":  "vendor_offset_unverified",
+        "FieldWidthBytes":  2,
+        "ObservedValueDecimal":  null,
+        "ObservedValueHex":  null,
+        "ObservationSource":  null,
+        "AddressScope":  "Session-specific absolute address",
+        "SourceLayout":  "Inventory sell slot",
+        "SourceMember":  "TryGetSellSlotItemType",
+        "Notes":  "Signed 16-bit item type read by the inventory seller. The vendor address is inferred from the observed quantity byte."
+    },
+    {
+        "AddressText":  "0x16C4379E",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x06 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -429,11 +449,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C4379F",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x05 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x05 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -445,11 +465,51 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A0",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x04 - Unknown byte",
+        "NameText":  "Vendor Slot 1 - First stat code (Baruch / stat1) [Inventory sell slot candidate]",
+        "ValueText":  "",
+        "ValueType":  0,
+        "Priority":  2,
+        "LockGroup":  0,
+        "RelativeAddressExpression":  "0x16C437A4 - 0x4",
+        "OffsetFromQuantityBytes":  -4,
+        "OffsetFromQuantityHex":  "-0x04",
+        "FieldStatus":  "vendor_offset_unverified",
+        "FieldWidthBytes":  1,
+        "ObservedValueDecimal":  null,
+        "ObservedValueHex":  null,
+        "ObservationSource":  null,
+        "AddressScope":  "Session-specific absolute address",
+        "SourceLayout":  "Inventory sell slot",
+        "SourceMember":  "TryGetSellSlotItemStat1",
+        "Notes":  "Raw first-stat code. Its decoded meaning depends on its code family."
+    },
+    {
+        "AddressText":  "0x16C437A0",
+        "NameText":  "Vendor Slot 1 - Item type ID [Storage slot candidate]",
+        "ValueText":  "",
+        "ValueType":  1,
+        "Priority":  2,
+        "LockGroup":  0,
+        "RelativeAddressExpression":  "0x16C437A4 - 0x4",
+        "OffsetFromQuantityBytes":  -4,
+        "OffsetFromQuantityHex":  "-0x04",
+        "FieldStatus":  "vendor_offset_unverified",
+        "FieldWidthBytes":  2,
+        "ObservedValueDecimal":  null,
+        "ObservedValueHex":  null,
+        "ObservationSource":  null,
+        "AddressScope":  "Session-specific absolute address",
+        "SourceLayout":  "Storage slot",
+        "SourceMember":  "TryGetStorageItemType",
+        "Notes":  "Alternative to the inventory layout if the vendor uses a storage-like record."
+    },
+    {
+        "AddressText":  "0x16C437A0",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x04 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -461,11 +521,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A1",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x03 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x03 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -477,11 +537,51 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A2",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x02 - Unknown byte",
+        "NameText":  "Vendor Slot 1 - First stat code (stat1) [Storage slot candidate]",
+        "ValueText":  "",
+        "ValueType":  0,
+        "Priority":  2,
+        "LockGroup":  0,
+        "RelativeAddressExpression":  "0x16C437A4 - 0x2",
+        "OffsetFromQuantityBytes":  -2,
+        "OffsetFromQuantityHex":  "-0x02",
+        "FieldStatus":  "vendor_offset_unverified",
+        "FieldWidthBytes":  1,
+        "ObservedValueDecimal":  null,
+        "ObservedValueHex":  null,
+        "ObservationSource":  null,
+        "AddressScope":  "Session-specific absolute address",
+        "SourceLayout":  "Storage slot",
+        "SourceMember":  "TryGetStorageItemStat1",
+        "Notes":  "Alternative to the inventory layout if the vendor uses a storage-like record."
+    },
+    {
+        "AddressText":  "0x16C437A2",
+        "NameText":  "Vendor Slot 1 - Second stat code (Keluhi / stat2) [Inventory sell slot candidate]",
+        "ValueText":  "",
+        "ValueType":  0,
+        "Priority":  2,
+        "LockGroup":  0,
+        "RelativeAddressExpression":  "0x16C437A4 - 0x2",
+        "OffsetFromQuantityBytes":  -2,
+        "OffsetFromQuantityHex":  "-0x02",
+        "FieldStatus":  "vendor_offset_unverified",
+        "FieldWidthBytes":  1,
+        "ObservedValueDecimal":  null,
+        "ObservedValueHex":  null,
+        "ObservationSource":  null,
+        "AddressScope":  "Session-specific absolute address",
+        "SourceLayout":  "Inventory sell slot",
+        "SourceMember":  "TryGetSellSlotItemStat2",
+        "Notes":  "Raw second-stat code. The seller maps e.g. codes 10 to 14 to Dalphon +2, +4, +6, +8, and +10."
+    },
+    {
+        "AddressText":  "0x16C437A2",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x02 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -493,11 +593,51 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A3",
-        "NameText":  "Vendor Slot 1 region - Quantity -0x01 - Unknown byte",
+        "NameText":  "Vendor Slot 1 - Byte next to the second stat [Inventory sell slot candidate]",
+        "ValueText":  "",
+        "ValueType":  0,
+        "Priority":  2,
+        "LockGroup":  0,
+        "RelativeAddressExpression":  "0x16C437A4 - 0x1",
+        "OffsetFromQuantityBytes":  -1,
+        "OffsetFromQuantityHex":  "-0x01",
+        "FieldStatus":  "vendor_offset_unverified",
+        "FieldWidthBytes":  1,
+        "ObservedValueDecimal":  null,
+        "ObservedValueHex":  null,
+        "ObservationSource":  null,
+        "AddressScope":  "Session-specific absolute address",
+        "SourceLayout":  "Inventory sell slot",
+        "SourceMember":  "User observation next to the second stat in the inventory",
+        "Notes":  "Meaning unverified. Keep both bytes visible when comparing the tooltip."
+    },
+    {
+        "AddressText":  "0x16C437A3",
+        "NameText":  "Vendor Slot 1 - Second stat code (stat2) [Storage slot candidate]",
+        "ValueText":  "",
+        "ValueType":  0,
+        "Priority":  2,
+        "LockGroup":  0,
+        "RelativeAddressExpression":  "0x16C437A4 - 0x1",
+        "OffsetFromQuantityBytes":  -1,
+        "OffsetFromQuantityHex":  "-0x01",
+        "FieldStatus":  "vendor_offset_unverified",
+        "FieldWidthBytes":  1,
+        "ObservedValueDecimal":  null,
+        "ObservedValueHex":  null,
+        "ObservationSource":  null,
+        "AddressScope":  "Session-specific absolute address",
+        "SourceLayout":  "Storage slot",
+        "SourceMember":  "TryGetStorageItemStat2",
+        "Notes":  "Alternative to the inventory layout if the vendor uses a storage-like record."
+    },
+    {
+        "AddressText":  "0x16C437A3",
+        "NameText":  "Vendor Slot 1 region - Quantity -0x01 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -509,7 +649,7 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A4",
@@ -525,11 +665,11 @@
         "ObservedValueHex":  "0x01",
         "ObservationSource":  "User-provided observation",
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Vendor item quantity observed as 1 in the first vendor slot. Offset zero is the quantity byte, not a confirmed record start."
+        "Notes":  "Observed quantity byte. The vendor record start and pointer chain remain unverified."
     },
     {
         "AddressText":  "0x16C437A5",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x01 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x01 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -541,11 +681,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A6",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x02 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x02 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -557,11 +697,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A7",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x03 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x03 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -573,11 +713,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A8",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x04 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x04 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -589,11 +729,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437A9",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x05 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x05 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -605,11 +745,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437AA",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x06 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x06 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -621,11 +761,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437AB",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x07 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x07 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -637,11 +777,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437AC",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x08 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x08 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -653,11 +793,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437AD",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x09 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x09 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -669,11 +809,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437AE",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x0A - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x0A - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -685,11 +825,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437AF",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x0B - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x0B - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -701,11 +841,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B0",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x0C - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x0C - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -717,11 +857,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B1",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x0D - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x0D - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -733,11 +873,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B2",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x0E - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x0E - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -749,11 +889,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B3",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x0F - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x0F - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -765,11 +905,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B4",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x10 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x10 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -781,11 +921,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B5",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x11 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x11 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -797,11 +937,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B6",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x12 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x12 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -813,11 +953,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B7",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x13 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x13 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -829,11 +969,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B8",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x14 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x14 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -845,11 +985,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437B9",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x15 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x15 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -861,11 +1001,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437BA",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x16 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x16 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -877,11 +1017,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437BB",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x17 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x17 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -893,11 +1033,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437BC",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x18 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x18 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -909,11 +1049,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437BD",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x19 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x19 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -925,11 +1065,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437BE",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x1A - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x1A - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -941,11 +1081,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437BF",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x1B - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x1B - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -957,11 +1097,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437C0",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x1C - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x1C - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -973,11 +1113,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437C1",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x1D - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x1D - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -989,11 +1129,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437C2",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x1E - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x1E - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -1005,11 +1145,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437C3",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x1F - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x1F - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -1021,11 +1161,11 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     },
     {
         "AddressText":  "0x16C437C4",
-        "NameText":  "Vendor Slot 1 region - Quantity +0x20 - Unknown byte",
+        "NameText":  "Vendor Slot 1 region - Quantity +0x20 - Raw byte",
         "ValueText":  "",
         "ValueType":  0,
         "Priority":  2,
@@ -1037,6 +1177,6 @@
         "ObservedValueHex":  null,
         "ObservationSource":  null,
         "AddressScope":  "Session-specific absolute address",
-        "Notes":  "Adjacent byte in the diagnostic window. Field boundaries and membership in the vendor item record are unverified."
+        "Notes":  "Raw byte in the diagnostic window. Membership in the vendor item record is unverified."
     }
 ]
