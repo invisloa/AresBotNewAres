@@ -1578,7 +1578,10 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads inventory slot item stat2 (Keluchi).
-        /// Verified: [Ares.exe + 0x489BC8] + 0x109E → slot offset +4.
+        /// First sell slot: [Ares.exe + 0x489BC8] + 0xF1E (slot offset +4).
+        /// The next byte (slot offset +5) has an unverified meaning. Earlier Dalphon
+        /// tooltip observations suggested +8, but a later edit showed Dexterity +10.
+        /// The edited address and both byte values must be confirmed before interpreting it.
         /// </summary>
         public int TryGetSellSlotItemStat2(int slotIndex)
         {

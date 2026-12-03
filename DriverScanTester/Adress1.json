@@ -352,6 +352,30 @@
     "LockGroup": 0
   },
   {
+    "AddressText": "[Ares.exe \u002B 0x489BC8] \u002B 0xF1E",
+    "NameText": "Sell_FirstSellSlotItem_SecondStatCode",
+    "ValueText": "",
+    "ValueType": 0,
+    "Priority": 2,
+    "LockGroup": 0
+  },
+  {
+    "AddressText": "[Ares.exe \u002B 0x489BC8] \u002B 0xF1F",
+    "NameText": "Sell_FirstSellSlotItem_SecondStatNextByte (unverified)",
+    "ValueText": "",
+    "ValueType": 0,
+    "Priority": 2,
+    "LockGroup": 0
+  },
+  {
+    "AddressText": "0x16C437A4",
+    "NameText": "Vendor_FirstSlotItem_Quantity (session address)",
+    "ValueText": "",
+    "ValueType": 0,
+    "Priority": 2,
+    "LockGroup": 0
+  },
+  {
     "AddressText": "[[Ares.exe \u002B 0x489BE8] \u002B 0x178] \u002B 0x13A",
     "NameText": "First slot buff timer",
     "ValueText": "",

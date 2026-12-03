@@ -242,6 +242,9 @@ namespace DriverScanTester.Services
             // These are the source and destination maps of COT_GO_LVL_2 in MainCOT2.
             const int sourceMap = 36;
             const int destinationMap = 37;
+            const int portalX = 67;
+            const int portalY = 205;
+            const int recoveryY = 185;
 
             token.ThrowIfCancellationRequested();
             PathRunnerService runner = ctx.PathRunner;
@@ -271,28 +274,27 @@ namespace DriverScanTester.Services
                 if (ctx.PauseController != null)
                     runner.PauseController = ctx.PauseController;
 
-                ctx.Log($"[{operation}] Walking toward (67,205) on map {sourceMap}.");
-                await runner.RunPathAsync(
-                    new List<Waypoint>
-                    {
-                        new(67, 205, MovementPrecision.Exact, BotMode.OnlyMove, zoneRestriction: ZoneRestriction.Both)
-                    },
-                    loop: false,
-                    token,
-                    expectedMap: sourceMap,
-                    routeLabel: operation,
-                    disableAllLoot: true,
-                    expectMapTransition: true);
+                PlayerStateSnapshot lastSource = source;
+                ctx.Log($"[{operation}] Walking toward ({portalX},{portalY}) on map {sourceMap}.");
+                await WalkLegAsync(portalY, MovementPrecision.Exact);
+                PathRunStopReason initialStop = runner.LastStopReason;
+                int confirmedMap = await ConfirmPortalMapAsync(allowSourceMap: initialStop == PathRunStopReason.NavigationStuck);
 
-                token.ThrowIfCancellationRequested();
+                if (initialStop == PathRunStopReason.NavigationStuck && confirmedMap == sourceMap)
+                {
+                    ctx.Log($"[{operation}] Portal approach stuck. Returning to ({portalX},{recoveryY}) within 2 units using DirectCamera.");
+                    bool reachedRecoveryPoint = await WalkLegAsync(recoveryY, MovementPrecision.Accurate, MovementSteeringMode.DirectCamera);
+                    if (reachedRecoveryPoint)
+                    {
+                        ctx.Log($"[{operation}] Recovery point reached. Retrying portal ({portalX},{portalY}) using DirectCamera.");
+                        await WalkLegAsync(portalY, MovementPrecision.Exact, MovementSteeringMode.DirectCamera);
+                    }
+
+                    confirmedMap = await ConfirmPortalMapAsync();
+                }
+
                 if (runner.LastStopReason == PathRunStopReason.Cancelled)
                     return false;
-
-                MovementSystem? movement = runner.CurrentMovement;
-                PlayerStateSnapshot lastSource = movement?.LastCoherentSnapshotBeforeMapChange ?? source;
-                int confirmedMap = movement?.ConfirmedTransitionMap ?? 0;
-                if (runner.LastStopReason != PathRunStopReason.MapTransition)
-                    (confirmedMap, lastSource) = await WaitForCot2PortalAsync(ctx, lastSource, token);
 
                 ctx.Cot2TransitionSource = lastSource;
                 if (confirmedMap != destinationMap)
@@ -303,6 +305,38 @@ namespace DriverScanTester.Services
 
                 ctx.Log($"[{operation}] Portal transition to map {destinationMap} confirmed.");
                 return await RefreshCot2PositionAsync(ctx, destinationMap, token);
+
+                async Task<bool> WalkLegAsync(int y, MovementPrecision precision, MovementSteeringMode? steeringMode = null)
+                {
+                    token.ThrowIfCancellationRequested();
+                    bool reached = await runner.RunPathAsync(
+                        new List<Waypoint>
+                        {
+                            new(portalX, y, precision, BotMode.OnlyMove, zoneRestriction: ZoneRestriction.Both, steeringMode: steeringMode)
+                        },
+                        loop: false,
+                        token,
+                        expectedMap: sourceMap,
+                        routeLabel: operation,
+                        disableAllLoot: true,
+                        expectMapTransition: true,
+                        stopOnNavigationStuck: true);
+                    lastSource = runner.CurrentMovement?.LastCoherentSnapshotBeforeMapChange ?? lastSource;
+                    token.ThrowIfCancellationRequested();
+                    return reached;
+                }
+
+                async Task<int> ConfirmPortalMapAsync(bool allowSourceMap = false)
+                {
+                    if (runner.LastStopReason == PathRunStopReason.Cancelled)
+                        return 0;
+                    if (runner.LastStopReason == PathRunStopReason.MapTransition)
+                        return runner.CurrentMovement?.ConfirmedTransitionMap ?? 0;
+
+                    int map;
+                    (map, lastSource) = await WaitForCot2PortalAsync(ctx, lastSource, token, allowSourceMap);
+                    return map;
+                }
             }
             finally
             {
@@ -390,7 +424,7 @@ namespace DriverScanTester.Services
         }
 
         private static async Task<(int Map, PlayerStateSnapshot LastSource)> WaitForCot2PortalAsync(
-            OperationContext ctx, PlayerStateSnapshot lastSource, CancellationToken token)
+            OperationContext ctx, PlayerStateSnapshot lastSource, CancellationToken token, bool allowSourceMap)
         {
             int candidateMap = 0;
             int stableReads = 0;
@@ -403,7 +437,7 @@ namespace DriverScanTester.Services
                 if (current.HasCoherentState && current.Map == lastSource.Map)
                     lastSource = current;
 
-                int map = current.HasCoherentState && current.Map != lastSource.Map ? current.Map : 0;
+                int map = current.HasCoherentState && (allowSourceMap || current.Map != lastSource.Map) ? current.Map : 0;
                 stableReads = map != 0 && map == candidateMap ? stableReads + 1 : 1;
                 candidateMap = map;
                 if (map != 0 && stableReads >= BotConstants.Delays.MapTransitionStableReadCount)

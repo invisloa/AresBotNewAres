@@ -404,6 +404,8 @@ namespace DriverScanTester.Services
 
         /// <summary>True when repeated navigation failures require the workflow coordinator to return to town.</summary>
         public bool IsNavigationFailureEscalationRequested => _navigationFailureEscalationRequested;
+        internal bool StopOnNavigationStuck { get; set; }
+        internal bool IsNavigationStuck { get; private set; }
 
         // Obstacle
         private (float X, float Y) Waypoint2;
@@ -5910,7 +5912,7 @@ namespace DriverScanTester.Services
                     !_startCameraLockActive &&
                     _stuckDetector.IsActionStuck(currX, currY, target, _isMovingForward))
                 {
-                    _log($"[ActionStuck] Action={currentAction} while moving. Starting ReverseDiagonalRecovery.");
+                    _log($"[ActionStuck] Action={currentAction} while moving. Stuck confirmed.");
                     await HandleConfirmedNavigationStuckAsync(currX, currY, target, token, "ActionStuck");
                     return;
                 }
@@ -8508,7 +8510,8 @@ namespace DriverScanTester.Services
                         // waypoint recovery used by ActionStuck and NoProgress, including
                         // loot-ownership deferral). Leaving the timestamp in place lets a
                         // deferred dispatch retry on the next navigation tick.
-                        _log($"[NavigationStall] waypoint={_navigationProgressWaypointId} pos=({currX:F1},{currY:F1}) distance={distance:F2} bestDistance={_bestWaypointDistance:F2} noProgress={noProgressSeconds:F1}s/{NAVIGATION_NO_PROGRESS_TIMEOUT_SECONDS:F0}s while forward movement was requested — invoking existing unstuck.");
+                        string response = StopOnNavigationStuck ? "stopping the route" : "invoking existing unstuck";
+                        _log($"[NavigationStall] waypoint={_navigationProgressWaypointId} pos=({currX:F1},{currY:F1}) distance={distance:F2} bestDistance={_bestWaypointDistance:F2} noProgress={noProgressSeconds:F1}s/{NAVIGATION_NO_PROGRESS_TIMEOUT_SECONDS:F0}s while forward movement was requested — {response}.");
                         await HandleConfirmedNavigationStuckAsync(currX, currY, target, token, "NavigationNoProgress");
                         return true;
                     }
@@ -8583,6 +8586,13 @@ namespace DriverScanTester.Services
             token.ThrowIfCancellationRequested();
             if (Volatile.Read(ref _stopRequested) != 0)
                 return;
+
+            if (StopOnNavigationStuck)
+            {
+                IsNavigationStuck = true;
+                _log($"[NavigationStuck] {RouteLabel}: {source} at ({currX:F1},{currY:F1}) toward ({target.X:F1},{target.Y:F1}).");
+                return;
+            }
 
             // Recovery owns movement/camera exclusively: quiesce any in-flight loot
             // scan first, and wait out a loot collection that is already walking the

@@ -25,7 +25,8 @@ namespace DriverScanTester.Services
         /// </summary>
         MapTransition,
         Error,
-        GameUnresponsive
+        GameUnresponsive,
+        NavigationStuck
     }
 
     /// <summary>
@@ -119,6 +120,7 @@ namespace DriverScanTester.Services
         /// <param name="expectMapTransition">Stops the walk locally if movement becomes unresponsive
         /// so the caller can wait for a portal to finish loading.</param>
         /// <param name="monitorWaypointWeight">Monitors weight while the path is active and returns true for a repot.</param>
+        /// <param name="stopOnNavigationStuck">Returns control to the caller on the first confirmed navigation stall.</param>
         /// <returns>True if the path completed normally (non-loop); false if cancelled.</returns>
         public async Task<bool> RunPathAsync(
             List<Waypoint> waypoints,
@@ -137,7 +139,8 @@ namespace DriverScanTester.Services
             Func<bool>? shouldStopOnOtherPlayerMarker = null,
             Action? otherPlayerMarkerDetected = null,
             bool expectMapTransition = false,
-            Func<MovementSystem, CancellationToken, Task<bool>>? monitorWaypointWeight = null)
+            Func<MovementSystem, CancellationToken, Task<bool>>? monitorWaypointWeight = null,
+            bool stopOnNavigationStuck = false)
         {
             LastStopReason = PathRunStopReason.None;
             if (waypoints == null || waypoints.Count == 0)
@@ -200,6 +203,7 @@ namespace DriverScanTester.Services
                     // navigating old-map waypoints after the player leaves that map.
                     ExpectedMap = expectedMap,
                     RouteLabel = routeLabel,
+                    StopOnNavigationStuck = stopOnNavigationStuck,
                     DisableAllLootOverride = disableAllLoot,
                     IgnoreAlliancePlayersOverride = ignoreAlliancePlayers,
                     IgnoreEmpirePlayersOverride = ignoreEmpirePlayers,
@@ -326,6 +330,12 @@ namespace DriverScanTester.Services
                     {
                         LastStopReason = PathRunStopReason.NavigationFailure;
                         _log("[PathRunner] Navigation failure escalation requested — aborting the blocked route for the coordinator's existing town/repot workflow.");
+                        return false;
+                    }
+
+                    if (movementSystem.IsNavigationStuck)
+                    {
+                        LastStopReason = PathRunStopReason.NavigationStuck;
                         return false;
                     }
 
