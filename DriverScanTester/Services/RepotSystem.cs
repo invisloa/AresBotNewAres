@@ -191,12 +191,16 @@ namespace DriverScanTester.Services
                     _ => GetSorPotionCount()
                 };
                 int quantity = target - currentCount;
+                if (slot == 4)
+                    _log($"[Repot] Scroll of Return stock {currentCount}/{target}, buying {Math.Max(0, quantity)}.");
                 if (quantity <= 0)
                     continue;
 
                 EnsureShopOpenForClick($"potion buy click for slot {slot}");
                 ClickCalibrated(position.X, position.Y, 150);
                 await BuyPotionQuantityAsync(quantity, delayAsync, token);
+                if (slot == 4)
+                    _log($"[Repot] Scroll of Return stock after purchase {GetSorPotionCount()}/{target}.");
             }
         }
 

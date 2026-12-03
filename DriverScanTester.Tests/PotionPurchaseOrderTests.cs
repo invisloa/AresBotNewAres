@@ -1,4 +1,5 @@
 using System.Linq;
+using DriverScanTester.Models;
 using DriverScanTester.Services;
 using Xunit;
 
@@ -6,6 +7,16 @@ namespace DriverScanTester.Tests
 {
     public sealed class PotionPurchaseOrderTests
     {
+        [Fact]
+        public void KharonShopHasAPositionForTheScrollOfReturnPurchase()
+        {
+            var scrollPurchase = Assert.Single(RepotSystem.GetPotionBuyOrder(999, 155, 5, 5),
+                purchase => purchase.Slot == 4);
+
+            Assert.Equal(10, scrollPurchase.Target);
+            Assert.Equal((994, 492), RepotMousePositions.mousePositionsForKharonBuying[scrollPurchase.Slot]);
+        }
+
         [Fact]
         public void ExactPurchasesIncludingScrollsComeBeforeMaxPurchases()
         {
