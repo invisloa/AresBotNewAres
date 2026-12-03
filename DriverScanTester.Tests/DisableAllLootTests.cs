@@ -568,7 +568,7 @@ namespace DriverScanTester.Tests
             loot.AutomaticLootDisabled = true;
 
             var result = InvokePrivateResult(loot, "CollectionClick", LootSystem.LootScanMode.NormalCombined,
-                System.Drawing.Point.Empty, true);
+                System.Drawing.Point.Empty, true, 123);
 
             Assert.Equal(LootSystem.LootProbeResult.Cancelled, (LootSystem.LootProbeResult)result!);
             Assert.False(loot.IsCollecting);

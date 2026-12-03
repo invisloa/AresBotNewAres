@@ -2072,6 +2072,9 @@ namespace DriverScanTester
             /// <summary>Fully probed item candidates that must miss to trigger rediscovery.</summary>
             public const int ItemCalibrationAfterFailedItems = 3;
 
+            /// <summary>Unconfirmed pickups with the same unverified value that trigger rediscovery.</summary>
+            public const int ItemCalibrationAfterFailedPickups = 3;
+
             /// <summary>Matching item candidates required within one loot scan.</summary>
             public const int ItemCalibrationRequiredDistinctItems = 2;
 

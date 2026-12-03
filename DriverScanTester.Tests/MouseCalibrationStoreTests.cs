@@ -13,6 +13,81 @@ namespace DriverScanTester.Tests
     public sealed class MouseCalibrationStoreTests
     {
         [Fact]
+        public void FailedSavedValueIsRejectedAndReplacementIsSavedOnlyAfterPickup()
+        {
+            const int wrongValue = 260697808;
+            const int replacement = 266580520;
+            const ulong moduleBase = 0x400000;
+            const ulong playerBase = 0x12345000;
+            var log = new List<string>();
+            int previousValue = BotConstants.GameMagicValues.LootMouseOverValue;
+            var memory = new GameMemoryService(7, Read, Write, moduleBase, 8, log.Add);
+            using var loot = new LootSystem(memory, log.Add);
+            var unchangedInventory = new LootSystem.LootCollectionDiagnostics
+            {
+                ItemCollected = false,
+                InventoryAfterValid = true,
+                InventoryAfter = new GameMemoryService.InventorySnapshot(new[] { 95, 0 }, new[] { 1, 0 })
+            };
+
+            try
+            {
+                BotConstants.GameMagicValues.LootMouseOverValue = wrongValue;
+                Assert.True(MouseCalibrationStore.Save(111, wrongValue));
+                MainViewModelTestHarness.InvokePrivate(loot, "GetOrCreateItemScanAgreement");
+
+                Report(wrongValue, LootSystem.LootProbeResult.PickupUnconfirmed);
+                Report(wrongValue, LootSystem.LootProbeResult.Cancelled);
+                Report(wrongValue, LootSystem.LootProbeResult.PickupUnconfirmed);
+                Assert.DoesNotContain(log, line => line.Contains("Rejected"));
+                Report(wrongValue, LootSystem.LootProbeResult.PickupUnconfirmed);
+                Assert.Contains(log, line => line.Contains("Rejected 260697808") &&
+                    line.Contains("after 3 unconfirmed pickups"));
+
+                MainViewModelTestHarness.InvokePrivate(
+                    loot, "SelectItemMouseOverTrial", replacement, "matching hover samples", DateTime.MinValue);
+                Report(replacement, LootSystem.LootProbeResult.PickupUnconfirmed);
+                Assert.Equal(wrongValue, BotConstants.GameMagicValues.LootMouseOverValue);
+                Assert.True(MouseCalibrationStore.Load(out _, out int saved));
+                Assert.Equal(wrongValue, saved);
+
+                Report(replacement, LootSystem.LootProbeResult.Collected);
+                Assert.Equal(replacement, BotConstants.GameMagicValues.LootMouseOverValue);
+                Assert.True(MouseCalibrationStore.Load(out _, out saved));
+                Assert.Equal(replacement, saved);
+            }
+            finally
+            {
+                BotConstants.GameMagicValues.LootMouseOverValue = previousValue;
+                File.Delete(MouseCalibrationStore.FilePath);
+            }
+
+            void Report(int value, LootSystem.LootProbeResult result) =>
+                MainViewModelTestHarness.InvokePrivate(
+                    loot, "UpdateItemMouseOverAfterPickup", value, result, unchangedInventory);
+
+            static bool Read(uint pid, ulong address, byte[] buffer, out uint bytesRead)
+            {
+                byte[] data = address switch
+                {
+                    moduleBase + BotConstants.MemoryOffsets.PlayerPtr => BitConverter.GetBytes(playerBase),
+                    playerBase + BotConstants.MemoryOffsets.CurrentWeight => BitConverter.GetBytes((short)541),
+                    playerBase + BotConstants.MemoryOffsets.MaxWeight => BitConverter.GetBytes((short)1960),
+                    _ => Array.Empty<byte>()
+                };
+                data.CopyTo(buffer, 0);
+                bytesRead = (uint)data.Length;
+                return bytesRead != 0;
+            }
+
+            static bool Write(uint pid, ulong address, byte[] buffer, out uint bytesWritten)
+            {
+                bytesWritten = 0;
+                return false;
+            }
+        }
+
+        [Fact]
         public void ConfirmedValuesAndItemProgressRoundTrip()
         {
             try

@@ -39,6 +39,9 @@ namespace DriverScanTester.Services
         private readonly int _requiredDistinctItems;
         private readonly int _maxObservations;
         private readonly int _minItemSeparationPx;
+        private int _emptyProbes;
+        private int _unreadableProbes;
+        private int _npcProbes;
 
         public ItemMouseOverCalibration(
             int requiredDistinctItems = DefaultRequiredDistinctItems,
@@ -97,7 +100,10 @@ namespace DriverScanTester.Services
             Observations++;
 
             if (hoveredValue == 0)
+            {
+                _emptyProbes++;
                 return false;
+            }
 
             if (!_anchorsByValue.TryGetValue(hoveredValue, out List<(int X, int Y)>? anchors))
             {
@@ -125,6 +131,24 @@ namespace DriverScanTester.Services
 
             ConfirmedValue = hoveredValue;
             return true;
+        }
+
+        internal void RecordUnreadableProbe()
+        {
+            if (!IsActive)
+                return;
+
+            Observations++;
+            _unreadableProbes++;
+        }
+
+        internal void RecordNpcProbe()
+        {
+            if (!IsActive)
+                return;
+
+            Observations++;
+            _npcProbes++;
         }
 
         /// <summary>How many probes published this value during this scan.</summary>
@@ -183,6 +207,7 @@ namespace DriverScanTester.Services
         /// <summary>Short diagnostic summary for the bot log.</summary>
         public string DescribeObservations()
             => $"probes={Observations}/{_maxObservations}, distinctValues={TrackedValueCount}, " +
+               $"zero={_emptyProbes}, readFailures={_unreadableProbes}, npc={_npcProbes}, " +
                $"confirmed={(IsComplete ? MouseOverValueDiscovery.Describe(ConfirmedValue!.Value) : "none")}";
     }
 }

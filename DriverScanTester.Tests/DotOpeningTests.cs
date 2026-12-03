@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using DriverScanTester.Models;
 using DriverScanTester.Services;
+using DriverScanTester.Utils;
 using DriverScanTester.ViewModels;
 using Xunit;
 
@@ -644,6 +645,40 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task RepeatedStallsWithDeferredLootReleaseTheSameTargetWithoutAnotherTab()
+        {
+            var client = new FakeClient();
+            using var rig = new DotOpeningRig(client, mode: BotMode.MoveAndAttackAndLoot, sharedCamera: true);
+            using var loot = new LootSystem(client.CreateMemory(), rig.Logs.Add, rig.Camera);
+            rig.DisableAllLootOverride = false;
+            rig.LootSystemRef = loot;
+            rig.OnForwardDown = () => client.X = client.Y = 5005;
+            rig.OnCenterClick = () => client.Target = 0;
+            client.TabResults.EnqueueAll(new[] { MonsterA, MonsterA });
+
+            typeof(MovementSystem).GetMethod("ArmMandatoryLootBarrier", PrivateInstance)!
+                .Invoke(rig, [LootBarrierReason.PostKill]);
+            long requestId = rig.LootBarrier.RequestId;
+            typeof(MovementSystem).GetField("_postKillNormalLootWithheld", PrivateInstance)!.SetValue(rig, true);
+            MainViewModelTestHarness.InvokePrivate(loot, "ServiceMandatoryLootRequest", true);
+
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                client.X = client.Y = 5000;
+                await rig.Tick();
+                await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+            }
+
+            Assert.Equal(2, rig.MovementDowns);
+            Assert.Equal(2, rig.TabCount);
+            Assert.Equal(0, client.Target);
+            Assert.Contains(rig.Logs, line => line.Contains("LeftClick center — release verified"));
+            Assert.True(loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus status));
+            Assert.Equal(LootRequestState.Deferred, status.State);
+            Assert.Contains(rig.Logs, line => line.Contains($"Resume requested request={requestId}"));
+        }
+
+        [Fact]
         public async Task PersistentDotStallsRequestRepotOnSecondMobAfterTwoVerifiedMoves()
         {
             var client = new FakeClient();
@@ -826,6 +861,8 @@ namespace DriverScanTester.Tests
             public readonly WKeyCameraController? Camera;
             public Action? OnSkillFourRelease;
             public Action? OnForwardDown;
+            public Action? OnCenterClick;
+            private (int X, int Y) _cursor;
             public int TabCount => TabSources.Count;
             public int SkillFourReleases;
             public int MovementDowns;
@@ -894,6 +931,30 @@ namespace DriverScanTester.Tests
             }
 
             protected override bool IsGameClientForegroundForRecovery() => true;
+            protected override bool TryResolveCombatGateClientArea(
+                out nint hwnd, out int left, out int top, out int width, out int height)
+            {
+                hwnd = 1;
+                left = top = 0;
+                width = 1024;
+                height = 768;
+                return true;
+            }
+
+            protected override bool IsCombatGateClientForeground(nint hwnd) => true;
+            protected override void MoveCombatGateMouseCursor(int screenX, int screenY) => _cursor = (screenX, screenY);
+            protected override bool TryGetCombatGateCursorPosition(out int screenX, out int screenY)
+            {
+                (screenX, screenY) = _cursor;
+                return true;
+            }
+
+            protected override void SendCombatGateMouseEvent(MouseOperations.MouseEventFlags flags)
+            {
+                if (flags == MouseOperations.MouseEventFlags.LeftUp)
+                    OnCenterClick?.Invoke();
+            }
+
             protected override void CaptureStuckScreenshot() => StuckScreenshots++;
             protected override Task RunAttackStartPlayerMarkerCheck(CancellationToken token) => Task.CompletedTask;
             protected override void SendSyntheticForwardKeyEvent(bool keyUp)

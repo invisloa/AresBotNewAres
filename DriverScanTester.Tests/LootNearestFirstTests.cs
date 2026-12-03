@@ -126,6 +126,45 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, fartherIndex);
         }
 
+        [Fact]
+        public void CalibrationSamplesAllNormalCandidatesEarlyAndKeepsPinkFirst()
+        {
+            var pink = Component(20, 20);
+            var candidates = new[]
+            {
+                new LootSystem.TypedLootCandidate(pink, LootSystem.LootCandidateKind.SodSopPink),
+                new LootSystem.TypedLootCandidate(Component(494, 344), LootSystem.LootCandidateKind.NormalAquamarine),
+                new LootSystem.TypedLootCandidate(Component(100, 100), LootSystem.LootCandidateKind.NormalAquamarine),
+                new LootSystem.TypedLootCandidate(Component(740, 560), LootSystem.LootCandidateKind.NormalAquamarine)
+            };
+            var planner = LootSystem.LootProbePlanner.CreateForCombined(
+                candidates, alreadyProbed: null, spreadNormalProbes: true);
+
+            for (int i = 0; i < pink.Area; i++)
+            {
+                Assert.True(planner.TryNext(out int index, out _));
+                Assert.Equal(0, index);
+            }
+
+            var examined = new HashSet<Point>();
+            foreach (int index in new[] { 1, 2, 3, 1, 2, 3 })
+            {
+                Assert.True(planner.TryNext(out int actualIndex, out Point point));
+                Assert.Equal(index, actualIndex);
+                Assert.True(examined.Add(point));
+            }
+
+            var continuation = LootSystem.LootProbePlanner.CreateForCombined(
+                candidates, examined, spreadNormalProbes: true);
+            Assert.Equal(6, continuation.PreviouslyProbedSkipped);
+            for (int i = 0; i < pink.Area; i++)
+                Assert.True(continuation.TryNext(out _, out _));
+
+            Assert.True(continuation.TryNext(out int nextIndex, out Point nextPoint));
+            Assert.Equal(1, nextIndex);
+            Assert.DoesNotContain(nextPoint, examined);
+        }
+
         private static List<Point> Blob(int x, int y) => Enumerable.Range(y, 12)
             .SelectMany(row => Enumerable.Range(x, 12).Select(column => new Point(column, row))).ToList();
 

@@ -3318,11 +3318,12 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Releases the killed target without invoking CombatGate's return handoff. The
+        /// Releases the selected target without invoking CombatGate's return handoff. The
         /// cursor ownership gate, client-area centre and physical cursor verification are
         /// shared with CombatGate, but this click has no route-recovery side effects.
         /// </summary>
         private bool TryClickPostKillClientCenter(
+            int expectedTargetId,
             CancellationToken token,
             out bool clickWasSent,
             out string failure)
@@ -3382,6 +3383,11 @@ namespace DriverScanTester.Services
                             localFailure = "game client lost foreground before click";
                             return;
                         }
+                        if (!_memoryService.TryGetSelectedTargetId(out int targetId) || targetId != expectedTargetId)
+                        {
+                            localFailure = "target changed or could not be read";
+                            return;
+                        }
 
                         leftDownAttempted = true;
                         SendCombatGateMouseEvent(MouseOperations.MouseEventFlags.LeftDown);
@@ -3429,6 +3435,14 @@ namespace DriverScanTester.Services
             return clickCompleted;
         }
 
+        private void QueuePostKillTargetRelease(int targetId)
+        {
+            _postKillTargetReleaseId = Math.Max(0, targetId);
+            _postKillTargetReleaseAttempts = 0;
+            _postKillTargetReleaseRefusalLogged = false;
+            _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
+        }
+
         private void ProcessPostKillTargetRelease(CancellationToken token)
         {
             int targetId = _postKillTargetReleaseId;
@@ -3438,12 +3452,12 @@ namespace DriverScanTester.Services
             if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
                 return;
 
-            int selectedTargetId = _memoryService.GetSelectedTargetId();
+            if (!_memoryService.TryGetSelectedTargetId(out int selectedTargetId))
+                return;
             if (selectedTargetId != targetId)
             {
-                _postKillTargetReleaseId = 0;
-                _postKillTargetReleaseAttempts = 0;
-                _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
+                QueuePostKillTargetRelease(0);
+                ResumePostKillLootWithNoTarget(token, "target no longer selected");
                 return;
             }
 
@@ -3460,7 +3474,7 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            TryClickPostKillClientCenter(token, out bool clickWasSent, out string clickFailure);
+            TryClickPostKillClientCenter(targetId, token, out bool clickWasSent, out string clickFailure);
             if (!clickWasSent)
             {
                 // Focus loss / loot cursor ownership / unverified cursor are NOT clicks:
@@ -3476,13 +3490,11 @@ namespace DriverScanTester.Services
 
             _postKillTargetReleaseRefusalLogged = false;
             _postKillTargetReleaseAttempts++;
-            int targetAfterClick = _memoryService.GetSelectedTargetId();
-            if (targetAfterClick != targetId)
+            if (_memoryService.TryGetSelectedTargetId(out int targetAfterClick) && targetAfterClick != targetId)
             {
                 _log("[PostKillTarget] LeftClick center — release verified");
-                _postKillTargetReleaseId = 0;
-                _postKillTargetReleaseAttempts = 0;
-                _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
+                QueuePostKillTargetRelease(0);
+                ResumePostKillLootWithNoTarget(token, "no target after center click");
                 return;
             }
 
@@ -5306,7 +5318,7 @@ namespace DriverScanTester.Services
             if (_isSkillThreeHeld && _combatHandler.StalledTargetWithoutMana is > 0 and var stalledTarget &&
                 IsGameClientForegroundForRecovery() &&
                 _memoryService.TryGetSelectedTargetId(out int selectedTarget) && selectedTarget == stalledTarget &&
-                TryRequestCombatManaRepot(stalledTarget))
+                TryHandleCombatManaStall(stalledTarget, token))
                 return;
 
             if (combatAction == CombatAction.Unstuck || combatAction == CombatAction.RepositionAndRetry)
@@ -5433,10 +5445,7 @@ namespace DriverScanTester.Services
                             }
 
                             _postKillRetargetRequestId = requestId;
-                            _postKillTargetReleaseId = targetId > 0 ? targetId : 0;
-                            _postKillTargetReleaseAttempts = 0;
-                            _postKillTargetReleaseRefusalLogged = false;
-                            _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
+                            QueuePostKillTargetRelease(targetId);
                             _log($"[PostKillTarget] Request={requestId} PreviousTarget={targetId}");
 
                             // The shared scan starts after the existing close-mob gate.
@@ -9189,7 +9198,7 @@ namespace DriverScanTester.Services
 
                 case CombatRepositionResult.AuthorizationLost:
                     _log($"[Combat] Reposition aborted — authorization lost mid-attempt; combat baselines kept, no retry TAB. {report}.");
-                    ResumePostKillLootAfterEmptyCombatRetry(token);
+                    ResumePostKillLootWithNoTarget(token);
                     return;
 
                 case CombatRepositionResult.Cancelled:
@@ -9211,7 +9220,7 @@ namespace DriverScanTester.Services
             // target so a rejected target cannot be reactivated by the retry path.
             if (!IsRetryTargetStillAttackable())
             {
-                ResumePostKillLootAfterEmptyCombatRetry(token);
+                ResumePostKillLootWithNoTarget(token);
                 return;
             }
 
@@ -9222,7 +9231,7 @@ namespace DriverScanTester.Services
                 return;
             }
             await Task.Delay(BotConstants.Delays.PreTabWaitMs, token);
-            ResumePostKillLootAfterEmptyCombatRetry(token);
+            ResumePostKillLootWithNoTarget(token);
         }
 
         private async Task RunCombatRecoveryAsync(CombatAction action, float currX, float currY, CancellationToken token)
@@ -9238,17 +9247,34 @@ namespace DriverScanTester.Services
             await RepositionAndRetryAttack(currX, currY, token);
         }
 
-        private bool TryRequestCombatManaRepot(int targetId)
+        private bool TryHandleCombatManaStall(int targetId, CancellationToken token)
         {
-            if (InternalRepotEnabled || Volatile.Read(ref _stopRequested) != 0 || _memoryService.GetIsInCity())
+            if (Volatile.Read(ref _stopRequested) != 0 || _memoryService.GetIsInCity())
                 return false;
 
             bool requestRepot = _combatManaStallRecovery.RecordStalledAttack(targetId);
             _log($"[CombatRecovery] No mana drop on target {targetId}. " +
                  $"Repositions={_combatManaStallRecovery.Repositions}/{CombatManaStallRecovery.RequiredRepositions}, " +
                  $"distinct stalled targets={_combatManaStallRecovery.StalledTargets}/{CombatManaStallRecovery.RequiredTargets}.");
-            if (!requestRepot)
-                return false;
+            if (!requestRepot || InternalRepotEnabled)
+            {
+                if (_combatManaStallRecovery.ConsecutiveStallsOnTarget <= CombatManaStallRecovery.RequiredRepositions)
+                    return false;
+
+                RefreshLootBarrier();
+                if (_lootBarrier.Reason != LootBarrierReason.PostKill || _lootBarrier.Phase != LootBarrierPhase.Deferred)
+                    return false;
+
+                _log($"[CombatRecovery] Repeated stalls on target {targetId} while post-kill loot waits. Releasing target with a center click.");
+                _combatManaStallRecovery.ResetConsecutiveStalls();
+                ReleaseCombatKeys();
+                StopMoving();
+                _combatHandler.ResetState();
+                _combatHandler.AvoidTarget(targetId);
+                QueuePostKillTargetRelease(targetId);
+                ProcessPostKillTargetRelease(token);
+                return true;
+            }
 
             _log($"[CombatRecovery] No mana drop on {CombatManaStallRecovery.RequiredTargets} distinct targets after " +
                  $"{CombatManaStallRecovery.RequiredRepositions} verified repositions. Requesting Repot.");
@@ -9260,7 +9286,7 @@ namespace DriverScanTester.Services
             return true;
         }
 
-        private void ResumePostKillLootAfterEmptyCombatRetry(CancellationToken token)
+        private void ResumePostKillLootWithNoTarget(CancellationToken token, string reason = "no target after combat reposition")
         {
             if (!_postKillNormalLootWithheld || token.IsCancellationRequested ||
                 Volatile.Read(ref _stopRequested) != 0 ||
@@ -9271,7 +9297,7 @@ namespace DriverScanTester.Services
                     out long requestId, out _))
                 return;
 
-            if (LootSystemRef?.RequestPostKillLootResume(requestId, "no target after combat reposition") == true)
+            if (LootSystemRef?.RequestPostKillLootResume(requestId, reason) == true)
             {
                 _postKillNormalLootWithheld = false;
                 _postKillLootOrphanSinceUtc = DateTime.UtcNow;

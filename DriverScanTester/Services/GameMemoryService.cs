@@ -938,14 +938,14 @@ namespace DriverScanTester.Services
         /// (value != 0 && !IsNpcMousePointed()) mistook mobs for items, because mobs do
         /// not set the NPC-highlight flag ([Ares.exe + 0x489BC4] + 0x7C).
         /// </summary>
-        public bool IsLootMouseOver()
+        public bool IsLootMouseOver(int? expectedValue = null)
         {
             ulong ptrAddr = _moduleBase + IsSellerPointedPtrOffset;
             ulong baseAddr = ReadPointer(ptrAddr);
             if (baseAddr == 0) return false;
             int value = ReadInt(baseAddr + IsSellerPointedOffset);
 
-            int itemValue = BotConstants.GameMagicValues.LootMouseOverValue;
+            int itemValue = expectedValue ?? BotConstants.GameMagicValues.LootMouseOverValue;
             if (itemValue == 0)
             {
                 // No calibration captured yet this session — warn once so the user

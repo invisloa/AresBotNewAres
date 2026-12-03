@@ -6,9 +6,11 @@ namespace DriverScanTester.Services
         internal const int RequiredRepositions = 2;
         internal const int RequiredTargets = 2;
         private int _firstStalledTarget;
+        private int _lastStalledTarget;
 
         internal int Repositions { get; private set; }
         internal int StalledTargets { get; private set; }
+        internal int ConsecutiveStallsOnTarget { get; private set; }
 
         internal void RecordReposition(float displacement)
         {
@@ -19,6 +21,11 @@ namespace DriverScanTester.Services
 
         internal bool RecordStalledAttack(int targetId)
         {
+            if (targetId != _lastStalledTarget)
+                ConsecutiveStallsOnTarget = 0;
+            _lastStalledTarget = targetId;
+            ConsecutiveStallsOnTarget++;
+
             if (_firstStalledTarget == 0)
             {
                 _firstStalledTarget = targetId;
@@ -32,9 +39,13 @@ namespace DriverScanTester.Services
             return Repositions == RequiredRepositions && StalledTargets == RequiredTargets;
         }
 
+        internal void ResetConsecutiveStalls() => ConsecutiveStallsOnTarget = 0;
+
         internal void Reset()
         {
             _firstStalledTarget = 0;
+            _lastStalledTarget = 0;
+            ResetConsecutiveStalls();
             Repositions = 0;
             StalledTargets = 0;
         }

@@ -135,11 +135,14 @@ namespace DriverScanTester.Tests
 
             calibration.RecordObservation(100, 100, 121498128);
             calibration.RecordObservation(300, 300, 0);
+            calibration.RecordUnreadableProbe();
+            calibration.RecordNpcProbe();
 
             string summary = calibration.DescribeObservations();
 
-            Assert.Contains("probes=2/", summary, StringComparison.Ordinal);
+            Assert.Contains("probes=4/", summary, StringComparison.Ordinal);
             Assert.Contains("distinctValues=1", summary, StringComparison.Ordinal);
+            Assert.Contains("zero=1, readFailures=1, npc=1", summary, StringComparison.Ordinal);
             Assert.Contains("confirmed=none", summary, StringComparison.Ordinal);
 
             calibration.RecordObservation(500, 500, 121498128);

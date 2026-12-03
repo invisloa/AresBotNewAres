@@ -62,7 +62,7 @@ namespace DriverScanTester.Services
                 IsGameClientForegroundForRecovery() && ValidateDotTarget(stalledTargetId).AttackAllowed &&
                 _memoryService.TryGetSelectedTargetId(out int currentTargetId) && currentTargetId == stalledTargetId)
             {
-                if (_dotOpeningController.HasManaComparison && TryRequestCombatManaRepot(stalledTargetId))
+                if (_dotOpeningController.HasManaComparison && TryHandleCombatManaStall(stalledTargetId, token))
                     return true;
 
                 _log($"[DoT] Skill 4 stalled on 0x{stalledTargetId:X8} without mana consumption or movement progress. Starting combat recovery.");
