@@ -41,14 +41,15 @@ namespace DriverScanTester.Models
         /// game window at reference origin (445,105) — same values as the Test Sell All
         /// calibration (user-calibrated 2026-08-03). RepotSystem converts them to the
         /// current window rect at runtime.
-        /// Index order: 0=mana, 1=red, 2=white, 3=hp.
+        /// Index order: 0=mana, 1=red, 2=white, 3=hp, 4=Scroll of Return.
         /// </summary>
         public static (int X, int Y)[] mousePositionsForKharonBuying =
         {
             (990, 300),  //mana pot
             (990, 415),  //red pot
             (990, 375),  //white pot
-            (990, 185)   //hp yarrow pot
+            (990, 185),  //hp yarrow pot
+            (994, 492)   //Scroll of Return
         };
 
         public static (int X, int Y)[] mousePositionsForEtanBuying =

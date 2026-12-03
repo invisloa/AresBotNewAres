@@ -115,7 +115,7 @@
   "MaxWeightRatio": 1,
   "MinMana": 100,
   "HpBuyTarget": 999,
-  "ManaBuyTarget": 155,
+  "ManaBuyTarget": 66,
   "RedBuyTarget": 5,
   "WhiteBuyTarget": 5,
   "RepotSettingsByClass": {},
