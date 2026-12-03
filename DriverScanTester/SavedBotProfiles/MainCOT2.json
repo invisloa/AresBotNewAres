@@ -197,8 +197,8 @@
       "MaxWeightRatio": 0.93,
       "MaxWeightValue": 0,
       "MinMana": 100,
-      "HpBuyTarget": 35,
-      "ManaBuyTarget": 25,
+      "HpBuyTarget": 50,
+      "ManaBuyTarget": 30,
       "RedBuyTarget": 3,
       "WhiteBuyTarget": 3
     },

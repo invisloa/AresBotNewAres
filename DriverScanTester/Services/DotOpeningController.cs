@@ -26,6 +26,7 @@ namespace DriverScanTester.Services
         public int ActiveTargetId { get; private set; }
         public PlayerClass ActiveClass { get; private set; }
         public bool CastConfirmed { get; private set; }
+        internal bool HasManaComparison { get; private set; }
         public int DottedTargetCount => _dottedTargets.Count;
 
         public bool IsDotted(int targetId) => _dottedTargets.Contains(targetId);
@@ -59,6 +60,7 @@ namespace DriverScanTester.Services
         public void StartHold(DateTime now, short? manaBeforeKeyDown)
         {
             _lastMana = manaBeforeKeyDown;
+            HasManaComparison = false;
             _holdStartedAt = CastConfirmed ? now : null;
         }
 
@@ -67,6 +69,7 @@ namespace DriverScanTester.Services
             if (CastConfirmed || sampledMana is not short mana)
                 return;
 
+            HasManaComparison |= _lastMana.HasValue;
             if (_lastMana is short previous && mana < previous)
             {
                 CastConfirmed = true;

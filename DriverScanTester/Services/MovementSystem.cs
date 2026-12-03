@@ -351,6 +351,8 @@ namespace DriverScanTester.Services
 
         private bool _isWaypointSpecialRecoveryActive;
         private bool _waypointRepotRequested;
+        private readonly CombatManaStallRecovery _combatManaStallRecovery = new();
+        private (float X, float Y)? _combatManaReverseStart;
         private WaypointMobRecovery? _waypointMobRecovery;
         private Waypoint? _activeSpecialRecoveryTarget;
         private bool _specialRecoveryAttempted;
@@ -4481,6 +4483,11 @@ namespace DriverScanTester.Services
             // transition and the host's next loot-loop tick.
             SynchronizeAutomaticLootPolicy();
             ApplyAutomaticLootDisabledPolicy();
+            if (!IsDotOpeningCombatMode(CurrentMode))
+            {
+                _combatManaStallRecovery.Reset();
+                _combatManaReverseStart = null;
+            }
 
             _tickCount++;
 
@@ -5294,6 +5301,14 @@ namespace DriverScanTester.Services
                 currX,
                 currY,
                 () => ValidateCurrentTarget());
+            if (_combatHandler.ManaConsumedOnCurrentTarget)
+                _combatManaStallRecovery.Reset();
+            if (_isSkillThreeHeld && _combatHandler.StalledTargetWithoutMana is > 0 and var stalledTarget &&
+                IsGameClientForegroundForRecovery() &&
+                _memoryService.TryGetSelectedTargetId(out int selectedTarget) && selectedTarget == stalledTarget &&
+                TryRequestCombatManaRepot(stalledTarget))
+                return;
+
             if (combatAction == CombatAction.Unstuck || combatAction == CombatAction.RepositionAndRetry)
                 CancelMobGrouping($"{combatAction} has priority");
             if (combatAction == CombatAction.TargetRejected)
@@ -5817,6 +5832,7 @@ namespace DriverScanTester.Services
                     !IsCombatRecoveryMovementStillValid())
                 {
                     _reverseDiagonalRecovery.Stop();
+                    _combatManaReverseStart = null;
                     EndCombatRecoveryMovement("authorization lost during recovery");
                     _isUnstuckRoutineActive = false;
                     ReleaseRecoveryOwnership("combat recovery authorization lost");
@@ -5832,6 +5848,9 @@ namespace DriverScanTester.Services
                         case RecoveryResult.InProgress:
                             return;
                         case RecoveryResult.Recovered:
+                            if (_combatManaReverseStart is { } combatStart)
+                                _combatManaStallRecovery.RecordReposition(GeometryUtils.Distance(combatStart.X, combatStart.Y, currX, currY));
+                            _combatManaReverseStart = null;
                             if (_combatRecoveryMovementAuthorized)
                             {
                                 // The barrier still blocks ordinary navigation, so the handoff
@@ -5857,6 +5876,7 @@ namespace DriverScanTester.Services
                             ResetActionStuckTracking();
                             return;
                         case RecoveryResult.Failed:
+                            _combatManaReverseStart = null;
                             EndCombatRecoveryMovement("ReverseDiagonal failed");
                             _isUnstuckRoutineActive = false;
                             ReleaseRecoveryOwnership("ReverseDiagonal failed");
@@ -8242,6 +8262,8 @@ namespace DriverScanTester.Services
         /// </summary>
         private void ResetStuckAndUnstuckState(string reason, bool preserveDotEncounter = false)
         {
+            _combatManaStallRecovery.Reset();
+            _combatManaReverseStart = null;
             CancelCombatGateWaypointReturn($"route reset: {reason}");
             CancelMobGrouping($"unstuck state reset: {reason}");
             _reverseDiagonalRecovery.Stop();
@@ -8906,6 +8928,7 @@ namespace DriverScanTester.Services
                 _reverseDiagonalRecovery.Start(currX, currY, target.X, target.Y,
                     _lastHealthyMoveBearingDeg != UnsetBearing ? _lastHealthyMoveBearingDeg : (float?)null,
                     _lastHealthyMoveTime);
+                _combatManaReverseStart = null;
 
                 // Mark the unstuck routine as active: while it runs, the combat handler
                 // returns None (no TAB / no attack) and the route resync is skipped, so the
@@ -8967,6 +8990,8 @@ namespace DriverScanTester.Services
             _log("[Combat] Unreachable mob — starting standard unstuck (reverse-diagonal recovery).");
 
             StartReverseDiagonalRecovery(currX, currY, target);
+            if (_reverseDiagonalRecovery.IsActive)
+                _combatManaReverseStart = (currX, currY);
 
             // The recovery never started (fatal route / loot collection still owns input):
             // drop the authorization immediately so no input owner is left dangling.
@@ -9143,6 +9168,7 @@ namespace DriverScanTester.Services
             switch (result)
             {
                 case CombatRepositionResult.Moved:
+                    _combatManaStallRecovery.RecordReposition(displacement);
                     _log($"[Combat] Reposition confirmed by {displacement:F2} units of real displacement — {report}.");
                     break;
 
@@ -9210,6 +9236,25 @@ namespace DriverScanTester.Services
 
             BlockDotOpeningForRecovery("attack reposition recovery");
             await RepositionAndRetryAttack(currX, currY, token);
+        }
+
+        private bool TryRequestCombatManaRepot(int targetId)
+        {
+            if (InternalRepotEnabled || Volatile.Read(ref _stopRequested) != 0 || _memoryService.GetIsInCity())
+                return false;
+
+            bool requestRepot = _combatManaStallRecovery.RecordStalledAttack(targetId);
+            const int required = CombatManaStallRecovery.RequiredChanges;
+            _log($"[CombatRecovery] No mana drop on target {targetId}. Repositions={_combatManaStallRecovery.Repositions}/{required}, target changes={_combatManaStallRecovery.TargetChanges}/{required}.");
+            if (!requestRepot)
+                return false;
+
+            _log("[CombatRecovery] No mana drop after three verified repositions and three target changes. Requesting Repot.");
+            _waypointRepotRequested = true;
+            CancelDotOpening("combat mana stall requested Repot");
+            ReleaseCombatKeys();
+            StopMoving();
+            return true;
         }
 
         private void ResumePostKillLootAfterEmptyCombatRetry(CancellationToken token)
@@ -9887,6 +9932,7 @@ namespace DriverScanTester.Services
                 _combatHandler.ObserveMana(mana);
                 if (_combatHandler.AttackManaObserved)
                 {
+                    _combatManaStallRecovery.Reset();
                     _attackRetryStartedAt = DateTime.MinValue;
                     _log("[Combat] Mana consumption detected — attack retry not needed.");
                     return;

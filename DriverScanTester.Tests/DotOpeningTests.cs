@@ -644,6 +644,54 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task PersistentDotStallsRequestRepotAfterThreeVerifiedMovesAndTargetChanges()
+        {
+            var client = new FakeClient();
+            using var rig = new DotOpeningRig(client, mode: BotMode.MoveAndAttackAndLoot, sharedCamera: true);
+            rig.OnForwardDown = () => client.X = client.Y = 5005;
+            foreach (int target in new[] { MonsterB, MonsterB + 1, MonsterB + 2 })
+                client.TabResults.Enqueue(target);
+
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                client.X = client.Y = 5000;
+                await rig.Tick();
+                await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+                Assert.Equal(attempt == 3, rig.IsWaypointRepotRequested);
+            }
+
+            Assert.Equal(3, rig.MovementDowns);
+            Assert.Equal(3, rig.TabCount);
+            Assert.Equal(4, rig.SkillFourReleases);
+            Assert.False(rig.IsSweeping);
+        }
+
+        [Fact]
+        public void CombatManaStallNeedsBothCountersAndResetsAfterProgress()
+        {
+            var recovery = new CombatManaStallRecovery();
+            Assert.False(recovery.RecordStalledAttack(MonsterA));
+            for (int i = 0; i < 3; i++)
+            {
+                recovery.RecordReposition(1);
+                Assert.False(recovery.RecordStalledAttack(MonsterA));
+            }
+            Assert.Equal(0, recovery.Repositions);
+            Assert.Equal(0, recovery.TargetChanges);
+
+            for (int i = 1; i <= 3; i++)
+                Assert.False(recovery.RecordStalledAttack(MonsterA + i));
+            Assert.Equal(3, recovery.TargetChanges);
+            recovery.Reset();
+
+            Assert.False(recovery.RecordStalledAttack(MonsterB));
+            for (int i = 0; i < 3; i++)
+                recovery.RecordReposition(2);
+            Assert.False(recovery.RecordStalledAttack(MonsterB));
+            Assert.Equal(0, recovery.TargetChanges);
+        }
+
+        [Fact]
         public async Task SweepDefersLootInputUntilCameraAndCombatOwnershipAreReleased()
         {
             var client = new FakeClient();

@@ -62,6 +62,9 @@ namespace DriverScanTester.Services
                 IsGameClientForegroundForRecovery() && ValidateDotTarget(stalledTargetId).AttackAllowed &&
                 _memoryService.TryGetSelectedTargetId(out int currentTargetId) && currentTargetId == stalledTargetId)
             {
+                if (_dotOpeningController.HasManaComparison && TryRequestCombatManaRepot(stalledTargetId))
+                    return true;
+
                 _log($"[DoT] Skill 4 stalled on 0x{stalledTargetId:X8} without mana consumption or movement progress. Starting combat recovery.");
                 RefreshLootBarrier();
                 await RunCombatRecoveryAsync(CombatAction.RepositionAndRetry, x, y, token);
@@ -366,7 +369,10 @@ namespace DriverScanTester.Services
             }
 
             _dotAttackVerifiedAt = now;
+            bool castAlreadyConfirmed = encounter.CastConfirmed;
             encounter.ObserveMana(now, mana);
+            if (!castAlreadyConfirmed && encounter.CastConfirmed)
+                _combatManaStallRecovery.Reset();
             if (encounter.IsSequenceComplete(now))
             {
                 ReleaseSkillFour();

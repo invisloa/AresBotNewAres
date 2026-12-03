@@ -139,6 +139,8 @@ namespace DriverScanTester.Services
         private bool _attackManaObserved;
 
         internal bool AttackManaObserved => _attackInputAt != DateTime.MinValue && _attackManaObserved;
+        internal bool ManaConsumedOnCurrentTarget => _manaConsumedOnCurrentTarget;
+        internal int StalledTargetWithoutMana { get; private set; }
 
         // ── Recently unreachable target avoidance ──
         private int _avoidTargetId;
@@ -241,6 +243,7 @@ namespace DriverScanTester.Services
             float currY,
             Func<CombatTargetValidation>? validateTarget)
         {
+            StalledTargetWithoutMana = 0;
             if (_externallySuspended)
                 return CombatAction.None;
 
@@ -427,6 +430,7 @@ namespace DriverScanTester.Services
             // progress used to reset the stall timer forever (a slow +1 MP regen
             // every few seconds) so the phantom-attack hang never triggered a
             // reposition or unstuck.
+            bool canCompareMana = sampledMana.HasValue && _lastManaValue != int.MinValue;
             if (sampledMana is short mana)
                 ObserveMana(mana, now);
 
@@ -455,7 +459,7 @@ namespace DriverScanTester.Services
                      $"was consumed — the game rejected the attack. player=({currX:F1},{currY:F1}), " +
                      $"target={_currentTargetId}, action={currentAction}, lastMana={_lastManaValue}. " +
                      $"Repositioning / cycling the unreachable target.");
-                return RepositionAndAvoidCurrentTarget(currX, currY, now);
+                return RepositionAndAvoidCurrentTarget(currX, currY, now, canCompareMana);
             }
 
             // Only fire when mana was actually sampled at least once (otherwise the
@@ -491,7 +495,7 @@ namespace DriverScanTester.Services
                          $"player=({currX:F1},{currY:F1}), progressAnchor={anchorText}, anchorDisplacement={anchorDisplacement:F2}, " +
                          $"requiredMovement={COMBAT_MANA_STUCK_MOVE_PROGRESS:F1}, lastMana={_lastManaValue}. " +
                          $"Reason: neither a sampled mana decrease nor >= {COMBAT_MANA_STUCK_MOVE_PROGRESS:F1} units of position progress for {manaStallTimeoutMs:F0}ms. Target HP is not measured; repositioning toward next waypoint.");
-                    return RepositionAndAvoidCurrentTarget(currX, currY, now);
+                    return RepositionAndAvoidCurrentTarget(currX, currY, now, canCompareMana);
                 }
             }
 
@@ -724,8 +728,10 @@ namespace DriverScanTester.Services
         /// stall from returning <see cref="CombatAction.RepositionAndRetry"/> on every 100 ms
         /// tick while the recovery is still being handled.
         /// </summary>
-        private CombatAction RepositionAndAvoidCurrentTarget(float currX, float currY, DateTime now)
+        private CombatAction RepositionAndAvoidCurrentTarget(float currX, float currY, DateTime now, bool canCompareMana)
         {
+            if (canCompareMana && !_manaConsumedOnCurrentTarget)
+                StalledTargetWithoutMana = _currentTargetId;
             MarkCurrentTargetUnreachable();
 
             _lastManaChangeAt = now;
