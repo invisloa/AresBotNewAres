@@ -943,12 +943,14 @@ namespace DriverScanTester.Tests
             }
         }
 
-        [Fact]
-        public async Task UnconfirmedStartupPositionStopsWorkflowWithoutTriggeringGameRecovery()
+        [Theory]
+        [InlineData(36, 335, 146)]
+        [InlineData(37, -1, 117)]
+        public async Task UnconfirmedPositionStopsManualStartupAndReportsLocationFailure(short map, short x, short y)
         {
             // The stale post-portal coordinates never refresh, so the startup resolution must
             // fail and the workflow must never enter the loop, navigate or teleport.
-            var memory = new FakeMemory { Map = 36, X = 335, Y = 146, InCity = false };
+            var memory = new FakeMemory { Map = map, X = x, Y = y, InCity = false };
             var rig = CreateRig(CotProfile("startup-unused-exp.json"), memory,
                 recoverRuntimeFailures: true, getAttachedHpThreshold: static () => 1297);
 
@@ -965,7 +967,8 @@ namespace DriverScanTester.Tests
             Assert.Contains(rig.Log, line => line.Contains("Auto-drink enabled: HP < 1297"));
             Assert.False(rig.Coordinator.IsRunning);
             Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
-            Assert.True(rig.Coordinator.StartupEntryRejected);
+            Assert.Equal(BotWorkflowCoordinator.StartupEntryOutcome.LocationUnconfirmed,
+                rig.Coordinator.StartupEntryFailure);
             Assert.Equal(0, MainViewModelTestHarness.GetField<int>(vm, "_gameFailureStopHandled"));
             Assert.Equal(string.Empty, rig.Coordinator.StartupSelectionText);
             Assert.Null(StartupRouteEntryField.GetValue(rig.Coordinator));

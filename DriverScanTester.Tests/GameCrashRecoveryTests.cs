@@ -432,18 +432,26 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, rig.ProfileStarts);
         }
 
-        [Fact]
-        public async Task RecoverableWorkflowStartupFailureTriggersCleanupAndAnotherCycle()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RecoverableWorkflowStartupFailureTriggersCleanupAndAnotherCycle(bool automaticStartup)
         {
             var rig = new Rig();
             rig.StartProfile = () => rig.ProfileStarts > 1
                 ? ProfileStartupOutcome.Started
                 : ProfileStartupOutcome.RetryableFailure;
 
-            Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
+            var service = rig.CreateService();
+            var outcome = automaticStartup
+                ? await StartAsync(service, Profile())
+                : await RecoverAsync(service);
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, outcome);
             Assert.Equal(2, rig.Launches);
             Assert.Equal(2, rig.ProfileStarts);
             Assert.Contains("kill:456", rig.Events);
+            Assert.Contains("attach:457", rig.Events);
         }
 
         [Fact]

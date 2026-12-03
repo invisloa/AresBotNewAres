@@ -119,7 +119,7 @@ namespace DriverScanTester.Services
         /// </summary>
         public string StartupSelectionText { get; private set; } = "";
 
-        internal bool StartupEntryRejected { get; private set; }
+        internal StartupEntryOutcome? StartupEntryFailure { get; private set; }
 
         /// <summary>
         /// The one flow step / route selected by the map-based startup detection.
@@ -524,7 +524,7 @@ namespace DriverScanTester.Services
                 token.ThrowIfCancellationRequested();
                 ResetWorkflowExecution();
                 StartupSelectionText = "";
-                StartupEntryRejected = false;
+                StartupEntryFailure = null;
                 _positionSync.Reset();
                 ResetDeathRecoveryState(createNewCancellationSource: true);
 
@@ -553,7 +553,7 @@ namespace DriverScanTester.Services
                 {
                     if (!token.IsCancellationRequested && !_stopRequested)
                     {
-                        StartupEntryRejected = true;
+                        StartupEntryFailure = startupEntry;
                         _log("[Startup] The bot will not start: the startup action selection did not resolve a safe entry.");
                         CurrentPhase = BotPhase.Failed;
                     }
@@ -2991,10 +2991,13 @@ namespace DriverScanTester.Services
         // ======================== Map-based startup entry ========================
 
         /// <summary>Outcome of the one-time map-based startup detection.</summary>
-        private enum StartupEntryOutcome
+        internal enum StartupEntryOutcome
         {
             /// <summary>A matching action was selected; the flow starts on it.</summary>
             Selected,
+
+            /// <summary>The client's current location could not be validated.</summary>
+            LocationUnconfirmed,
 
             /// <summary>No safe action could be determined; the workflow must not start.</summary>
             Failed
@@ -3042,7 +3045,7 @@ namespace DriverScanTester.Services
             if (location is not { HasCoherentState: true } observed)
             {
                 _log("[Startup] No trustworthy player location (map/position) could be validated — the workflow will not start.");
-                return StartupEntryOutcome.Failed;
+                return StartupEntryOutcome.LocationUnconfirmed;
             }
 
             BotStartupSelection selection = BotStartupActionSelector.Select(_profile, observed.Map);

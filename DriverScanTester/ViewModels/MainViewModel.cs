@@ -4260,7 +4260,7 @@ namespace DriverScanTester.ViewModels
                 reason += $" {ex.Message}";
             }
 
-            if (coordinator.StartupEntryRejected)
+            if (coordinator.StartupEntryFailure.HasValue)
                 return;
 
             try
@@ -4617,7 +4617,12 @@ namespace DriverScanTester.ViewModels
             await Task.WhenAny(started.Task, workflow).WaitAsync(token);
             if (workflow.IsCompleted)
             {
-                if (coordinator.StartupEntryRejected)
+                if (coordinator.StartupEntryFailure == BotWorkflowCoordinator.StartupEntryOutcome.LocationUnconfirmed)
+                {
+                    AppendBotLog("[GameRecovery] The player location could not be validated during workflow startup. Retrying with a restarted client.");
+                    return ProfileStartupOutcome.RetryableFailure;
+                }
+                if (coordinator.StartupEntryFailure.HasValue)
                     return ProfileStartupOutcome.Rejected;
                 await workflow;
             }
