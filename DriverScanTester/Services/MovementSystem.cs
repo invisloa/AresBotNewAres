@@ -9244,13 +9244,16 @@ namespace DriverScanTester.Services
                 return false;
 
             bool requestRepot = _combatManaStallRecovery.RecordStalledAttack(targetId);
-            const int required = CombatManaStallRecovery.RequiredChanges;
-            _log($"[CombatRecovery] No mana drop on target {targetId}. Repositions={_combatManaStallRecovery.Repositions}/{required}, target changes={_combatManaStallRecovery.TargetChanges}/{required}.");
+            _log($"[CombatRecovery] No mana drop on target {targetId}. " +
+                 $"Repositions={_combatManaStallRecovery.Repositions}/{CombatManaStallRecovery.RequiredRepositions}, " +
+                 $"distinct stalled targets={_combatManaStallRecovery.StalledTargets}/{CombatManaStallRecovery.RequiredTargets}.");
             if (!requestRepot)
                 return false;
 
-            _log("[CombatRecovery] No mana drop after three verified repositions and three target changes. Requesting Repot.");
+            _log($"[CombatRecovery] No mana drop on {CombatManaStallRecovery.RequiredTargets} distinct targets after " +
+                 $"{CombatManaStallRecovery.RequiredRepositions} verified repositions. Requesting Repot.");
             _waypointRepotRequested = true;
+            CaptureStuckScreenshot();
             CancelDotOpening("combat mana stall requested Repot");
             ReleaseCombatKeys();
             StopMoving();

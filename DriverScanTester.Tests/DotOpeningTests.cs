@@ -644,25 +644,27 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task PersistentDotStallsRequestRepotAfterThreeVerifiedMovesAndTargetChanges()
+        public async Task PersistentDotStallsRequestRepotOnSecondMobAfterTwoVerifiedMoves()
         {
             var client = new FakeClient();
             using var rig = new DotOpeningRig(client, mode: BotMode.MoveAndAttackAndLoot, sharedCamera: true);
             rig.OnForwardDown = () => client.X = client.Y = 5005;
-            foreach (int target in new[] { MonsterB, MonsterB + 1, MonsterB + 2 })
-                client.TabResults.Enqueue(target);
+            client.TabResults.Enqueue(MonsterA);
+            client.TabResults.Enqueue(MonsterB);
 
-            for (int attempt = 0; attempt < 4; attempt++)
+            for (int attempt = 0; attempt < 3; attempt++)
             {
                 client.X = client.Y = 5000;
                 await rig.Tick();
                 await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
-                Assert.Equal(attempt == 3, rig.IsWaypointRepotRequested);
+                Assert.Equal(attempt == 2, rig.IsWaypointRepotRequested);
+                Assert.Equal(attempt == 2 ? 1 : 0, rig.StuckScreenshots);
             }
 
-            Assert.Equal(3, rig.MovementDowns);
-            Assert.Equal(3, rig.TabCount);
-            Assert.Equal(4, rig.SkillFourReleases);
+            Assert.Equal(new[] { MonsterA, MonsterA, MonsterB }, rig.SkillFourTargets);
+            Assert.Equal(2, rig.MovementDowns);
+            Assert.Equal(2, rig.TabCount);
+            Assert.Equal(3, rig.SkillFourReleases);
             Assert.False(rig.IsSweeping);
         }
 
@@ -677,18 +679,21 @@ namespace DriverScanTester.Tests
                 Assert.False(recovery.RecordStalledAttack(MonsterA));
             }
             Assert.Equal(0, recovery.Repositions);
-            Assert.Equal(0, recovery.TargetChanges);
+            Assert.Equal(1, recovery.StalledTargets);
 
-            for (int i = 1; i <= 3; i++)
-                Assert.False(recovery.RecordStalledAttack(MonsterA + i));
-            Assert.Equal(3, recovery.TargetChanges);
+            recovery.RecordReposition(2);
+            Assert.False(recovery.RecordStalledAttack(MonsterB));
+            Assert.Equal(2, recovery.StalledTargets);
             recovery.Reset();
+            Assert.Equal(0, recovery.Repositions);
+            Assert.Equal(0, recovery.StalledTargets);
 
             Assert.False(recovery.RecordStalledAttack(MonsterB));
             for (int i = 0; i < 3; i++)
                 recovery.RecordReposition(2);
             Assert.False(recovery.RecordStalledAttack(MonsterB));
-            Assert.Equal(0, recovery.TargetChanges);
+            Assert.Equal(1, recovery.StalledTargets);
+            Assert.True(recovery.RecordStalledAttack(MonsterA));
         }
 
         [Fact]
@@ -827,6 +832,7 @@ namespace DriverScanTester.Tests
             public int WUps;
             public int SUps;
             public int TurnUps;
+            public int StuckScreenshots;
             public bool IsSweeping => DotOpeningController.IsOpeningActive;
             public int DottedCount => DotOpeningController.DottedTargetCount;
 
@@ -888,6 +894,7 @@ namespace DriverScanTester.Tests
             }
 
             protected override bool IsGameClientForegroundForRecovery() => true;
+            protected override void CaptureStuckScreenshot() => StuckScreenshots++;
             protected override Task RunAttackStartPlayerMarkerCheck(CancellationToken token) => Task.CompletedTask;
             protected override void SendSyntheticForwardKeyEvent(bool keyUp)
             {
