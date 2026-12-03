@@ -118,7 +118,19 @@
   "ManaBuyTarget": 66,
   "RedBuyTarget": 5,
   "WhiteBuyTarget": 5,
-  "RepotSettingsByClass": {},
+  "RepotSettingsByClass": {
+    "Mage": {
+      "MinHpPotions": 2,
+      "MinManaPotions": 2,
+      "MaxWeightRatio": 1,
+      "MaxWeightValue": 0,
+      "MinMana": 100,
+      "HpBuyTarget": 999,
+      "ManaBuyTarget": 55,
+      "RedBuyTarget": 1,
+      "WhiteBuyTarget": 9
+    }
+  },
   "DotOpeningByClass": {
     "Archer": {
       "Enabled": true,
