@@ -5100,10 +5100,12 @@ namespace DriverScanTester.Services
             if (_waypoints.Count > 0)
             {
                 var currentWaypoint = _waypoints.Peek();
-                currentMode = currentWaypoint.Mode;
+                currentMode = _cotStalledAttackPosition.HasValue
+                    ? BotMode.OnlyMove
+                    : currentWaypoint.Mode;
                 manhattanDistanceToTarget = GeometryUtils.ManhattanDistance(currX, currY, currentWaypoint.X, currentWaypoint.Y);
 
-                bool isAttackMode = currentWaypoint.Mode == BotMode.MoveAndAttack || currentWaypoint.Mode == BotMode.MoveAndAttackAndLoot;
+                bool isAttackMode = currentMode is BotMode.MoveAndAttack or BotMode.MoveAndAttackAndLoot;
                 bool targetAlreadySuppressed = IsCombatGateTargetSuppressionActive &&
                                                targetId == _combatGateSuppressedTargetId;
                 if (isAttackMode && manhattanDistanceToTarget > currentWaypoint.AttackDisengageDistance &&
@@ -5319,7 +5321,13 @@ namespace DriverScanTester.Services
                 () => ValidateCurrentTarget());
             if (_combatHandler.ManaConsumedOnCurrentTarget)
                 _combatManaStallRecovery.Reset();
-            if (_isSkillThreeHeld && _combatHandler.StalledTargetWithoutMana is > 0 and var stalledTarget &&
+            if (confirmedMonsterTarget && TryContinueCotRouteAfterStalledAttack(combatAction, targetId, currX, currY))
+            {
+                currentMode = BotMode.OnlyMove;
+                hasCombatContext = false;
+                combatAction = CombatAction.None;
+            }
+            else if (_isSkillThreeHeld && _combatHandler.StalledTargetWithoutMana is > 0 and var stalledTarget &&
                 IsGameClientForegroundForRecovery() &&
                 _memoryService.TryGetSelectedTargetId(out int selectedTarget) && selectedTarget == stalledTarget &&
                 TryHandleCombatManaStall(stalledTarget, token))
@@ -5984,7 +5992,10 @@ namespace DriverScanTester.Services
                     _lastHealthyMoveTime = DateTime.Now;
                 }
 
-                MoveTowards(currX, currY, target.X, target.Y, ResolveSteeringMode(target.SteeringMode, _steeringMode));
+                if (RequiresVerifiedCotHeading(target))
+                    MoveThroughCotPassage(currX, currY, target, token);
+                else
+                    MoveTowards(currX, currY, target.X, target.Y, ResolveSteeringMode(target.SteeringMode, _steeringMode));
             }
             else
             {
@@ -6084,7 +6095,9 @@ namespace DriverScanTester.Services
 
             while (_waypoints.Count > 0)
             {
+                PrepareCotApproach(currX, currY);
                 var target = _waypoints.Peek();
+                bool cotApproachPoint = _cotApproachPointsRemaining > 0;
                 wpIndex++;
 
                 bool isGhost = IsGhostWaypoint(target);
@@ -6103,7 +6116,8 @@ namespace DriverScanTester.Services
                         break;
                     }
 
-                    if (_initialPath.Contains(target))
+                    ConfirmCotRouteMovement(currX, currY);
+                    if (!cotApproachPoint && _initialPath.Contains(target))
                     {
                         _lastReachedWaypoint = target;
                         _waypointReturnsAttempted.Remove((target.X, target.Y));
@@ -6111,6 +6125,8 @@ namespace DriverScanTester.Services
                 }
 
                 _waypoints.Dequeue();
+                if (cotApproachPoint)
+                    _cotApproachPointsRemaining--;
                 bool completedCombatManaBacktrack = _combatManaBacktrackWaypointsRemaining > 0 &&
                     --_combatManaBacktrackWaypointsRemaining == 0;
                 if (completedCombatManaBacktrack)
@@ -6172,6 +6188,8 @@ namespace DriverScanTester.Services
                     _finalStandbySteeringMode = target.SteeringMode;
                     _finalStandbyWaypoint = target;
                     _finalStandbyActive = true;
+                    if (!LoopPath)
+                        _cotStalledAttackPosition = null;
                     // Standby must carry the final waypoint's path policy immediately.
                     SynchronizeAutomaticLootPolicy();
                     ApplyAutomaticLootDisabledPolicy();
@@ -8089,6 +8107,7 @@ namespace DriverScanTester.Services
             _lastSetGameAngle = 0f;
             _hasCameraHysteresisCandidate = false;
             _keyboardFrozenBearingDeg = null;
+            _cotHeadingVerificationFailures = 0;
         }
 
         /// <summary>
@@ -8289,6 +8308,14 @@ namespace DriverScanTester.Services
         /// </summary>
         private void ResetStuckAndUnstuckState(string reason, bool preserveDotEncounter = false)
         {
+            while (_cotApproachPointsRemaining > 0 && _waypoints.Count > 0)
+            {
+                _waypoints.Dequeue();
+                _cotApproachPointsRemaining--;
+            }
+            _cotApproachPointsRemaining = 0;
+            _cotStalledAttackPosition = null;
+
             while (_combatManaBacktrackWaypointsRemaining > 0 && _waypoints.Count > 0)
             {
                 _waypoints.Dequeue();
@@ -8442,6 +8469,9 @@ namespace DriverScanTester.Services
                 {
                     if (_lastNavigationProgressTime == DateTime.MinValue)
                     {
+                        if (_cotStalledAttackPosition.HasValue &&
+                            distance <= _lastNavigationProgressDistance - NAVIGATION_PROGRESS_MIN_DISTANCE)
+                            ConfirmCotRouteMovement(currX, currY);
                         _lastNavigationProgressDistance = distance;
                         _lastNavigationProgressTime = now;
                     }
@@ -8474,6 +8504,7 @@ namespace DriverScanTester.Services
             }
             else if (distance <= _lastNavigationProgressDistance - NAVIGATION_PROGRESS_MIN_DISTANCE)
             {
+                ConfirmCotRouteMovement(currX, currY);
                 // Genuine route-directed progress, independent of whether an earlier
                 // unstuck attempt happened. Small fluctuations and recovery detours are
                 // excluded by the 1.0-unit threshold. This is the ONLY physical-movement
@@ -11069,13 +11100,15 @@ namespace DriverScanTester.Services
         /// Finds the nearest positional waypoint through <paramref name="lastIndex"/>.
         /// Breaks distance ties by how close the waypoint is to the current route index.
         /// </summary>
-        private int FindNearestWaypointIndex(float currX, float currY, int lastIndex, int currentTargetIndex)
+        private int FindNearestWaypointIndex(
+            float currX, float currY, int lastIndex, int currentTargetIndex, bool avoidCotWall)
         {
             int bestIdx = -1;
             float bestDist = float.MaxValue;
             for (int i = 0; i <= lastIndex; i++)
             {
-                if (_initialPath[i].IsOperationStep)
+                if (_initialPath[i].IsOperationStep ||
+                    (avoidCotWall && CrossesCotWall(currX, currY, _initialPath[i])))
                     continue;
                 float d = GeometryUtils.Distance(currX, currY, _initialPath[i].X, _initialPath[i].Y);
                 if (d < bestDist ||
@@ -11224,6 +11257,12 @@ namespace DriverScanTester.Services
                 return RouteResyncResult.TerminalSkip;
             }
 
+            bool cotRoute = IsCotLevelOneRoute;
+            // After combat the route already has an ordered target. Keeping it also
+            // keeps the approach gates and the failure history for the unresolved leg.
+            if (cotRoute && !isInitialResync && _waypoints.Count > 0)
+                return RouteResyncResult.SameTarget;
+
             var oldTarget = _waypoints.Count > 0
                 ? _waypoints.Peek()
                 : new Waypoint(0, 0, MovementPrecision.Medium, BotMode.OnlyMove);
@@ -11272,7 +11311,8 @@ namespace DriverScanTester.Services
 
                 // Method steps have no meaningful position — resync geometry is
                 // purely positional, so segments touching one are skipped.
-                if (a.IsOperationStep || b.IsOperationStep)
+                if (a.IsOperationStep || b.IsOperationStep ||
+                    (cotRoute && CrossesCotWall(currX, currY, openLoopBackward ? a : b)))
                     continue;
 
                 var (_, _, t, dist) = GeometryUtils.ProjectPointOnSegment(
@@ -11324,7 +11364,8 @@ namespace DriverScanTester.Services
             {
                 // Fallback when no eligible segment is close enough.
                 // RebuildWaypointQueueFromIndex applies the current leg direction.
-                nextWpIndex = FindNearestWaypointIndex(currX, currY, lastCandidateIndex, LoopPath ? currentTargetIdx : -1);
+                nextWpIndex = FindNearestWaypointIndex(
+                    currX, currY, lastCandidateIndex, LoopPath ? currentTargetIdx : -1, cotRoute);
                 reason = $"fallback-nearest-wp d={bestDist:F2} dir={(openLoopBackward ? "backward" : "forward")}";
             }
             else if (openLoopBackward)
@@ -11390,6 +11431,19 @@ namespace DriverScanTester.Services
             {
                 _log("[RouteResync] skipped terminal: no-positional-waypoint");
                 return RouteResyncResult.TerminalSkip;
+            }
+
+            if (cotRoute && bestSegmentStart >= 0)
+            {
+                int approachIndex = openLoopBackward ? bestSegmentStart : bestSegmentEnd;
+                Waypoint approach = _initialPath[approachIndex];
+                if (CrossesCotWall(currX, currY, _initialPath[nextWpIndex]) ||
+                    (bestDist <= maxSegDist && RequiresVerifiedCotHeading(approach) &&
+                     GeometryUtils.Distance(currX, currY, approach.X, approach.Y) >
+                         GetEffectiveWaypointReachThreshold(approach)))
+                {
+                    nextWpIndex = approachIndex;
+                }
             }
 
             // ── Non-loop guard: if already near the last waypoint, let natural completion handle it ──

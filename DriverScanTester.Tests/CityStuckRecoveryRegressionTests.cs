@@ -333,6 +333,151 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void CotCombatResyncKeepsTheOriginalTargetFromTheOppositeSideOfTheWall()
+        {
+            var log = new List<string>();
+            var path = new[]
+            {
+                new Waypoint(192, 126, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot),
+                new Waypoint(205, 127, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot),
+                new Waypoint(225, 98, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot),
+                new Waypoint(228, 93, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot)
+            };
+            var movement = CreateCotMovement(new SimulatedGameMemory { X = 186, Y = 102 }, log, path);
+            Queue<Waypoint> queue = CotQueue(movement);
+            queue.Dequeue();
+            queue.Dequeue();
+
+            var resync = typeof(MovementSystem).GetMethod("RouteResyncFromCurrentPosition", PrivateInstance)!;
+            Assert.Equal("SameTarget", resync.Invoke(movement, new object[] { 186f, 102f, false })!.ToString());
+            Assert.Equal(path[2..], queue.ToArray());
+        }
+
+        [Theory]
+        [InlineData(188f, 113f, 192f, 126f, 109f, 122f)]
+        [InlineData(192f, 126f, 188f, 113f, 122f, 109f)]
+        public async Task CotRouteKeepsTheBlockedWaypointAndUsesThePassageInBothDirections(
+            float x, float y, float targetX, float targetY, float entryY, float exitY)
+        {
+            var log = new List<string>();
+            var target = new Waypoint(targetX, targetY, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot);
+            var next = new Waypoint(225, 98, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot);
+            var movement = CreateCotMovement(new SimulatedGameMemory { X = x, Y = y }, log, target, next);
+            StuckCountField.SetValue(movement, 2);
+
+            var resync = typeof(MovementSystem).GetMethod("RouteResyncFromCurrentPosition", PrivateInstance)!;
+            Assert.Equal("SameTarget", resync.Invoke(movement, new object[] { x, y, false })!.ToString());
+            Assert.Equal(2, GetStuckCount(movement));
+            Assert.Equal(new[] { target, next }, CotQueue(movement).ToArray());
+
+            Assert.False(await AdvanceCotWaypointsAsync(movement, x, y));
+            Waypoint[] queue = CotQueue(movement).ToArray();
+            Assert.Equal(new[] { entryY, 117f, exitY, targetY, next.Y }, queue.Select(p => p.Y));
+            Assert.Equal(2, GetStuckCount(movement));
+            Assert.All(queue.Take(3), point =>
+            {
+                Assert.Equal(BotMode.OnlyMove, point.Mode);
+                Assert.Equal(MovementPrecision.Accurate, point.Precision);
+                Assert.Equal(MovementSteeringMode.DirectCamera, point.SteeringMode);
+            });
+
+            foreach (Waypoint point in queue.Take(3))
+                Assert.True(await AdvanceCotWaypointsAsync(movement, point.X, point.Y));
+            Assert.Equal(new[] { target, next }, CotQueue(movement).ToArray());
+        }
+
+        [Fact]
+        public async Task CotLowerCornerPrependsTheApproachFromTheObstructedSide()
+        {
+            var target = new Waypoint(63, 38, MovementPrecision.Accurate, BotMode.OnlyMove);
+            var movement = CreateCotMovement(new SimulatedGameMemory { X = 59, Y = 32 }, new(), target);
+
+            Assert.False(await AdvanceCotWaypointsAsync(movement, 59, 32));
+            Assert.Equal(new[] { (62f, 30f), (63f, 34f), (63f, 38f) },
+                CotQueue(movement).Select(point => (point.X, point.Y)));
+
+            var travel = CreateCotMovement(new SimulatedGameMemory { X = 59, Y = 32 }, new(), target);
+            travel.RouteLabel = "COT_GO_LVL_2.json";
+            Assert.False(await AdvanceCotWaypointsAsync(travel, 59, 32));
+            Assert.Equal(target, Assert.Single(CotQueue(travel)));
+        }
+
+        [Fact]
+        public async Task CotPassageReleasesWAndVerifiesTheCorrectedHeadingBeforeMoving()
+        {
+            var log = new List<string>();
+            var simulation = new SimulatedGameMemory
+            {
+                X = 225,
+                Y = 52,
+                Action = 27,
+                CameraAngle = GeometryUtils.ConvertBearingToRadians(37.7f)
+            };
+            var target = new Waypoint(221, 48, MovementPrecision.Accurate, BotMode.OnlyMove,
+                steeringMode: MovementSteeringMode.DirectCamera);
+            var movement = CreateCotMovement(simulation, log, target);
+
+            await movement.Update(CancellationToken.None);
+            Assert.False((bool)MovingForwardField.GetValue(movement)!);
+            await movement.Update(CancellationToken.None);
+            Assert.True((bool)MovingForwardField.GetValue(movement)!);
+
+            simulation.X = 222;
+            simulation.Y = 54;
+            await movement.Update(CancellationToken.None);
+            Assert.False((bool)MovingForwardField.GetValue(movement)!);
+            await movement.Update(CancellationToken.None);
+            Assert.True((bool)MovingForwardField.GetValue(movement)!);
+            Assert.Equal(2, log.Count(line => line.Contains("[COT 1] Heading verified")));
+        }
+
+        [Fact]
+        public async Task CotStalledAttackAtReachedWaypointResumesUntilActualRouteProgress()
+        {
+            var log = new List<string>();
+            var simulation = new SimulatedGameMemory { X = 113, Y = 54, Action = 27 };
+            var reached = new Waypoint(113, 49, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot);
+            var next = new Waypoint(107, 52, MovementPrecision.Medium, BotMode.OnlyMove);
+            var movement = CreateCotMovement(simulation, log, reached, next);
+            var resume = typeof(MovementSystem).GetMethod("TryContinueCotRouteAfterStalledAttack", PrivateInstance)!;
+
+            Assert.Equal(true, resume.Invoke(movement,
+                new object[] { CombatAction.RepositionAndRetry, 16355, 113f, 54f }));
+            await movement.Update(CancellationToken.None);
+
+            Assert.Equal(next, Assert.Single(CotQueue(movement)));
+            Assert.False(IsRecoveryActive(movement));
+            Assert.True((bool)MovingForwardField.GetValue(movement)!);
+            Assert.DoesNotContain(log, line => line.Contains("Route movement confirmed after stalled attack"));
+
+            simulation.X = 112;
+            simulation.Y = 53;
+            await movement.Update(CancellationToken.None);
+            Assert.Contains(log, line => line.Contains("Route movement confirmed after stalled attack"));
+        }
+
+        private static SyntheticInputPathMovementSystem CreateCotMovement(
+            SimulatedGameMemory simulation, List<string> log, params Waypoint[] path)
+        {
+            simulation.Map = 36;
+            simulation.InCity = false;
+            var movement = new SyntheticInputPathMovementSystem(simulation.CreateMemory(log.Add), log.Add, path.ToList())
+            {
+                RouteLabel = "COT LEVEL 1.json",
+                AllowSpeedPotionBuff = false
+            };
+            InitialResyncDoneField.SetValue(movement, true);
+            InitialHeadingAlignmentField.SetValue(movement, false);
+            return movement;
+        }
+
+        private static Queue<Waypoint> CotQueue(MovementSystem movement) =>
+            (Queue<Waypoint>)typeof(MovementSystem).GetField("_waypoints", PrivateInstance)!.GetValue(movement)!;
+
+        private static Task<bool> AdvanceCotWaypointsAsync(MovementSystem movement, float x, float y) =>
+            (Task<bool>)AdvanceMethod.Invoke(movement, new object[] { x, y, CancellationToken.None })!;
+
+        [Fact]
         public async Task CotCornerRecoveryRequiresLateralClearanceAndForwardMovement()
         {
             var lines = new List<string>();
@@ -2009,6 +2154,8 @@ namespace DriverScanTester.Tests
             protected override void SendSyntheticBackwardKeyEvent(bool keyUp) { }
 
             protected override void SendTurnKeyEvent(bool leftA, bool keyUp) { }
+
+            protected override bool IsGameClientForegroundForRecovery() => true;
 
             protected override void SaveStuckScreenshot()
             {

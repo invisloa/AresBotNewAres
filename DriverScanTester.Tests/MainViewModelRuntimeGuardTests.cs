@@ -706,7 +706,7 @@ namespace DriverScanTester.Tests
             {
                 new(10, 10, MovementPrecision.Medium, BotMode.OnlyMove)
             };
-            MainViewModelTestHarness.InvokePrivate(vm, "StartBotWithPath", path, false);
+            MainViewModelTestHarness.InvokePrivate(vm, "StartBotWithPath", path, false, "");
         }
 
         private static void AssertNoReplacementRuntimesCreated(MainViewModel vm)

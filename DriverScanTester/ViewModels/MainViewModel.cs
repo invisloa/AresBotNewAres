@@ -677,7 +677,7 @@ namespace DriverScanTester.ViewModels
                     }
 
                     // Start bot with this path
-                    StartBotWithPath(path, loop);
+                    StartBotWithPath(path, loop, vm.SegmentName);
                 };
                 vm.OnStopBot += () => StopAllBotsInternal();
 
@@ -694,7 +694,7 @@ namespace DriverScanTester.ViewModels
             }
         }
 
-        private void StartBotWithPath(List<DriverScanTester.Services.Waypoint> path, bool loop)
+        private void StartBotWithPath(List<DriverScanTester.Services.Waypoint> path, bool loop, string routeLabel)
         {
             if (!_isAttached)
             {
@@ -788,6 +788,7 @@ namespace DriverScanTester.ViewModels
                 PauseController = PauseController,
                 MobGroupingPausePredicate = () => PauseController.IsPaused,
                 OnGameUnresponsiveDetected = reason => HandleGameConnectionFailure(reason, movementDerived: true),
+                RouteLabel = routeLabel,
                 // "Run This Path" is a standalone run: the path's own waypoints carry the
                 // path-level disable policy. No loaded profile setting is projected onto it.
                 DisableAllLootOverride = false
