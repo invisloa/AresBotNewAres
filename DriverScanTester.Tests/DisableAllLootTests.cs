@@ -537,13 +537,13 @@ namespace DriverScanTester.Tests
             using var loot = CreateLoot(log.Add);
             loot.AutomaticLootDisabled = true;
 
-            var cameraArgs = new object?[] { null };
+            var cameraArgs = new object?[] { LootSystem.LootScanMode.NormalCombined, null };
             MethodInfo ensureCamera = typeof(LootSystem).GetMethod("EnsureLootScanCamera", PrivateInstance)
                 ?? throw new InvalidOperationException("EnsureLootScanCamera was not found.");
             bool cameraReady = (bool)ensureCamera.Invoke(loot, cameraArgs)!;
 
             Assert.False(cameraReady);
-            Assert.Contains("disabled", (string)cameraArgs[0]!, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("disabled", (string)cameraArgs[1]!, StringComparison.OrdinalIgnoreCase);
             Assert.False((bool)GetPrivateField(loot, "_lootScanCameraOwned")!);
 
             var scan = InvokePrivateResult(

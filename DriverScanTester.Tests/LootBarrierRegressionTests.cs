@@ -867,7 +867,11 @@ namespace DriverScanTester.Tests
         [InlineData(0, 17050)]
         [InlineData(44, 17050)]
         [InlineData(45, 16950)]
-        public void VerifiedLootScanUsesMapDistanceAndBlocksWCameraWritesUntilRelease(int mapId, short expectedDistance)
+        [InlineData(45, BotConstants.Camera.CombatRetargetVeryLowDistance, true)]
+        [InlineData(45, BotConstants.Camera.CombatRetargetVeryLowDistance, false, true)]
+        [InlineData(45, 16950, false, true, true)]
+        public void LootScanVerifiesDistanceAndBlocksWCameraWritesUntilRelease(
+            int mapId, short expectedDistance, bool learning = false, bool trial = false, bool pinkOnly = false)
         {
             const uint pid = 909;
             const ulong moduleBase = 0x710000;
@@ -909,9 +913,15 @@ namespace DriverScanTester.Tests
                 var memory = new GameMemoryService(pid, read, write, moduleBase, 8, _ => { });
                 using var controller = new WKeyCameraController(memory, _ => { });
                 using var loot = new LootSystem(memory, _ => { }, controller, settings);
+                if (learning)
+                    MainViewModelTestHarness.InvokePrivate(loot, "BeginItemCalibrationIfNeeded", 1L);
+                if (trial)
+                    MainViewModelTestHarness.InvokePrivate(
+                        loot, "SelectItemMouseOverTrial", 123456, "stable hover", DateTime.MinValue);
+
                 MethodInfo ensure = typeof(LootSystem).GetMethod("EnsureLootScanCamera", PrivateInstance)
                     ?? throw new InvalidOperationException("EnsureLootScanCamera was not found.");
-                object?[] arguments = { null };
+                object?[] arguments = { pinkOnly ? LootScanMode.PinkOnly : LootScanMode.NormalCombined, null };
 
                 Assert.True((bool)(ensure.Invoke(loot, arguments) ?? false));
                 Assert.Equal(expectedDistance,

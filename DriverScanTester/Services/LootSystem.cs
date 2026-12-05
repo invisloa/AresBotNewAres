@@ -3148,7 +3148,7 @@ namespace DriverScanTester.Services
         /// configured scan distance and vertical lock. Retries are bounded; a failure
         /// never authorizes a scan.
         /// </summary>
-        private bool EnsureLootScanCamera(out string detail)
+        private bool EnsureLootScanCamera(LootScanMode scanMode, out string detail)
         {
             short requestedVerticalLock = BotConstants.Camera.StationaryVerticalLock;
             detail = string.Empty;
@@ -3180,7 +3180,11 @@ namespace DriverScanTester.Services
                 _lootCameraSettledAtUtc = DateTime.MinValue;
             }
 
-            short requestedDistance = _cameraSettings.GetDistance(_memoryService.GetCurrentMap(), _log);
+            bool learningItemValue = scanMode == LootScanMode.NormalCombined &&
+                (_itemCalibration != null || _itemCalibrationTrialValue.HasValue);
+            short requestedDistance = learningItemValue
+                ? BotConstants.Camera.CombatRetargetVeryLowDistance
+                : _cameraSettings.GetDistance(_memoryService.GetCurrentMap(), _log);
             const int maxAttempts = BotConstants.Loot.BarrierCameraVerificationAttempts;
             short actualDistance = 0;
             short actualVerticalLock = 0;
@@ -3348,17 +3352,21 @@ namespace DriverScanTester.Services
             if (agreement.HasPendingObservations)
                 _itemValueDiscoveryPending = true;
 
+            var identity = CalibrationSessionIdentity;
             int activeValue = BotConstants.GameMagicValues.LootMouseOverValue;
             if (!TryGetItemCalibrationReason(
                     activeValue,
                     _failedItemCandidates,
-                    MouseOverCalibrationSession.Current.NeedsItemValueDiscovery(CalibrationSessionIdentity),
+                    MouseOverCalibrationSession.Current.NeedsItemValueDiscovery(identity),
                     _itemCalibrationAttemptedForNpcTrigger,
                     _itemValueDiscoveryPending,
                     out string reason,
                     out bool consumeNpcTrigger))
             {
-                return;
+                if (MouseOverCalibrationSession.Current.WasItemValueDiscovered(identity))
+                    return;
+
+                reason = "the configured item MouseOver value is unverified in this game session";
             }
 
             if (consumeNpcTrigger)
@@ -3608,6 +3616,9 @@ namespace DriverScanTester.Services
                 }
 
                 _itemValueDiscoveryPending = true;
+                if (mandatoryRequestId == 0 && result == LootScanPassResult.NoItem)
+                    _itemCalibrationNeedsConfirmationPass = true;
+
                 _log($"[Item Calibration] Loot scan (request={mandatoryRequestId}, status={result}) recorded " +
                      $"{MouseOverValueDiscovery.Describe(scanValue)} " +
                      $"({agreement.ScanCountFor(scanValue)}/{agreement.RequiredScans} separate scans with this value; " +
@@ -3665,7 +3676,7 @@ namespace DriverScanTester.Services
         /// feeds it to the active discovery. Never clicks. Values that are not an item (0 =
         /// nothing under the cursor, NPC/mob highlight flag) only consume the probe budget.
         /// </summary>
-        private void ObserveItemCalibrationCandidate(Point itemAnchor, LootScanMode scanMode)
+        private void ObserveItemCalibrationCandidate(Point itemAnchor, Point probeCursor, LootScanMode scanMode)
         {
             ItemMouseOverCalibration? calibration = _itemCalibration;
             if (calibration is not { IsActive: true } || _itemCalibrationTrialValue.HasValue)
@@ -3674,8 +3685,9 @@ namespace DriverScanTester.Services
             int anchorX = itemAnchor.X;
             int anchorY = itemAnchor.Y;
 
-            // A failed read is unknown, never a value: count the probe, learn nothing.
-            if (!_memoryService.TryReadIsSellerPointed(out int hoveredValue))
+            if (!IsCursorAtLootProbe(probeCursor) ||
+                !_memoryService.TryReadIsSellerPointed(out int hoveredValue) ||
+                !IsCursorAtLootProbe(probeCursor))
             {
                 calibration.RecordUnreadableProbe();
                 return;
@@ -3697,6 +3709,14 @@ namespace DriverScanTester.Services
                 return;
             }
 
+            if (_scanToken.WaitHandle.WaitOne(BotConstants.Delays.ItemCalibrationMouseOverSettleMs) ||
+                CheckProbeCaptureOwnership(scanMode) != LootProbeResult.Miss ||
+                !IsLootMouseOverAt(probeCursor, hoveredValue))
+            {
+                calibration.RecordUnreadableProbe();
+                return;
+            }
+
             int itemsBefore = calibration.DistinctItemCountFor(hoveredValue);
             bool confirmed = calibration.RecordObservation(anchorX, anchorY, hoveredValue);
 
@@ -3709,15 +3729,10 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            // A fresh frame can corroborate an earlier pass of the same loot request.
-            // Require a second live read at this cursor position before promoting the value.
+            // This stable reading can corroborate an earlier pass from a fresh frame.
             ItemMouseOverScanAgreement agreement = GetOrCreateItemScanAgreement();
             if (hoveredValue != BotConstants.GameMagicValues.LootMouseOverValue &&
-                agreement.CanConfirmWithScan(hoveredValue) &&
-                !_scanToken.WaitHandle.WaitOne(BotConstants.Delays.NormalLootMouseOverExtraPollMs) &&
-                _memoryService.TryReadIsSellerPointed(out int rereadValue) && rereadValue == hoveredValue &&
-                !_memoryService.IsNpcMousePointed() && CheckProbeCaptureOwnership(scanMode) == LootProbeResult.Miss &&
-                ReferenceEquals(agreement, GetOrCreateItemScanAgreement()) && agreement.RecordScan(hoveredValue))
+                agreement.CanConfirmWithScan(hoveredValue) && agreement.RecordScan(hoveredValue))
             {
                 SelectItemMouseOverTrial(
                     hoveredValue, $"confirmed by a stable hover in a fresh loot scan ({agreement.RequiredScans}/{agreement.RequiredScans})",
@@ -3802,7 +3817,8 @@ namespace DriverScanTester.Services
             if (scanMode == LootScanMode.PinkOnly)
             {
                 LootScanPassOutcome filteredOutcome = PixelScanCore(allowPickupRecovery, scanMode);
-                NoteItemScanResult(filteredOutcome.Result);
+                if (filteredOutcome.Result == LootScanPassResult.Collected)
+                    NoteItemScanResult(filteredOutcome.Result);
                 return filteredOutcome;
             }
 
@@ -3877,7 +3893,7 @@ namespace DriverScanTester.Services
 
         private LootScanPassOutcome PixelScanCore(bool allowPickupRecovery, LootScanMode scanMode)
         {
-            if (!EnsureLootScanCamera(out string cameraDetail))
+            if (!EnsureLootScanCamera(scanMode, out string cameraDetail))
             {
                 return new LootScanPassOutcome(
                     LootScanPassResult.CameraVerificationFailed,
@@ -4518,17 +4534,17 @@ namespace DriverScanTester.Services
                     }
 
                     if (!isPinkCandidate && _canFinishInitialItemCalibrationEarly &&
-                        _itemValueDiscoveryPending && _itemCalibration is { } calibration &&
+                        _itemValueDiscoveryPending && !_itemCalibrationTrialValue.HasValue &&
+                        _itemCalibration is { } calibration &&
                         calibration.TryGetDominantValue(out int observedValue) &&
-                        observedValue != BotConstants.GameMagicValues.LootMouseOverValue &&
-                        calibration.ObservationCountFor(observedValue) >= 2)
+                        observedValue != BotConstants.GameMagicValues.LootMouseOverValue)
                     {
                         LootProbeResult guard = CheckProbeCaptureOwnership(scanMode);
                         ClearLootProbeProgress();
                         if (guard != LootProbeResult.Miss)
                             return FinishRegion(ProbeOutcomeToScanResult(guard), ProbeOutcomeName(guard));
                         _itemCalibrationNeedsConfirmationPass = true;
-                        _log($"[Item Calibration] Repeated MouseOver reading after {probesUsed} probes; requesting a fresh scan for confirmation.");
+                        _log($"[Item Calibration] Stable MouseOver reading after {probesUsed} probes; requesting a fresh scan for confirmation.");
                         return FinishRegion(LootScanPassResult.Incomplete, "item-calibration-confirmation-pending");
                     }
 
@@ -5925,7 +5941,7 @@ namespace DriverScanTester.Services
             return string.Join(", ", parts);
         }
 
-        private LootProbeResult CheckProbeCaptureOwnership(LootScanMode scanMode)
+        internal virtual LootProbeResult CheckProbeCaptureOwnership(LootScanMode scanMode)
         {
             if (_automaticLootDisabled || _scanToken.IsCancellationRequested || ShouldAbortLoot() ||
                 !IsCollectionScanActive(scanMode))
@@ -6027,16 +6043,15 @@ namespace DriverScanTester.Services
             if (guard != LootProbeResult.Miss)
                 return guard;
 
-            // Automatic item MouseOver re-discovery: read the raw value published for THIS
-            // cursor position on this item candidate. No click, no pickup — the value is only
-            // accepted after several different items agree (see ItemMouseOverCalibration).
+            // Discovery records stable reads from this probe. Agreement across candidates
+            // or scans can stage a value for pickup at the same cursor position.
             if (candidateKind == LootCandidateKind.NormalAquamarine && itemAnchor.HasValue)
-                ObserveItemCalibrationCandidate(itemAnchor.Value, scanMode);
+                ObserveItemCalibrationCandidate(itemAnchor.Value, probeCursor, scanMode);
 
             // Confirm lootability with the calibrated mouseover, not the separate
             // highlighted-type field, which need not describe the ground item under
             // this cursor. The read always follows THIS cursor move.
-            if (WaitForLootMouseOver(candidateKind) is int expectedValue)
+            if (WaitForLootMouseOver(candidateKind, probeCursor) is int expectedValue)
             {
                 if (candidateKind == LootCandidateKind.SodSopPink)
                     _log("[Loot] Pink candidate mouseover matches calibration — collecting.");
@@ -6191,12 +6206,9 @@ namespace DriverScanTester.Services
                 StableChecksRequired = 3,
                 MaxEmptyRounds = 10
             };
-            _log($"[LootUnstuck] COLLECTION START attempt={attemptId} source=LootSystem.CollectionClick " +
-                 $"BeforeX={positionBeforeClick} BeforeXSource={LootPositionXSource} " +
-                 $"BeforePosition={FormatDiagnosticPosition(beforePosition.Success, beforePosition.X, beforePosition.Y)} " +
-                 $"BeforePositionSource={PlayerPositionSource}");
-
             _isCollecting = true;
+            // Only the mouse click can verify a calibration pickup.
+            bool allowSpacebar = _itemCalibration == null && _itemCalibrationTrialValue != expectedValue;
             try
             {
                 diagnostics.InventoryBeforeValid = TryCaptureInventorySnapshot("BeforeClick", out var inventoryBefore);
@@ -6204,23 +6216,48 @@ namespace DriverScanTester.Services
                 diagnostics.ChecksumBeforeWait = inventoryBefore.ItemTypes?.Sum() ?? 0;
                 diagnostics.ChecksumAfterWait = diagnostics.ChecksumBeforeWait;
 
-                LootProbeResult inputGuard = CheckProbeCaptureOwnership(scanMode);
-                if (inputGuard != LootProbeResult.Miss)
-                    return inputGuard;
-                if (!MouseOperations.TryGetCursorPosition(out int cursorX, out int cursorY) ||
-                    cursorX != probeCursor.X || cursorY != probeCursor.Y || !_memoryService.IsLootMouseOver(expectedValue))
-                    return LootProbeResult.Miss;
+                lock (_cameraCursorOwnershipGate)
+                {
+                    LootProbeResult inputGuard = CheckProbeCaptureOwnership(scanMode);
+                    if (inputGuard != LootProbeResult.Miss)
+                        return inputGuard;
+                    if (!IsCursorAtLootProbe(probeCursor))
+                        return LootProbeResult.Miss;
 
-                MouseOperations.MouseEvent(MouseOperations.MouseEventFlags.RightUp);
-                MouseOperations.MouseEvent(MouseOperations.MouseEventFlags.LeftDown);
+                    // Finish any right-button camera interaction before sampling the pickup hover.
+                    SendLootMouseEvent(MouseOperations.MouseEventFlags.RightUp);
+                    if (!IsLootMouseOverAt(probeCursor, expectedValue))
+                        return LootProbeResult.Miss;
+                }
+
+                if (_scanToken.WaitHandle.WaitOne(BotConstants.Delays.LootPickupMouseOverHoldMs))
+                    return LootProbeResult.Cancelled;
+
+                lock (_cameraCursorOwnershipGate)
+                {
+                    LootProbeResult inputGuard = CheckProbeCaptureOwnership(scanMode);
+                    if (inputGuard != LootProbeResult.Miss)
+                        return inputGuard;
+                    if (!IsLootMouseOverAt(probeCursor, expectedValue))
+                    {
+                        _log($"[Loot] Pickup click skipped at ({probeCursor.X},{probeCursor.Y}): cursor or mouseover changed during the hold.");
+                        return LootProbeResult.Miss;
+                    }
+
+                    SendLootMouseEvent(MouseOperations.MouseEventFlags.LeftDown);
+                }
                 try
                 {
-                    _log("[Loot] Attempting pickup at mouseover-confirmed candidate.");
+                    _log($"[LootUnstuck] COLLECTION START attempt={attemptId} source=LootSystem.CollectionClick " +
+                         $"BeforeX={positionBeforeClick} BeforeXSource={LootPositionXSource} " +
+                         $"BeforePosition={FormatDiagnosticPosition(beforePosition.Success, beforePosition.X, beforePosition.Y)} " +
+                         $"BeforePositionSource={PlayerPositionSource}");
+                    _log($"[Loot] Attempting pickup at ({probeCursor.X},{probeCursor.Y}) with stable MouseOver {MouseOverValueDiscovery.Describe(expectedValue)}.");
                     Thread.Sleep(BotConstants.Delays.CollectClickHoldMs);
                 }
                 finally
                 {
-                    MouseOperations.MouseEvent(MouseOperations.MouseEventFlags.LeftUp);
+                    SendLootMouseEvent(MouseOperations.MouseEventFlags.LeftUp);
                 }
 
                 // Allow a moving character to reach the item while bounding both stalls and walks.
@@ -6241,13 +6278,13 @@ namespace DriverScanTester.Services
                         break;
                     }
 
-                    if (LootRuntimeSettings.SpacebarLootEnabled)
+                    if (allowSpacebar && LootRuntimeSettings.SpacebarLootEnabled)
                         GameInput.PressKey(GameInput.VK_SPACE, GameInput.SCAN_SPACE);
                     Thread.Sleep(30);
                     abortReason = GetCollectionAbortReason(scanMode);
                     if (abortReason != null)
                         break;
-                    if (LootRuntimeSettings.SpacebarLootEnabled)
+                    if (allowSpacebar && LootRuntimeSettings.SpacebarLootEnabled)
                         GameInput.PressKey(GameInput.VK_SPACE, GameInput.SCAN_SPACE);
                     Thread.Sleep(100);
 
@@ -6360,8 +6397,7 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            if (result != LootProbeResult.PickupUnconfirmed || diagnostics.ItemCollected != false ||
-                _pickupVerifiedItemValue == value)
+            if (result != LootProbeResult.PickupUnconfirmed || diagnostics.ItemCollected != false)
                 return;
 
             var (weight, maxWeight) = _memoryService.GetWeight();
@@ -6372,16 +6408,24 @@ namespace DriverScanTester.Services
             if (_unconfirmedPickupValue != value)
                 _unconfirmedPickupCount = 0;
             _unconfirmedPickupValue = value;
-            if (++_unconfirmedPickupCount < BotConstants.Loot.ItemCalibrationAfterFailedPickups)
+            if (++_unconfirmedPickupCount != BotConstants.Loot.ItemCalibrationAfterFailedPickups)
                 return;
 
-            _rejectedItemMouseOverValues.Add(value);
             _itemCalibrationTrialValue = null;
             _itemCalibration = null;
             _itemScanAgreement?.Reset();
             MouseCalibrationStore.ClearItemScanProgress();
             _itemValueDiscoveryPending = true;
-            _log($"[Item Calibration] Rejected {MouseOverValueDiscovery.Describe(value)} after {_unconfirmedPickupCount} unconfirmed pickups with inventory space. Probing for another value.");
+
+            if (_pickupVerifiedItemValue == value)
+            {
+                _log($"[Item Calibration] Retrying discovery after {_unconfirmedPickupCount} unconfirmed pickups with the previously verified value {MouseOverValueDiscovery.Describe(value)}.");
+            }
+            else
+            {
+                _rejectedItemMouseOverValues.Add(value);
+                _log($"[Item Calibration] Rejected {MouseOverValueDiscovery.Describe(value)} after {_unconfirmedPickupCount} unconfirmed pickups with inventory space. Probing for another value.");
+            }
         }
 
         internal static void ObserveCollectionInventory(
@@ -6791,7 +6835,8 @@ namespace DriverScanTester.Services
             // without ever observing the updated state. Pink keeps its existing 5 ms
             // settle; normal loot uses the bounded configurable interval below.
             int settleMs = MouseOverSettleMsForCandidate(candidateKind);
-            if (_itemCalibration is { IsActive: true })
+            if (candidateKind == LootCandidateKind.NormalAquamarine &&
+                (_itemCalibration is { IsActive: true } || _itemCalibrationTrialValue.HasValue))
                 settleMs = Math.Max(settleMs, BotConstants.Delays.ItemCalibrationMouseOverSettleMs);
             _scanToken.WaitHandle.WaitOne(settleMs);
             return new Point(screenX, screenY);
@@ -6804,7 +6849,7 @@ namespace DriverScanTester.Services
         /// A read from a previous cursor position is never reused: each probe waits for
         /// its own settle first and then reads the live memory value again.
         /// </summary>
-        private int? WaitForLootMouseOver(LootCandidateKind candidateKind)
+        private int? WaitForLootMouseOver(LootCandidateKind candidateKind, Point probeCursor)
         {
             int currentValue = BotConstants.GameMagicValues.LootMouseOverValue;
             int? trialValue = candidateKind == LootCandidateKind.NormalAquamarine ? _itemCalibrationTrialValue : null;
@@ -6812,9 +6857,9 @@ namespace DriverScanTester.Services
 
             int? ReadMatch()
             {
-                if (useCurrentValue && _memoryService.IsLootMouseOver(currentValue))
+                if (useCurrentValue && IsLootMouseOverAt(probeCursor, currentValue))
                     return currentValue;
-                if (trialValue is int candidate && _memoryService.IsLootMouseOver(candidate))
+                if (trialValue is int candidate && IsLootMouseOverAt(probeCursor, candidate))
                     return candidate;
                 return null;
             }
@@ -6833,6 +6878,18 @@ namespace DriverScanTester.Services
             }
             return null;
         }
+
+        private bool IsLootMouseOverAt(Point probeCursor, int expectedValue)
+            => IsCursorAtLootProbe(probeCursor) &&
+               _memoryService.IsLootMouseOver(expectedValue) &&
+               IsCursorAtLootProbe(probeCursor);
+
+        protected virtual bool IsCursorAtLootProbe(Point probeCursor)
+            => MouseOperations.TryGetCursorPosition(out int x, out int y) &&
+               x == probeCursor.X && y == probeCursor.Y;
+
+        protected virtual void SendLootMouseEvent(MouseOperations.MouseEventFlags flags)
+            => MouseOperations.MouseEvent(flags);
 
         private int GetPositionX()
         {

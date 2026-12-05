@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Linq;
 using System.Reflection;
 using DriverScanTester.Services;
+using DriverScanTester.Utils;
 using Xunit;
 
 namespace DriverScanTester.Tests
@@ -20,6 +22,58 @@ namespace DriverScanTester.Tests
         private const ulong ModuleBase = 0x400000;
         private const ulong PlayerBase = 0x12345000;
         private static readonly BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public void PickupClicksOnlyAfterTheSamePixelStillHasTheSameMouseover(bool cursorMoves, bool valueChanges)
+        {
+            const int itemValue = 121498128;
+            var pixel = new Point(420, 270);
+            var memory = new PositionMemory();
+            memory.MouseOverValues.Enqueue(itemValue);
+            memory.MouseOverValues.Enqueue(valueChanges ? 0 : itemValue);
+            using var loot = new CollectionInputProbe(memory, pixel) { MoveCursorBeforeFinalCheck = cursorMoves };
+
+            var result = typeof(LootSystem).GetMethod("CollectionClick", PrivateInstance)!
+                .Invoke(loot, new object[] { LootSystem.LootScanMode.NormalCombined, pixel, false, itemValue });
+
+            if (cursorMoves || valueChanges)
+            {
+                Assert.Equal(LootSystem.LootProbeResult.Miss, result);
+                Assert.Equal(new[] { MouseOperations.MouseEventFlags.RightUp }, loot.MouseEvents);
+            }
+            else
+            {
+                Assert.Empty(memory.MouseOverValues);
+                Assert.Equal(
+                    new[] { MouseOperations.MouseEventFlags.RightUp, MouseOperations.MouseEventFlags.LeftDown, MouseOperations.MouseEventFlags.LeftUp },
+                    loot.MouseEvents);
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ItemCalibrationOnlyRecordsMouseoverThatSurvivesAHold(bool stable)
+        {
+            const int candidateValue = 266580520;
+            var pixel = new Point(420, 270);
+            var memory = new PositionMemory();
+            memory.MouseOverValues.Enqueue(candidateValue);
+            memory.MouseOverValues.Enqueue(stable ? candidateValue : 0);
+            using var loot = new CollectionInputProbe(memory, pixel);
+            var calibration = new ItemMouseOverCalibration();
+            SetField(loot, "_itemCalibration", calibration);
+
+            typeof(LootSystem).GetMethod("ObserveItemCalibrationCandidate", PrivateInstance)!
+                .Invoke(loot, new object[] { new Point(320, 170), pixel, LootSystem.LootScanMode.NormalCombined });
+
+            Assert.Empty(memory.MouseOverValues);
+            Assert.Equal(stable ? 1 : 0, calibration.ObservationCountFor(candidateValue));
+            Assert.Empty(loot.MouseEvents);
+        }
 
         [Fact]
         public void Unchanged2DPositionAndConfirmedNoPickupTriggerGroundClick()
@@ -435,21 +489,44 @@ namespace DriverScanTester.Tests
                 ExitReason = exitReason
             };
 
-        private static void SetField(object target, string name, object value)
+        private static void SetField(LootSystem target, string name, object value)
         {
-            FieldInfo? field = target.GetType().GetField(name, PrivateInstance);
+            FieldInfo? field = typeof(LootSystem).GetField(name, PrivateInstance);
             Assert.NotNull(field);
             field!.SetValue(target, value);
         }
 
+        private sealed class CollectionInputProbe(PositionMemory memory, Point cursor)
+            : LootSystem(memory.CreateService(), _ => { })
+        {
+            private Point _cursor = cursor;
+            private int _ownershipChecks;
+            public bool MoveCursorBeforeFinalCheck { get; init; }
+            public List<MouseOperations.MouseEventFlags> MouseEvents { get; } = new();
+
+            internal override LootProbeResult CheckProbeCaptureOwnership(LootScanMode scanMode)
+            {
+                if (++_ownershipChecks == 2 && MoveCursorBeforeFinalCheck)
+                    _cursor.Offset(1, 0);
+                return LootProbeResult.Miss;
+            }
+
+            protected override bool IsCursorAtLootProbe(Point pixel) => _cursor == pixel;
+
+            protected override void SendLootMouseEvent(MouseOperations.MouseEventFlags flags) =>
+                MouseEvents.Add(flags);
+        }
+
         private sealed class PositionMemory
         {
+            private const ulong MouseOverBase = 0x12355000;
             public short X { get; set; }
             public short Y { get; set; }
             public bool FailYRead { get; set; }
             public bool ThrowOnYRead { get; set; }
             public bool ThrowOnXRead { get; set; }
             public byte[]? InventoryBytes { get; set; }
+            public Queue<int> MouseOverValues { get; } = new();
 
             public GameMemoryService CreateService()
             {
@@ -459,6 +536,13 @@ namespace DriverScanTester.Tests
                         bytesRead = 0;
                         if (address == ModuleBase + BotConstants.MemoryOffsets.PlayerPtr)
                             return Fill(buffer, BitConverter.GetBytes(PlayerBase), out bytesRead);
+
+                        if (address == ModuleBase + BotConstants.MemoryOffsets.IsSellerPointedPtr)
+                            return Fill(buffer, BitConverter.GetBytes(MouseOverBase), out bytesRead);
+
+                        if (address == MouseOverBase + BotConstants.MemoryOffsets.IsSellerPointed &&
+                            MouseOverValues.TryDequeue(out int mouseOverValue))
+                            return Fill(buffer, BitConverter.GetBytes(mouseOverValue), out bytesRead);
 
                         if (address == PlayerBase + BotConstants.MemoryOffsets.X)
                         {

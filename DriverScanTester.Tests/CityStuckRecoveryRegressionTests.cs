@@ -154,11 +154,11 @@ namespace DriverScanTester.Tests
         private static bool IsRecoveryActive(MovementSystem movement)
             => GetRecovery(movement).IsActive;
 
-        private static async Task DispatchStuckAsync(MovementSystem movement, Waypoint target)
+        private static async Task DispatchStuckAsync(MovementSystem movement, Waypoint target, float x = 262f, float y = 188f)
         {
             var task = (Task?)HandleStuckMethod.Invoke(
                 movement,
-                new object[] { 262f, 188f, target, CancellationToken.None, "RegressionTest" });
+                new object[] { x, y, target, CancellationToken.None, "RegressionTest" });
             Assert.NotNull(task);
             await task!;
         }
@@ -263,11 +263,13 @@ namespace DriverScanTester.Tests
             var simulation = new SimulatedGameMemory();
             var target = new Waypoint(265, 196, MovementPrecision.Accurate, BotMode.OnlyMove,
                 zoneRestriction: ZoneRestriction.Both);
-            var movement = CreateMovement(simulation, lines.Add, new List<Waypoint> { target });
+            var movement = new SyntheticInputPathMovementSystem(simulation.CreateMemory(lines.Add),
+                lines.Add, new List<Waypoint> { target });
 
             // ── Stuck event 1: physical recovery succeeds, navigation failure stays 1/2 ──
             await DispatchStuckAsync(movement, target);
             Assert.Equal(1, GetStuckCount(movement));
+            Assert.Equal(1, movement.StuckScreenshotCount);
 
             await DriveSuccessfulRecoveryAsync(movement, simulation, 262, 188, 256, 188);
 
@@ -283,6 +285,7 @@ namespace DriverScanTester.Tests
             //    hammering a third recovery in the same spot. ──
             await DispatchStuckAsync(movement, target);
 
+            Assert.Equal(2, movement.StuckScreenshotCount);
             Assert.True(movement.IsNavigationFailureEscalationRequested);
             Assert.Contains(lines, line => line.Contains("Attempt=2/2"));
             Assert.Contains(lines, line => line.Contains("navigation failure limit reached"));
@@ -292,10 +295,158 @@ namespace DriverScanTester.Tests
             int startedBeforeThirdDispatch = lines.Count(line => line.Contains("[ReverseDiagonal] Started."));
             await DispatchStuckAsync(movement, target);
 
+            Assert.Equal(2, movement.StuckScreenshotCount);
             Assert.True(movement.IsNavigationFailureEscalationRequested);
             Assert.False(IsRecoveryActive(movement));
             Assert.DoesNotContain(lines, line => line.Contains("Attempt=3/2"));
             Assert.Equal(startedBeforeThirdDispatch, lines.Count(line => line.Contains("[ReverseDiagonal] Started.")));
+        }
+
+        [Fact]
+        public async Task StuckScreenshotUsesNorthAndTopDownThenRestoresTheCamera()
+        {
+            var lines = new List<string>();
+            var simulation = new SimulatedGameMemory
+            {
+                CameraAngle = BotConstants.CardinalDirections.E,
+                CameraDistance = BotConstants.Camera.OtherPlayerMarkerScanDistance
+            };
+            int originalYaw = BitConverter.SingleToInt32Bits(simulation.CameraAngle);
+            short originalPitch = simulation.CameraPitch;
+            short originalDistance = simulation.CameraDistance;
+            var target = new Waypoint(265, 196, MovementPrecision.Accurate, BotMode.OnlyMove);
+            var movement = new SyntheticInputPathMovementSystem(simulation.CreateMemory(lines.Add),
+                lines.Add, new List<Waypoint> { target }) { StopOnNavigationStuck = true };
+            MovingForwardField.SetValue(movement, true);
+
+            await DispatchStuckAsync(movement, target);
+
+            Assert.Equal(1, movement.StuckScreenshotCount);
+            Assert.Equal((BotConstants.CameraAngleBits.North_0Deg, BotConstants.Camera.StationaryVerticalLock,
+                BotConstants.Camera.DefaultDistanceLock, false),
+                movement.StuckScreenshotView);
+            Assert.Equal(originalYaw, BitConverter.SingleToInt32Bits(simulation.CameraAngle));
+            Assert.Equal(originalPitch, simulation.CameraPitch);
+            Assert.Equal(originalDistance, simulation.CameraDistance);
+            Assert.Contains(lines, line => line.Contains("Position=(262,188)") &&
+                                           line.Contains("originalYaw=" + originalYaw));
+        }
+
+        [Fact]
+        public async Task CotCornerRecoveryRequiresLateralClearanceAndForwardMovement()
+        {
+            var lines = new List<string>();
+            var simulation = new SimulatedGameMemory { Map = 36, InCity = false };
+            var target = new Waypoint(262, 220, MovementPrecision.Medium, BotMode.OnlyMove);
+            var movement = new SyntheticInputPathMovementSystem(simulation.CreateMemory(lines.Add),
+                lines.Add, new List<Waypoint> { target });
+
+            await DispatchStuckAsync(movement, target);
+            Assert.InRange(GetRecovery(movement).CurrentBearingDeg, 109.9f, 110.1f);
+            await TickRecoveryUpdateAsync(movement);
+
+            simulation.X = 263;
+            await movement.Update(CancellationToken.None);
+            Assert.DoesNotContain(lines, line => line.Contains("Testing forward movement"));
+
+            simulation.X = 266;
+            await movement.Update(CancellationToken.None);
+            Assert.Contains(lines, line => line.Contains("Testing forward movement"));
+            await TickRecoveryUpdateAsync(movement);
+
+            simulation.Y = 190;
+            await movement.Update(CancellationToken.None);
+            Assert.True(IsRecoveryActive(movement));
+
+            simulation.Y = 193;
+            await movement.Update(CancellationToken.None);
+            Assert.False(IsRecoveryActive(movement));
+            Assert.False((bool)MovingForwardField.GetValue(movement)!);
+            Assert.Equal(1, GetStuckCount(movement));
+            Assert.Equal(1, movement.StuckScreenshotCount);
+            Assert.Contains(lines, line => line.Contains("Cleared corner"));
+        }
+
+        [Fact]
+        public async Task CotCornerRecoveryTriesTheOppositeSideBeforeReverseDiagonal()
+        {
+            var lines = new List<string>();
+            var simulation = new SimulatedGameMemory { Map = 36, InCity = false };
+            var target = new Waypoint(262, 220, MovementPrecision.Medium, BotMode.OnlyMove);
+            var movement = new SyntheticInputPathMovementSystem(simulation.CreateMemory(lines.Add),
+                lines.Add, new List<Waypoint> { target });
+
+            await DispatchStuckAsync(movement, target);
+            await TickRecoveryUpdateAsync(movement);
+            await TickRecoveryUpdateAsync(movement);
+            Assert.InRange(GetRecovery(movement).CurrentBearingDeg, 249.9f, 250.1f);
+
+            await TickRecoveryUpdateAsync(movement);
+            await TickRecoveryUpdateAsync(movement);
+            Assert.InRange(GetRecovery(movement).CurrentBearingDeg, 134.9f, 135.1f);
+            Assert.Equal(1, GetStuckCount(movement));
+            Assert.Equal(1, movement.StuckScreenshotCount);
+            Assert.Contains(lines, line => line.Contains("Both sides tried"));
+            Assert.Contains(lines, line => line.Contains("[ReverseDiagonal] Started."));
+            movement.Stop();
+        }
+
+        [Theory]
+        [InlineData(216f, 228f, 61f, 217f, 49f, 226f, 49f, 166.3f)]
+        [InlineData(222f, 228f, 61f, 224f, 49f, 226f, 49f, 146.9f)]
+        [InlineData(222f, 212f, 44f, 226f, 51f, 222f, 48f, 118.0f)]
+        public async Task CotCornerAt22253TakesTheSouthDetour(float startX, float targetX, float targetY,
+            float sidestepX, float sidestepY, float exitX, float exitY, float sidestepBearing)
+        {
+            var lines = new List<string>();
+            var simulation = new SimulatedGameMemory { Map = 36, InCity = false, X = startX, Y = 53f };
+            var target = new Waypoint(targetX, targetY, MovementPrecision.Medium, BotMode.OnlyMove);
+            var movement = new SyntheticInputPathMovementSystem(simulation.CreateMemory(lines.Add),
+                lines.Add, new List<Waypoint> { target });
+
+            await DispatchStuckAsync(movement, target, simulation.X, simulation.Y);
+            Assert.InRange(GetRecovery(movement).CurrentBearingDeg, sidestepBearing - 0.1f, sidestepBearing + 0.1f);
+            await TickRecoveryUpdateAsync(movement);
+
+            simulation.X = sidestepX;
+            simulation.Y = sidestepY;
+            await movement.Update(CancellationToken.None);
+            Assert.Contains(lines, line => line.Contains("Following detour via"));
+            float exitBearing = GeometryUtils.GetBearingToTargetDeg(sidestepX, sidestepY, exitX, exitY);
+            Assert.Equal(exitBearing, GetRecovery(movement).CurrentBearingDeg);
+            await TickRecoveryUpdateAsync(movement);
+            Assert.True(IsRecoveryActive(movement));
+
+            simulation.X = exitX;
+            simulation.Y = exitY;
+            await movement.Update(CancellationToken.None);
+            Assert.False(IsRecoveryActive(movement));
+            Assert.False((bool)MovingForwardField.GetValue(movement)!);
+            Assert.Equal(1, GetStuckCount(movement));
+            Assert.DoesNotContain(lines, line => line.Contains("Attempt 2/2"));
+            Assert.Contains(lines, line => line.Contains("Reached detour point"));
+        }
+
+        [Fact]
+        public async Task RepeatedCotCombatUnstuckNearTheSameWaypointUsesCornerRecovery()
+        {
+            var lines = new List<string>();
+            var simulation = new SimulatedGameMemory { Map = 36, InCity = false };
+            var target = new Waypoint(262, 220, MovementPrecision.Medium, BotMode.OnlyMove);
+            var movement = new SyntheticInputPathMovementSystem(simulation.CreateMemory(lines.Add),
+                lines.Add, new List<Waypoint> { target });
+            var startCombatUnstuck = typeof(MovementSystem).GetMethod("StartCombatUnstuck", PrivateInstance)!;
+
+            startCombatUnstuck.Invoke(movement, new object[] { 262f, 188f });
+            Assert.Contains(lines, line => line.Contains("[ReverseDiagonal] Started."));
+            Assert.DoesNotContain(lines, line => line.Contains("[CornerRecovery]"));
+            await DriveSuccessfulRecoveryAsync(movement, simulation, 262f, 188f, 265f, 185f);
+
+            startCombatUnstuck.Invoke(movement, new object[] { 265f, 185f });
+            Assert.Contains(lines, line => line.Contains("[CornerRecovery] Attempt 1/2"));
+            Assert.Equal(2, GetStuckCount(movement));
+            Assert.Equal(2, movement.StuckScreenshotCount);
+            movement.Stop();
         }
 
         [Fact]
@@ -371,8 +522,8 @@ namespace DriverScanTester.Tests
             var actionTarget = new Waypoint(
                 265, 196, MovementPrecision.Accurate, BotMode.OnlyMove,
                 zoneRestriction: ZoneRestriction.Both);
-            var actionMovement = CreateMovement(
-                actionSimulation, actionLines.Add, new List<Waypoint> { actionTarget });
+            var actionMovement = new SyntheticInputPathMovementSystem(actionSimulation.CreateMemory(actionLines.Add),
+                actionLines.Add, new List<Waypoint> { actionTarget });
 
             MovingForwardField.SetValue(actionMovement, true);
             IgnoreStuckUntilField.SetValue(actionMovement, DateTime.Now.AddSeconds(-1));
@@ -382,9 +533,11 @@ namespace DriverScanTester.Tests
             await actionMovement.Update(CancellationToken.None); // idle sample 2/4
             await actionMovement.Update(CancellationToken.None); // idle sample 3/4
             Assert.Equal(0, GetStuckCount(actionMovement));
+            Assert.Equal(0, actionMovement.StuckScreenshotCount);
             await actionMovement.Update(CancellationToken.None); // idle sample 4/4 — confirmed ActionStuck
 
             Assert.Equal(1, GetStuckCount(actionMovement));
+            Assert.Equal(1, actionMovement.StuckScreenshotCount);
             Assert.True(IsRecoveryActive(actionMovement));
             Assert.Contains(actionLines, line => line.Contains("[ActionStuck]"));
 
@@ -394,20 +547,22 @@ namespace DriverScanTester.Tests
             var noProgressTarget = new Waypoint(
                 265, 196, MovementPrecision.Accurate, BotMode.OnlyMove,
                 zoneRestriction: ZoneRestriction.Both);
-            var noProgressMovement = CreateMovement(
-                noProgressSimulation, noProgressLines.Add, new List<Waypoint> { noProgressTarget });
+            var noProgressMovement = new SyntheticInputPathMovementSystem(noProgressSimulation.CreateMemory(noProgressLines.Add),
+                noProgressLines.Add, new List<Waypoint> { noProgressTarget });
 
             MovingForwardField.SetValue(noProgressMovement, true);
             IgnoreStuckUntilField.SetValue(noProgressMovement, DateTime.Now.AddSeconds(-1));
             InitialHeadingAlignmentField.SetValue(noProgressMovement, false);
 
             await noProgressMovement.Update(CancellationToken.None); // establish progress baseline
+            Assert.Equal(0, noProgressMovement.StuckScreenshotCount);
             LastMoveProgressTimeField.SetValue(
                 noProgressMovement,
                 DateTime.Now.AddMilliseconds(-(BotConstants.Movement.NoProgressTimeoutMs + 500)));
             await noProgressMovement.Update(CancellationToken.None); // confirmed NoProgress
 
             Assert.Equal(1, GetStuckCount(noProgressMovement));
+            Assert.Equal(1, noProgressMovement.StuckScreenshotCount);
             Assert.True(IsRecoveryActive(noProgressMovement));
             Assert.Contains(noProgressLines, line => line.Contains("[NoProgress]"));
         }
@@ -650,7 +805,7 @@ namespace DriverScanTester.Tests
         {
             var lines = new List<string>();
             var simulation = new SimulatedGameMemory();
-            MovementSystem movement = CreateReportedMovement(simulation, lines.Add);
+            var movement = CreateReportedMovement(simulation, lines.Add);
             Waypoint wp5 = CreateReportedRoute()[0];
 
             IgnoreStuckUntilField.SetValue(movement, DateTime.Now.AddSeconds(-1));
@@ -666,6 +821,7 @@ namespace DriverScanTester.Tests
             await DriveFailedRecoveryAsync(movement, simulation, 326f, 164f);
             Assert.False(IsRecoveryActive(movement));
             Assert.Equal(1, GetStuckCount(movement));
+            Assert.Equal(1, movement.StuckScreenshotCount);
             Assert.Contains(lines, line => line.Contains("PhysicalRecoverySucceeded=False"));
             Assert.False(movement.IsNavigationFailureEscalationRequested);
 
@@ -677,6 +833,7 @@ namespace DriverScanTester.Tests
                 string.Join(Environment.NewLine, lines));
 
             Assert.True(movement.IsNavigationFailureEscalationRequested);
+            Assert.Equal(2, movement.StuckScreenshotCount);
             Assert.Contains(lines, line => line.Contains("no genuine waypoint progress for"));
             Assert.DoesNotContain(lines, line => line.Contains("Attempt=2/3"));
         }
@@ -1826,6 +1983,10 @@ namespace DriverScanTester.Tests
         /// </summary>
         private sealed class SyntheticInputPathMovementSystem : MovementSystem
         {
+            private readonly GameMemoryService _memory;
+            public int StuckScreenshotCount { get; private set; }
+            public (int Yaw, short Pitch, short Distance, bool MovingForward) StuckScreenshotView { get; private set; }
+
             public SyntheticInputPathMovementSystem(
                 GameMemoryService memory,
                 Action<string> log,
@@ -1839,6 +2000,7 @@ namespace DriverScanTester.Tests
                     loopPath: false,
                     enableWaypointSpecialRecoveries: true)
             {
+                _memory = memory;
                 InternalRepotEnabled = false;
             }
 
@@ -1848,9 +2010,13 @@ namespace DriverScanTester.Tests
 
             protected override void SendTurnKeyEvent(bool leftA, bool keyUp) { }
 
-            protected override void CaptureStuckScreenshot()
+            protected override void SaveStuckScreenshot()
             {
-                // Regression tests must not capture the desktop.
+                StuckScreenshotCount++;
+                _memory.TryGetCameraAngleBits(out int yaw);
+                _memory.TryGetCameraVerticalLock(out short pitch);
+                _memory.TryGetCameraDistance(out short distance);
+                StuckScreenshotView = (yaw, pitch, distance, (bool)MovingForwardField.GetValue(this)!);
             }
         }
 
@@ -1874,6 +2040,7 @@ namespace DriverScanTester.Tests
             public byte Action = 25;
             public float CameraAngle;
             public short CameraDistance = BotConstants.Camera.DefaultDistanceLock;
+            public short CameraPitch = BotConstants.Camera.MovementVerticalLock;
 
             public GameMemoryService CreateMemory(Action<string> log)
                 => new GameMemoryService(0, Read, Write, ModuleBase, 8, log);
@@ -1921,6 +2088,7 @@ namespace DriverScanTester.Tests
                     {
                         BotConstants.MemoryOffsets.CameraAngle => BitConverter.GetBytes(CameraAngle),
                         BotConstants.MemoryOffsets.CameraDistance => BitConverter.GetBytes(CameraDistance),
+                        BotConstants.MemoryOffsets.CameraVerticalLockOffset => BitConverter.GetBytes(CameraPitch),
                         _ => Array.Empty<byte>()
                     };
                     return Copy(buffer, value, out bytesRead);
@@ -1939,6 +2107,8 @@ namespace DriverScanTester.Tests
                         CameraAngle = BitConverter.ToSingle(buffer, 0);
                     else if (offset == BotConstants.MemoryOffsets.CameraDistance && buffer.Length == 2)
                         CameraDistance = BitConverter.ToInt16(buffer, 0);
+                    else if (offset == BotConstants.MemoryOffsets.CameraVerticalLockOffset && buffer.Length == 2)
+                        CameraPitch = BitConverter.ToInt16(buffer, 0);
                     return true;
                 }
 

@@ -5,11 +5,16 @@ using Xunit;
 
 namespace DriverScanTester.Tests
 {
+    // App startup in other tests can load these edits into the process-wide calibration.
+    [CollectionDefinition("Mouse calibration file", DisableParallelization = true)]
+    public sealed class MouseCalibrationStoreCollection { }
+
     /// <summary>
     /// Round-trip tests for the calibration file: confirmed values must survive an app
     /// restart, and pending cross-scan observations must only be reused for the same game
     /// session and the same active item value.
     /// </summary>
+    [Collection("Mouse calibration file")]
     public sealed class MouseCalibrationStoreTests
     {
         [Fact]
@@ -55,6 +60,11 @@ namespace DriverScanTester.Tests
                 Assert.Equal(replacement, BotConstants.GameMagicValues.LootMouseOverValue);
                 Assert.True(MouseCalibrationStore.Load(out _, out saved));
                 Assert.Equal(replacement, saved);
+
+                for (int attempt = 0; attempt < BotConstants.Loot.ItemCalibrationAfterFailedPickups; attempt++)
+                    Report(replacement, LootSystem.LootProbeResult.PickupUnconfirmed);
+                Assert.Contains(log, line => line.Contains("Retrying discovery") && line.Contains("266580520"));
+                Assert.DoesNotContain(log, line => line.Contains("Rejected 266580520"));
             }
             finally
             {

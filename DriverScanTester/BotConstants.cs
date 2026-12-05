@@ -1579,6 +1579,9 @@ namespace DriverScanTester
             /// </summary>
             public const int LootScanCompleteHoldMs = 2500;
 
+            /// <summary>Time between matching mouseover reads at the same pickup pixel.</summary>
+            public const int LootPickupMouseOverHoldMs = 50;
+
             /// <summary>Delay after left-click down during collection.</summary>
             public const int CollectClickHoldMs = 50;
 

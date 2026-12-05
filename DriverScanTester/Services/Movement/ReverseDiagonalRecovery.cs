@@ -3,8 +3,8 @@ using System;
 namespace DriverScanTester.Services
 {
     /// <summary>
-    /// Tick-driven reverse-diagonal recovery.
-    /// Tries a deterministic sequence of camera angles to unstick the bot.
+    /// Tick-driven movement recovery. A corner probe can precede the normal
+    /// reverse-diagonal attempts, which try a deterministic sequence of camera angles.
     ///
     /// Per attempt:
     ///   1. Set camera to new angle (W NOT pressed)
@@ -32,6 +32,8 @@ namespace DriverScanTester.Services
         Failed
     }
 
+    internal readonly record struct CornerRecoveryPlan(float Bearing, bool PreferRight, (float X, float Y)? Exit = null);
+
     internal class ReverseDiagonalRecovery
     {
         private readonly GameMemoryService _memory;
@@ -45,6 +47,12 @@ namespace DriverScanTester.Services
         private const int MoveAttemptMs = 200;
         private const int SuccessCooldownMs = 300;
         private const int MaxAttempts = BotConstants.ReverseDiagonal.MaxAttempts;
+        private const int CornerLegTimeoutMs = 1500;
+        private const int CornerExitTimeoutMs = 2000;
+        private const float CornerSidestepAngle = 110f;
+        private const float CornerClearance = 3f;
+        private const float CornerForwardDistance = 4f;
+        private const float CornerExitTolerance = 1.5f;
 
         private static readonly TimeSpan HealthyBearingMaxAge = TimeSpan.FromSeconds(BotConstants.Timeouts.HealthyBearingMaxAgeSeconds);
 
@@ -72,6 +80,10 @@ namespace DriverScanTester.Services
         private float _baseBearing;
         private (float X, float Y) _target;
         private float _currentBearing;
+        private CornerRecoveryPlan? _corner;
+        private (float X, float Y) _cornerOrigin;
+        private bool _clearingCornerForward;
+        private bool _triedOppositeSide;
 
         /// <summary>Player position when the current attempt started pressing W.
         /// Success is decided by real displacement from this point, not the action byte —
@@ -100,11 +112,15 @@ namespace DriverScanTester.Services
             float currX, float currY,
             float targetX, float targetY,
             float? healthyBearingDeg,
-            DateTime? healthyBearingTime)
+            DateTime? healthyBearingTime,
+            CornerRecoveryPlan? corner = null)
         {
             _active = true;
             _attemptIndex = 0;
             _target = (targetX, targetY);
+            _corner = corner;
+            _cornerOrigin = (currX, currY);
+            _triedOppositeSide = false;
 
             // Determine base bearing: prefer fresh healthy bearing, fall back to
             // bearing from current position toward target.
@@ -120,17 +136,19 @@ namespace DriverScanTester.Services
                 _log($"[ReverseDiagonal] Base bearing from target direction: {_baseBearing:F1}°");
             }
 
-            // Fire the first attempt
-            float offset = AttemptOffsets[0];
-            _currentBearing = GeometryUtils.NormalizeBearingDeg(_baseBearing + offset);
-            _stage = AttemptStage.CameraSettle;
-            _stageStartTime = DateTime.Now;
+            if (_corner is { } cornerPlan)
+                StartCornerSidestep(cornerPlan);
+            else
+                StartFirstDiagonalAttempt();
+        }
 
-            // Ensure W is released during camera settle phase
-            _stopMoving();
+        private void StartFirstDiagonalAttempt()
+        {
+            float offset = AttemptOffsets[0];
+            SetRecoveryBearing(_baseBearing + offset);
 
             _log($"[ReverseDiagonal] Started. Attempt=1/{MaxAttempts} offset={offset:F0}° " +
-                 $"bearing={_currentBearing:F1} target=({targetX:F1},{targetY:F1})");
+                 $"bearing={_currentBearing:F1} target=({_target.X:F1},{_target.Y:F1})");
         }
 
         /// <summary>
@@ -157,12 +175,16 @@ namespace DriverScanTester.Services
                         _stageStartTime = DateTime.Now;
                         _attemptStartPos = (currX, currY);
 
-                        _log($"[ReverseDiagonal] Attempt {_attemptIndex + 1}/{MaxAttempts}: " +
-                             $"offset={AttemptOffsets[_attemptIndex]:F0}° bearing={_currentBearing:F1} — W pressed");
+                        if (!_corner.HasValue)
+                            _log($"[ReverseDiagonal] Attempt {_attemptIndex + 1}/{MaxAttempts}: " +
+                                 $"offset={AttemptOffsets[_attemptIndex]:F0}° bearing={_currentBearing:F1} — W pressed");
                     }
                     return RecoveryResult.InProgress;
 
                 case AttemptStage.Moving:
+                    if (_corner is { } cornerPlan)
+                        return TickCornerLeg(currX, currY, elapsedMs, cornerPlan);
+
                     if (elapsedMs < MoveAttemptMs)
                         return RecoveryResult.InProgress;
 
@@ -224,6 +246,92 @@ namespace DriverScanTester.Services
             }
 
             return RecoveryResult.Failed;
+        }
+
+        private void SetRecoveryBearing(float bearing)
+        {
+            _currentBearing = GeometryUtils.NormalizeBearingDeg(bearing);
+            _stage = AttemptStage.CameraSettle;
+            _stageStartTime = DateTime.Now;
+            _attemptStartPos = null;
+            _stopMoving();
+        }
+
+        private float CornerSideSign(bool preferRight) => preferRight != _triedOppositeSide ? 1f : -1f;
+
+        private void StartCornerSidestep(CornerRecoveryPlan plan)
+        {
+            _clearingCornerForward = false;
+            SetRecoveryBearing(plan.Bearing + CornerSideSign(plan.PreferRight) * CornerSidestepAngle);
+            _log($"[CornerRecovery] Attempt {(_triedOppositeSide ? 2 : 1)}/2: " +
+                 $"sidestep bearing={_currentBearing:F1} at ({_cornerOrigin.X:F1},{_cornerOrigin.Y:F1}).");
+        }
+
+        private RecoveryResult TickCornerLeg(float currX, float currY, double elapsedMs, CornerRecoveryPlan plan)
+        {
+            float measurementBearing = _clearingCornerForward ? plan.Bearing : plan.Bearing + CornerSideSign(plan.PreferRight) * 90f;
+            // Measure lateral clearance from the obstruction, including when switching sides.
+            var origin = _clearingCornerForward ? _attemptStartPos!.Value : _cornerOrigin;
+            float progress = (currX - origin.X) * GeometryUtils.BearingToDeltaX(measurementBearing) +
+                             (currY - origin.Y) * GeometryUtils.BearingToDeltaY(measurementBearing);
+            var remainingExitDistance = _clearingCornerForward && plan.Exit is { } exit
+                ? (float?)GeometryUtils.Distance(currX, currY, exit.X, exit.Y)
+                : null;
+            bool legComplete = remainingExitDistance.HasValue
+                ? remainingExitDistance.Value <= CornerExitTolerance
+                : progress >= (_clearingCornerForward ? CornerForwardDistance : CornerClearance);
+            if (legComplete)
+            {
+                if (!_clearingCornerForward)
+                {
+                    _clearingCornerForward = true;
+                    if (plan.Exit is { } detour)
+                    {
+                        if (GeometryUtils.Distance(currX, currY, detour.X, detour.Y) <= CornerExitTolerance)
+                            return CompleteCorner($"Reached detour point at ({currX:F1},{currY:F1}).");
+                        SetRecoveryBearing(GeometryUtils.GetBearingToTargetDeg(currX, currY, detour.X, detour.Y));
+                        _log($"[CornerRecovery] Lateral clearance={progress:F1}. Following detour via ({detour.X:F1},{detour.Y:F1}).");
+                    }
+                    else
+                    {
+                        SetRecoveryBearing(plan.Bearing);
+                        _log($"[CornerRecovery] Lateral clearance={progress:F1}. Testing forward movement at {plan.Bearing:F1}°.");
+                    }
+                    return RecoveryResult.InProgress;
+                }
+
+                return CompleteCorner(remainingExitDistance.HasValue
+                    ? $"Reached detour point at ({currX:F1},{currY:F1})."
+                    : $"Cleared corner with {progress:F1} units of forward movement.");
+            }
+
+            if (elapsedMs < (remainingExitDistance.HasValue ? CornerExitTimeoutMs : CornerLegTimeoutMs))
+                return RecoveryResult.InProgress;
+
+            _log(remainingExitDistance is float distance
+                ? $"[CornerRecovery] Detour did not reach its exit. Distance remaining={distance:F1}."
+                : $"[CornerRecovery] {(_clearingCornerForward ? "Forward" : "Lateral")} movement blocked at {progress:F1} units.");
+            if (_triedOppositeSide)
+            {
+                _corner = null;
+                _log("[CornerRecovery] Both sides tried. Falling back to reverse diagonal.");
+                StartFirstDiagonalAttempt();
+            }
+            else
+            {
+                _triedOppositeSide = true;
+                StartCornerSidestep(plan);
+            }
+
+            return RecoveryResult.InProgress;
+        }
+
+        private RecoveryResult CompleteCorner(string result)
+        {
+            _stopMoving();
+            _active = false;
+            _log($"[CornerRecovery] {result} Resuming the route.");
+            return RecoveryResult.Recovered;
         }
 
         /// <summary>Immediately stops the recovery sequence.</summary>

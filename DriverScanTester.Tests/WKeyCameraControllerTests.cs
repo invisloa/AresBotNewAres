@@ -854,7 +854,7 @@ namespace DriverScanTester.Tests
             using var loot = new LootSystem(memory.CreateService(), _ => { }, wKeyCameraController: null);
             MethodInfo ensure = typeof(LootSystem).GetMethod("EnsureLootScanCamera", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?? throw new InvalidOperationException("EnsureLootScanCamera was not found.");
-            object?[] arguments = { null };
+            object?[] arguments = { LootSystem.LootScanMode.NormalCombined, null };
             Assert.True((bool)(ensure.Invoke(loot, arguments) ?? false));
             Assert.Equal(BotConstants.Camera.StationaryVerticalLock, memory.ReadCameraVerticalLock());
             MethodInfo release = typeof(LootSystem).GetMethod("ReleaseLootScanCameraLocked", BindingFlags.Instance | BindingFlags.NonPublic)

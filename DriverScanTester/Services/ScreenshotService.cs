@@ -17,6 +17,8 @@ namespace DriverScanTester.Services
     /// </summary>
     public static class ScreenshotService
     {
+        private static readonly object _fullScreenCaptureLock = new();
+
         [StructLayout(LayoutKind.Sequential)]
         private struct ClientRect { public int Left; public int Top; public int Right; public int Bottom; }
 
@@ -702,8 +704,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Captures the full virtual screen into Screenshots/&lt;subfolder&gt;/&lt;timestamp&gt;.png.
-        /// The filename includes milliseconds so two captures in the same second
-        /// (e.g. quick teleport retries) never overwrite each other.
+        /// The filename includes milliseconds and uses a suffix if the timestamp is already in use.
         /// </summary>
         /// <param name="subfolder">Folder inside Screenshots, e.g. <see cref="TownPortalsFolder"/>.</param>
         /// <param name="log">Log sink shown in the bot UI.</param>
@@ -716,9 +717,13 @@ namespace DriverScanTester.Services
                 Directory.CreateDirectory(screenshotsDir);
 
                 string fileName = $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss-fff}.png";
-                string filePath = Path.Combine(screenshotsDir, fileName);
+                string filePath;
+                lock (_fullScreenCaptureLock)
+                {
+                    filePath = EnsureUniqueFilePath(Path.Combine(screenshotsDir, fileName));
+                    CaptureVirtualScreen(filePath);
+                }
 
-                CaptureVirtualScreen(filePath);
                 log($"{logPrefix} Screenshot saved: {filePath}");
             }
             catch (Exception ex)

@@ -12,8 +12,16 @@ namespace DriverScanTester.Services
     {
         Completed,
         ConfigurationError,
+        DriverUnavailable,
         ProfileStartupRejected,
         Cancelled
+    }
+
+    internal enum GameAttachmentOutcome
+    {
+        Attached,
+        RetryableFailure,
+        DriverUnavailable
     }
 
     internal enum ProfileStartupOutcome
@@ -47,9 +55,10 @@ namespace DriverScanTester.Services
         internal delegate bool TerminateLauncher(AresLaunchRequest request, out string reason);
 
         private readonly Action<string> _log;
+        private readonly Func<string?> _getDriverOpenError;
         private readonly Func<CancellationToken, Task<bool>> _hasInternetConnectionAsync;
         private readonly Func<LoginCharacter, CancellationToken, Action?, Task<GameClientStartupResult>> _startGameClientAsync;
-        private readonly Func<AresProcessIdentity, CancellationToken, Task<bool>> _attachToGameAsync;
+        private readonly Func<AresProcessIdentity, CancellationToken, Task<GameAttachmentOutcome>> _attachToGameAsync;
         private readonly Func<int, CancellationToken, Task<bool>> _waitForMapLoadedAsync;
         private readonly Func<BotProfile, CancellationToken, Task<bool>> _teleportToCityAsync;
         private readonly Func<BotProfile, CancellationToken, Task<ProfileStartupOutcome>> _startMainProfileAsync;
@@ -87,9 +96,10 @@ namespace DriverScanTester.Services
 
         public GameCrashRecoveryService(
             Action<string> log,
+            Func<string?> getDriverOpenError,
             Func<CancellationToken, Task<bool>> hasInternetConnectionAsync,
             Func<LoginCharacter, CancellationToken, Action?, Task<GameClientStartupResult>> startGameClientAsync,
-            Func<AresProcessIdentity, CancellationToken, Task<bool>> attachToGameAsync,
+            Func<AresProcessIdentity, CancellationToken, Task<GameAttachmentOutcome>> attachToGameAsync,
             Func<int, CancellationToken, Task<bool>> waitForMapLoadedAsync,
             Func<BotProfile, CancellationToken, Task<bool>> teleportToCityAsync,
             Func<BotProfile, CancellationToken, Task<ProfileStartupOutcome>> startMainProfileAsync,
@@ -99,6 +109,7 @@ namespace DriverScanTester.Services
             TerminateLauncher? terminateLauncher = null)
         {
             _log = log;
+            _getDriverOpenError = getDriverOpenError;
             _hasInternetConnectionAsync = hasInternetConnectionAsync;
             _startGameClientAsync = startGameClientAsync;
             _attachToGameAsync = attachToGameAsync;
@@ -136,7 +147,8 @@ namespace DriverScanTester.Services
             }
         }
 
-        private enum StartupAttemptOutcome { Completed, PreflightBlocked, NeedsRecovery, ProfileStartupRejected }
+        private enum StartupAttemptOutcome { Completed, PreflightBlocked, NeedsRecovery, DriverUnavailable, ProfileStartupRejected }
+        private enum ClientLaunchOutcome { Started, Failed, DriverUnavailable }
 
         public Task<GameCrashRecoveryOutcome> RecoverAsync(
             uint crashedGameProcessId,
@@ -163,6 +175,9 @@ namespace DriverScanTester.Services
             try
             {
                 token.ThrowIfCancellationRequested();
+                if (tryInitialStartup && !CheckDriverAvailable("[Startup]", token))
+                    return GameCrashRecoveryOutcome.DriverUnavailable;
+
                 var outcome = tryInitialStartup
                     ? await TryInitialStartupAsync(target, profile, loginCharacter, token)
                     : StartupAttemptOutcome.NeedsRecovery;
@@ -171,7 +186,11 @@ namespace DriverScanTester.Services
 
                 for (int cycle = 1; outcome is StartupAttemptOutcome.PreflightBlocked or StartupAttemptOutcome.NeedsRecovery; cycle++)
                 {
-                    token.ThrowIfCancellationRequested();
+                    if (!CheckDriverAvailable("[GameRecovery]", token))
+                    {
+                        await ReleaseAttachmentAsync(token);
+                        return GameCrashRecoveryOutcome.DriverUnavailable;
+                    }
                     _log($"[GameRecovery] Recovery cycle {cycle} started.");
 
                     if (outcome == StartupAttemptOutcome.PreflightBlocked)
@@ -184,9 +203,12 @@ namespace DriverScanTester.Services
                         await WaitForNextCycleAsync(token);
                 }
 
-                return outcome == StartupAttemptOutcome.Completed
-                    ? GameCrashRecoveryOutcome.Completed
-                    : GameCrashRecoveryOutcome.ProfileStartupRejected;
+                return outcome switch
+                {
+                    StartupAttemptOutcome.Completed => GameCrashRecoveryOutcome.Completed,
+                    StartupAttemptOutcome.DriverUnavailable => GameCrashRecoveryOutcome.DriverUnavailable,
+                    _ => GameCrashRecoveryOutcome.ProfileStartupRejected
+                };
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -198,6 +220,18 @@ namespace DriverScanTester.Services
                 catch (OperationCanceledException) { }
                 return GameCrashRecoveryOutcome.Cancelled;
             }
+        }
+
+        private bool CheckDriverAvailable(string prefix, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            string? error = _getDriverOpenError();
+            token.ThrowIfCancellationRequested();
+            if (error == null)
+                return true;
+
+            _log($"{prefix} Automatic operation stopped before opening the launcher. {error}");
+            return false;
         }
 
         private Task WaitForNextCycleAsync(CancellationToken token)
@@ -291,7 +325,10 @@ namespace DriverScanTester.Services
                 await WaitForInternetAsync(token);
 
                 stage = "launch and log in";
-                if (!await StartGameClientWithRetryAsync(target, loginCharacter, cycle, token))
+                var launch = await StartGameClientWithRetryAsync(target, loginCharacter, cycle, token);
+                if (launch == ClientLaunchOutcome.DriverUnavailable)
+                    return StartupAttemptOutcome.DriverUnavailable;
+                if (launch == ClientLaunchOutcome.Failed)
                     return StartupAttemptOutcome.NeedsRecovery;
 
                 var result = await CompleteStartupAsync(target, profile, runRecoveryTeleport: true, token);
@@ -341,7 +378,13 @@ namespace DriverScanTester.Services
                 stage = "attach to the Ares client";
                 token.ThrowIfCancellationRequested();
                 _log($"{prefix} Attaching to Ares PID={client.Id}.");
-                if (!await AttachWithRetryAsync(client, prefix, token))
+                GameAttachmentOutcome attachment = await AttachWithRetryAsync(client, prefix, token);
+                if (attachment == GameAttachmentOutcome.DriverUnavailable)
+                {
+                    _log($"{prefix} Could not open the driver device. Automatic operation stopped. Leaving Ares open (PID={client.Id}).");
+                    return StartupAttemptOutcome.DriverUnavailable;
+                }
+                if (attachment != GameAttachmentOutcome.Attached)
                     return Fail($"Attachment attempts exhausted for PID={client.Id}.");
                 _log($"{prefix} Attachment successful. PID={client.Id}.");
 
@@ -386,7 +429,7 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task<bool> AttachWithRetryAsync(
+        private async Task<GameAttachmentOutcome> AttachWithRetryAsync(
             AresProcessIdentity client, string prefix, CancellationToken token)
         {
             const int maxAttempts = BotConstants.Connection.StartupAttachAttempts;
@@ -400,14 +443,16 @@ namespace DriverScanTester.Services
                 else if (current != client)
                 {
                     _log($"{prefix} Ares PID={client.Id} exited or changed identity before attach.");
-                    return false;
+                    return GameAttachmentOutcome.RetryableFailure;
                 }
                 else
                 {
                     try
                     {
-                        if (await _attachToGameAsync(client, token))
-                            return true;
+                        GameAttachmentOutcome outcome = await _attachToGameAsync(client, token);
+                        token.ThrowIfCancellationRequested();
+                        if (outcome != GameAttachmentOutcome.RetryableFailure)
+                            return outcome;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
                     {
@@ -422,17 +467,19 @@ namespace DriverScanTester.Services
                 }
             }
 
-            return false;
+            return GameAttachmentOutcome.RetryableFailure;
         }
 
-        private async Task<bool> StartGameClientWithRetryAsync(
+        private async Task<ClientLaunchOutcome> StartGameClientWithRetryAsync(
             RecoveryClient target, LoginCharacter loginCharacter, int cycle, CancellationToken token)
         {
             int attempt = 0;
             Stopwatch? preflightTimer = null;
             while (attempt < MaxStartupAttempts)
             {
-                token.ThrowIfCancellationRequested();
+                if (!CheckDriverAvailable("[GameRecovery]", token))
+                    return ClientLaunchOutcome.DriverUnavailable;
+
                 GameClientStartupResult startup = await _startGameClientAsync(loginCharacter, token, () =>
                 {
                     attempt++;
@@ -448,34 +495,34 @@ namespace DriverScanTester.Services
                     if (remainingMs <= 0)
                     {
                         _log("[GameRecovery] Startup preflight conflicts persisted through the process-stop window.");
-                        return false;
+                        return ClientLaunchOutcome.Failed;
                     }
                     if (!await EnsureGameClientStoppedAsync(target, remainingMs, token))
-                        return false;
+                        return ClientLaunchOutcome.Failed;
                 }
                 else
                 {
                     preflightTimer = null;
                     target.SetFromStartup(startup);
                     if (startup.Started)
-                        return true;
+                        return ClientLaunchOutcome.Started;
 
                     _log($"[GameRecovery] Startup attempt {attempt}/{MaxStartupAttempts} failed. {startup.Message}");
                     bool stopped = await EnsureGameClientStoppedAsync(target, ProcessStopTimeoutMs, token);
                     if (attempt == MaxStartupAttempts)
                     {
                         _log($"[GameRecovery] All {MaxStartupAttempts} startup attempts failed in cycle {cycle}.");
-                        return false;
+                        return ClientLaunchOutcome.Failed;
                     }
                     if (!stopped)
-                        return false;
+                        return ClientLaunchOutcome.Failed;
                 }
 
                 _log($"[GameRecovery] Waiting {StartupRetryDelayMs / 1000.0:g} seconds before retrying startup.");
                 await Task.Delay(StartupRetryDelayMs, token);
             }
 
-            return false;
+            return ClientLaunchOutcome.Failed;
         }
 
         private async Task<bool> ReleaseAttachmentAsync(CancellationToken token)

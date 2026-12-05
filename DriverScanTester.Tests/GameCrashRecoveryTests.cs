@@ -36,13 +36,14 @@ namespace DriverScanTester.Tests
             public int MapChecks;
             public int ProfileStarts;
             public bool HandlesOpen;
+            public Func<string?>? GetDriverOpenError;
             public Func<bool>? Teleport;
             public int ProcessChecks;
             public Func<int[]>? Enumerate;
             public Func<AresProcessIdentity, bool>? Kill;
             public Action<int>? BeforePreflight;
             public Func<int, GameClientStartupResult>? Launch;
-            public Func<AresProcessIdentity, CancellationToken, Task<bool>>? Attach;
+            public Func<AresProcessIdentity, CancellationToken, Task<GameAttachmentOutcome>>? Attach;
             public Func<int, int, bool>? MapReady;
             public Func<ProfileStartupOutcome>? StartProfile;
             public Action<string>? OnLog;
@@ -88,6 +89,7 @@ namespace DriverScanTester.Tests
 
                 return new GameCrashRecoveryService(
                     log: Log,
+                    getDriverOpenError: () => GetDriverOpenError?.Invoke(),
                     hasInternetConnectionAsync: _ =>
                     {
                         Events.Enqueue($"internet:{++InternetChecks}");
@@ -99,11 +101,17 @@ namespace DriverScanTester.Tests
                         BeforePreflight?.Invoke(StartupRequests);
                         return startup.StartAsync(loginCharacter, token, onStarting);
                     },
-                    attachToGameAsync: (client, token) =>
+                    attachToGameAsync: async (client, token) =>
                     {
                         Events.Enqueue($"attach:{client.Id}");
                         HandlesOpen = true;
-                        return Attach?.Invoke(client, token) ?? Task.FromResult(true);
+                        if (Attach == null)
+                            return GameAttachmentOutcome.Attached;
+
+                        GameAttachmentOutcome outcome = await Attach(client, token);
+                        if (outcome == GameAttachmentOutcome.DriverUnavailable)
+                            HandlesOpen = false;
+                        return outcome;
                     },
                     waitForMapLoadedAsync: (timeout, _) =>
                     {
@@ -423,13 +431,56 @@ namespace DriverScanTester.Tests
         public async Task AttachFailureInRecoveryReleasesHandlesBeforeKillingAndLaterSucceeds()
         {
             var rig = new Rig();
-            rig.Attach = (client, _) => Task.FromResult(client.Id != 456);
+            rig.Attach = (client, _) => Task.FromResult(client.Id == 456
+                ? GameAttachmentOutcome.RetryableFailure
+                : GameAttachmentOutcome.Attached);
 
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await RecoverAsync(rig.CreateService()));
             Assert.Equal(BotConstants.Connection.StartupAttachAttempts, rig.Events.Count(e => e == "attach:456"));
             Assert.Equal("release", rig.Actions[Array.IndexOf(rig.Actions, "kill:456") - 1]);
             Assert.Equal(2, rig.Launches);
             Assert.Equal(1, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task UnavailableDriverStopsRecoveryAndLeavesReplacementClientOpen()
+        {
+            var rig = new Rig { Attach = (_, _) => Task.FromResult(GameAttachmentOutcome.DriverUnavailable) };
+            var oldClient = rig.AddProcess(123);
+
+            Assert.Equal(GameCrashRecoveryOutcome.DriverUnavailable, await RecoverAsync(rig.CreateService(), oldClient));
+
+            Assert.Equal(1, rig.Launches);
+            Assert.Equal(456, Assert.Single(rig.RunningProcesses).Key);
+            Assert.Equal(new[] { "kill:123" }, rig.Events.Where(e => e.StartsWith("kill", StringComparison.Ordinal)));
+            Assert.Single(rig.Events, e => e == "attach:456");
+            Assert.Equal(0, rig.MapChecks);
+            Assert.Equal(0, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task UnavailableDriverBlocksRecoveryBeforeClosingTheExistingClient()
+        {
+            var rig = new Rig { GetDriverOpenError = () => "Driver device unavailable.", HandlesOpen = true };
+            var oldClient = rig.AddProcess(123);
+
+            Assert.Equal(GameCrashRecoveryOutcome.DriverUnavailable, await RecoverAsync(rig.CreateService(), oldClient));
+
+            Assert.Equal(oldClient, Assert.Single(rig.RunningProcesses).Value);
+            Assert.Equal(new[] { "release" }, rig.Actions);
+            Assert.Equal(0, rig.StartupRequests);
+        }
+
+        [Fact]
+        public async Task RecoveryChecksDriverAgainAfterWaitingForInternetBeforeOpeningLauncher()
+        {
+            var rig = new Rig();
+            rig.GetDriverOpenError = () => rig.InternetChecks > 0 ? "Driver device unavailable." : null;
+
+            Assert.Equal(GameCrashRecoveryOutcome.DriverUnavailable, await RecoverAsync(rig.CreateService()));
+
+            Assert.Equal(1, rig.InternetChecks);
+            Assert.Equal(0, rig.StartupRequests);
         }
 
         [Theory]
@@ -548,6 +599,44 @@ namespace DriverScanTester.Tests
             Assert.Equal(new[] { "attach:123", "map", "start-profile" }, rig.Actions);
         }
 
+        [Fact]
+        public async Task UnavailableDriverShowsOneStartupErrorWithoutOpeningLauncher()
+        {
+            var rig = new Rig { GetDriverOpenError = () => "Driver device unavailable." };
+            int errorsShown = 0;
+            var vm = new MainViewModel(rig.CreateService, () => errorsShown++);
+
+            Assert.False(await vm.StartAutomaticGameAsync(Profile(), LoginCharacter.Mage, CancellationToken.None)
+                .WaitAsync(TestTimeout));
+
+            Assert.Equal(1, errorsShown);
+            Assert.False(vm.IsGameRecoveryActive);
+            Assert.Equal(0, rig.StartupRequests);
+            Assert.Empty(rig.Actions);
+            Assert.Single(rig.Events, e => e.Contains("stopped before opening the launcher"));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task UnavailableDriverStopsAutomaticStartupAndKeepsClientOpen(bool reuseExistingClient)
+        {
+            var rig = new Rig { Attach = (_, _) => Task.FromResult(GameAttachmentOutcome.DriverUnavailable) };
+            if (reuseExistingClient)
+                rig.AddProcess(123);
+
+            Assert.Equal(GameCrashRecoveryOutcome.DriverUnavailable, await StartAsync(rig.CreateService(), Profile()));
+
+            int clientPid = reuseExistingClient ? 123 : 456;
+            Assert.Equal(reuseExistingClient ? 0 : 1, rig.Launches);
+            Assert.Equal(clientPid, Assert.Single(rig.RunningProcesses).Key);
+            Assert.Single(rig.Events, e => e == $"attach:{clientPid}");
+            Assert.DoesNotContain(rig.Events, e => e.StartsWith("kill", StringComparison.Ordinal));
+            Assert.Contains(rig.Events, e => e.Contains($"Leaving Ares open (PID={clientPid})"));
+            Assert.Equal(0, rig.MapChecks);
+            Assert.Equal(0, rig.ProfileStarts);
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -589,7 +678,9 @@ namespace DriverScanTester.Tests
         {
             var rig = new Rig();
             rig.AddProcess(123);
-            rig.Attach = (client, _) => Task.FromResult(client.Id != 123 || attachSucceeds);
+            rig.Attach = (client, _) => Task.FromResult(client.Id != 123 || attachSucceeds
+                ? GameAttachmentOutcome.Attached
+                : GameAttachmentOutcome.RetryableFailure);
             rig.MapReady = (_, _) => rig.Launches > 0;
             BotProfile selected = Profile("Selected");
 
@@ -609,12 +700,12 @@ namespace DriverScanTester.Tests
         {
             var rig = new Rig();
             rig.Attach = (client, _) => client.Id < 459
-                ? throw new InvalidOperationException(client.Id == 456 ? "CreateFile failed: 2" : "OpenProcess failed: 5")
-                : Task.FromResult(true);
+                ? throw new InvalidOperationException(client.Id == 456 ? "OpenProcess failed: 87" : "OpenProcess failed: 5")
+                : Task.FromResult(GameAttachmentOutcome.Attached);
 
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), Profile("Selected")));
             Assert.Equal(new[] { "kill:456", "kill:457", "kill:458" }, rig.Events.Where(e => e.StartsWith("kill:")));
-            Assert.Contains(rig.Events, e => e.Contains("CreateFile failed: 2"));
+            Assert.Contains(rig.Events, e => e.Contains("OpenProcess failed: 87"));
             Assert.Contains(rig.Events, e => e.Contains("OpenProcess failed: 5"));
             Assert.Equal(4, rig.Launches);
             Assert.Equal("Selected", rig.StartedProfile?.Name);
@@ -629,7 +720,7 @@ namespace DriverScanTester.Tests
             rig.Attach = (client, _) =>
             {
                 if (client.Id != 123)
-                    return Task.FromResult(true);
+                    return Task.FromResult(GameAttachmentOutcome.Attached);
                 rig.RunningProcesses.Remove(client.Id);
                 throw new InvalidOperationException("OpenProcess failed: 87");
             };
@@ -721,7 +812,7 @@ namespace DriverScanTester.Tests
             {
                 attaching.TrySetResult();
                 await Task.Delay(Timeout.Infinite, token);
-                return true;
+                return GameAttachmentOutcome.Attached;
             };
             var vm = new MainViewModel(rig.CreateService);
 
@@ -773,7 +864,7 @@ namespace DriverScanTester.Tests
             {
                 attaching.TrySetResult();
                 await resume.Task.WaitAsync(token);
-                return true;
+                return GameAttachmentOutcome.Attached;
             };
             int serviceCreations = 0;
             var vm = new MainViewModel(() =>

@@ -194,7 +194,7 @@
   },
   "DotOpeningByClass": {
     "Archer": {
-      "Enabled": true,
+      "Enabled": false,
       "AttackIntervalMs": 800,
       "IsValid": true
     }

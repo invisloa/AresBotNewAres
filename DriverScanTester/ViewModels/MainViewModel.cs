@@ -357,7 +357,7 @@ namespace DriverScanTester.ViewModels
         {
         }
 
-        internal MainViewModel(Func<GameCrashRecoveryService>? recoveryFactory)
+        internal MainViewModel(Func<GameCrashRecoveryService>? recoveryFactory, Action? showDriverUnavailableError = null)
         {
             GameAccess = new BotGameAccess(
                 isAttached: () => _isAttached,
@@ -376,6 +376,7 @@ namespace DriverScanTester.ViewModels
 
             _gameClientStartupService = new GameClientStartupService(AppendBotLog);
             _recoveryFactory = recoveryFactory;
+            _showDriverUnavailableError = showDriverUnavailableError ?? ShowDriverUnavailableError;
 
             AttachCommand = new RelayCommand(_ => Attach(), _ => true);
 
@@ -1386,7 +1387,7 @@ namespace DriverScanTester.ViewModels
                 if (!TryParsePid(out uint pid))
                     return;
 
-                Task<bool> attach = AttachToProcessCoreAsync(pid);
+                Task attach = AttachToProcessCoreAsync(pid);
                 _diagnosticAttachTask = attach;
                 await attach;
             }
@@ -1401,7 +1402,7 @@ namespace DriverScanTester.ViewModels
         /// Always detaches the previous client first (from the UI thread) so the driver
         /// handles and the pointer scanner can never point at the crashed process.
         /// </summary>
-        private async Task<bool> AttachToProcessCoreAsync(
+        private async Task<GameAttachmentOutcome> AttachToProcessCoreAsync(
             uint pid, AresProcessIdentity? expected = null, CancellationToken token = default)
         {
             token.ThrowIfCancellationRequested();
@@ -1413,21 +1414,15 @@ namespace DriverScanTester.ViewModels
             _driverSupportsCLong = true;
             _loggedClongFallback = false;
 
-            _hDevice = CreateFile(DEVICE_PATH,
-                Native.GENERIC_READ | Native.GENERIC_WRITE,
-                Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE,
-                nint.Zero,
-                Native.OPEN_EXISTING,
-                Native.FILE_ATTRIBUTE_NORMAL,
-                nint.Zero);
+            _hDevice = OpenDriverDevice();
 
             if (_hDevice.IsInvalid)
             {
                 int err = Marshal.GetLastWin32Error();
-                LogAttachFailure($"CreateFile failed: {err}");
                 _hDevice.Dispose();
                 _hDevice = null;
-                return false;
+                LogAttachFailure(DescribeDriverOpenError(err));
+                return GameAttachmentOutcome.DriverUnavailable;
             }
 
             _hProcess = PsApi.OpenProcess(PsApi.PROCESS_QUERY_INFORMATION | PsApi.PROCESS_VM_READ, false, pid);
@@ -1442,7 +1437,7 @@ namespace DriverScanTester.ViewModels
                 LogAttachFailure($"OpenProcess failed: {err}");
                 _hDevice?.Dispose();
                 _hDevice = null;
-                return false;
+                return GameAttachmentOutcome.RetryableFailure;
             }
 
             bool attached = false;
@@ -1455,7 +1450,7 @@ namespace DriverScanTester.ViewModels
                     LogAttachFailure(verified
                         ? "The process exited or changed identity during attachment."
                         : reason);
-                    return false;
+                    return GameAttachmentOutcome.RetryableFailure;
                 }
 
                 _attachedPid = pid;
@@ -1474,7 +1469,7 @@ namespace DriverScanTester.ViewModels
                 foreach (string line in initialization.LogLines)
                     AppendLog(line);
                 attached = true;
-                return true;
+                return GameAttachmentOutcome.Attached;
             }
             finally
             {
@@ -1490,6 +1485,23 @@ namespace DriverScanTester.ViewModels
                     AppendBotLog($"[Attach] PID={pid}. {reason}");
             }
         }
+
+        private static SafeFileHandle OpenDriverDevice() => CreateFile(DEVICE_PATH,
+            Native.GENERIC_READ | Native.GENERIC_WRITE,
+            Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE,
+            nint.Zero,
+            Native.OPEN_EXISTING,
+            Native.FILE_ATTRIBUTE_NORMAL,
+            nint.Zero);
+
+        private static string? GetDriverOpenError()
+        {
+            using SafeFileHandle device = OpenDriverDevice();
+            return device.IsInvalid ? DescribeDriverOpenError(Marshal.GetLastWin32Error()) : null;
+        }
+
+        private static string DescribeDriverOpenError(int error) =>
+            $"Could not open the SexyDriver device (CreateFile failed: {error}). {new Win32Exception(error).Message}";
 
         /// <summary>
         /// Closes the driver/process handles of the current game session and clears the
@@ -3335,6 +3347,7 @@ namespace DriverScanTester.ViewModels
         private readonly InternetConnectionProbe _internetConnectionProbe = new();
         private readonly GameClientStartupService _gameClientStartupService;
         private readonly Func<GameCrashRecoveryService>? _recoveryFactory;
+        private readonly Action _showDriverUnavailableError;
         private readonly object _gameRecoveryGate = new();
         private CancellationTokenSource? _gameRecoveryCts;
         private int _gameRecoveryActive;
@@ -4198,6 +4211,7 @@ namespace DriverScanTester.ViewModels
 
                 var recovery = _recoveryFactory?.Invoke() ?? new GameCrashRecoveryService(
                     AppendBotLog,
+                    GetDriverOpenError,
                     _internetConnectionProbe.IsInternetAvailableAsync,
                     _gameClientStartupService.StartAsync,
                     AttachToGameForRecoveryAsync,
@@ -4209,7 +4223,18 @@ namespace DriverScanTester.ViewModels
                 GameCrashRecoveryOutcome outcome = crashReason == null
                     ? await recovery.StartAutomaticallyAsync(profile, loginCharacter, token)
                     : await recovery.RecoverAsync(failedPid, failedClient, profile, loginCharacter, token);
-                if (outcome != GameCrashRecoveryOutcome.Completed || token.IsCancellationRequested)
+                if (token.IsCancellationRequested)
+                    return false;
+
+                if (outcome == GameCrashRecoveryOutcome.DriverUnavailable)
+                {
+                    await RunOnUiThreadAsync(() =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        _showDriverUnavailableError();
+                    });
+                }
+                if (outcome != GameCrashRecoveryOutcome.Completed)
                     return false;
 
                 recoveredCoordinator = _workflowCoordinator;
@@ -4239,6 +4264,23 @@ namespace DriverScanTester.ViewModels
                 if (recoveredCoordinator != null && recoveredWorkflow != null && recoveredClient != null)
                     _ = ObserveWorkflowFailureAsync(recoveredCoordinator, recoveredWorkflow, recoveredClient);
             }
+        }
+
+        private static void ShowDriverUnavailableError()
+        {
+            if (Application.Current is not { } application || application.Dispatcher.HasShutdownStarted)
+                return;
+
+            const string title = "SexyDriver unavailable";
+            const string message = "The tester could not open the SexyDriver device.\n\n" +
+                "Automatic game startup or recovery has stopped. See the bot log for details.";
+
+            Window? owner = application.Windows.OfType<Window>().FirstOrDefault(window => window.IsActive)
+                ?? application.MainWindow;
+            if (owner?.IsVisible == true)
+                System.Windows.MessageBox.Show(owner, message, title, MessageBoxButton.OK, MessageBoxImage.Error);
+            else
+                System.Windows.MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
 
         private async Task ObserveWorkflowFailureAsync(
@@ -4325,7 +4367,7 @@ namespace DriverScanTester.ViewModels
         }
 
         /// <summary>Attaches the recovery to the freshly launched Ares process.</summary>
-        private Task<bool> AttachToGameForRecoveryAsync(AresProcessIdentity client, CancellationToken token)
+        private Task<GameAttachmentOutcome> AttachToGameForRecoveryAsync(AresProcessIdentity client, CancellationToken token)
         {
             return RunOnUiThreadAsync(async () =>
             {

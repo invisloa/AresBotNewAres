@@ -2,8 +2,6 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Imaging;
-using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -1602,6 +1600,9 @@ namespace DriverScanTester.Services
         // the route is stopped and the coordinator waits 10 minutes, resets and restarts
         // from the Repot step (go repot → start again).
         private const int STUCK_MAX_ATTEMPTS_IN_CITY = 2;
+        private const int CotLevel1Map = 36;
+        private const float CotCornerRetryDistance = 5f;
+        private const int StuckScreenshotCameraSettleMs = 200;
         private const double NAVIGATION_NO_PROGRESS_TIMEOUT_SECONDS = 15;
         private const float NAVIGATION_PROGRESS_MIN_DISTANCE = BotConstants.Movement.NoProgressMinDistance;
         private int _consecutiveStuckAttempts = 0;
@@ -8538,6 +8539,7 @@ namespace DriverScanTester.Services
                     }
 
                     string reason = $"no genuine waypoint progress for {noProgressSeconds:F1}s (limit {NAVIGATION_NO_PROGRESS_TIMEOUT_SECONDS:F0}s)";
+                    CaptureStuckScreenshot();
                     return EscalateNavigationFailure(reason, token);
                 }
             }
@@ -8605,13 +8607,14 @@ namespace DriverScanTester.Services
             string source)
         {
             token.ThrowIfCancellationRequested();
-            if (Volatile.Read(ref _stopRequested) != 0)
+            if (Volatile.Read(ref _stopRequested) != 0 || IsNavigationStuck)
                 return;
 
             if (StopOnNavigationStuck)
             {
                 IsNavigationStuck = true;
                 _log($"[NavigationStuck] {RouteLabel}: {source} at ({currX:F1},{currY:F1}) toward ({target.X:F1},{target.Y:F1}).");
+                CaptureStuckScreenshot();
                 return;
             }
 
@@ -8625,13 +8628,15 @@ namespace DriverScanTester.Services
                 return;
             }
 
+            CaptureStuckScreenshot();
+
             // This branch deliberately remains the direct legacy path. Do not put
             // special-recovery preparation before it: Default must have the same
             // escalation/counter/reverse-diagonal behavior as current master.
             if (!_enableWaypointSpecialRecoveries ||
                 target.StuckRecoveryType == WaypointStuckRecoveryType.Default)
             {
-                StartReverseDiagonalRecovery(currX, currY, target, token);
+                StartReverseDiagonalRecovery(currX, currY, target, token, tryCorner: true);
                 return;
             }
 
@@ -8643,7 +8648,7 @@ namespace DriverScanTester.Services
             if (alreadyAttempted)
             {
                 _log("[WaypointRecovery] Special recovery already attempted at this stuck location with no real progress — using standard unstuck.");
-                StartReverseDiagonalRecovery(currX, currY, target, token);
+                StartReverseDiagonalRecovery(currX, currY, target, token, tryCorner: true);
                 return;
             }
 
@@ -8863,7 +8868,8 @@ namespace DriverScanTester.Services
             float currX,
             float currY,
             Waypoint target,
-            CancellationToken token = default)
+            CancellationToken token = default,
+            bool tryCorner = false)
         {
             if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
                 return;
@@ -8905,7 +8911,6 @@ namespace DriverScanTester.Services
 
             if (_consecutiveStuckAttempts >= maxAttempts)
             {
-                CaptureStuckScreenshot();
                 _reverseDiagonalRecovery.Stop();
                 _isUnstuckRoutineActive = false;
 
@@ -8965,9 +8970,10 @@ namespace DriverScanTester.Services
                     return;
                 }
 
+                var corner = tryCorner ? GetCotCornerEscape(currX, currY, target) : null;
                 _reverseDiagonalRecovery.Start(currX, currY, target.X, target.Y,
                     _lastHealthyMoveBearingDeg != UnsetBearing ? _lastHealthyMoveBearingDeg : (float?)null,
-                    _lastHealthyMoveTime);
+                    _lastHealthyMoveTime, corner);
                 _combatManaReverseStart = null;
 
                 // Mark the unstuck routine as active: while it runs, the combat handler
@@ -8977,6 +8983,33 @@ namespace DriverScanTester.Services
                 _isUnstuckRoutineActive = true;
             }
             ApplyCameraBearing(_reverseDiagonalRecovery.CurrentBearingDeg); // camera only — Recovery controls W
+        }
+
+        private CornerRecoveryPlan? GetCotCornerEscape(float currX, float currY, Waypoint target)
+        {
+            if (_currentMapId != CotLevel1Map)
+                return null;
+
+            float targetBearing = GeometryUtils.GetBearingToTargetDeg(currX, currY, target.X, target.Y);
+            // The wall above this elbow blocks both direct approaches. In the logged
+            // recoveries the passable side was south, until clear of the wall's end.
+            if (currX is >= 215f and <= 223f && currY is >= 52f and <= 54f)
+            {
+                if (target is { X: 228f, Y: 61f })
+                    return new CornerRecoveryPlan(targetBearing, PreferRight: true, Exit: (226f, 49f));
+                if (target is { X: 212f, Y: 44f })
+                    return new CornerRecoveryPlan(targetBearing, PreferRight: false, Exit: (222f, 48f));
+            }
+
+            if (!_memoryService.TryGetCameraAngleBits(out int angleBits) ||
+                !float.IsFinite(BitConverter.Int32BitsToSingle(angleBits)))
+                return null;
+
+            float radians = BitConverter.Int32BitsToSingle(angleBits);
+            float blockedBearing = GeometryUtils.ConvertRadiansToBearingDeg(radians % MathF.Tau);
+            bool preferRight = GeometryUtils.GetShortestBearingDiffDeg(blockedBearing, targetBearing) >= 0f;
+            // A second stuck on the same waypoint should start on the other side.
+            return new CornerRecoveryPlan(blockedBearing, _consecutiveStuckAttempts % 2 == 1 ? preferRight : !preferRight);
         }
 
         /// <summary>
@@ -9029,7 +9062,13 @@ namespace DriverScanTester.Services
                 : new Waypoint(Waypoint2.X, Waypoint2.Y, GlobalPrecision, BotMode.OnlyMove);
             _log("[Combat] Unreachable mob — starting standard unstuck (reverse-diagonal recovery).");
 
-            StartReverseDiagonalRecovery(currX, currY, target);
+            CaptureStuckScreenshot();
+            // A repeated physical recovery at the same obstacle can also be a corner
+            // during combat, even if navigation never got to press W at that position.
+            bool nearPreviousStuck = _lastStuckAttemptPos is { } previous &&
+                target.X == _navigationProgressTargetX && target.Y == _navigationProgressTargetY &&
+                GeometryUtils.Distance(currX, currY, previous.X, previous.Y) <= CotCornerRetryDistance;
+            StartReverseDiagonalRecovery(currX, currY, target, tryCorner: nearPreviousStuck);
             if (_reverseDiagonalRecovery.IsActive)
                 _combatManaReverseStart = (currX, currY);
 
@@ -9589,36 +9628,83 @@ namespace DriverScanTester.Services
         private struct POINT { public int X; public int Y; }
 
         /// <summary>
-        /// Captures ALL screens (full virtual screen across every monitor) as a PNG file
-        /// in Screenshots/Stuck/ with the current date/time.
-        /// Called before triggering ReportAndGoBack after too many consecutive stuck attempts.
+        /// Captures the full virtual screen in Screenshots/Stuck before handling a confirmed stuck event.
         /// </summary>
         protected virtual void CaptureStuckScreenshot()
         {
+            bool originalYawRead = _memoryService.TryGetCameraAngleBits(out int originalYaw) &&
+                float.IsFinite(BitConverter.Int32BitsToSingle(originalYaw));
+            string originalHeading = originalYawRead ? CameraAngleValue.Describe(originalYaw) : "unreadable";
+            _log($"[Unstuck] Screenshot context: {_memoryService.GetPlayerStateSnapshot().Describe()} " +
+                 $"waypoint={DescribeCurrentWaypoint()} originalYaw={originalHeading}.");
+
+            if (LootCollectionStillOwnsInput() || Volatile.Read(ref _stopRequested) != 0)
+            {
+                _log("[Unstuck] Camera setup unavailable while input is owned or the route is stopping. Capturing the current view.");
+                SaveStuckScreenshot();
+                return;
+            }
+
+            StopMoving();
+            var camera = _wKeyCameraController;
+            object screenshotOwner = new();
+            if (!originalYawRead || (camera != null && !camera.TryAcquireExternalCameraOwner(screenshotOwner)))
+            {
+                _log("[Unstuck] Camera setup unavailable. Capturing the current view.");
+                SaveStuckScreenshot();
+                return;
+            }
+
+            // Hold the camera lease until the original view is restored so a loot scan
+            // or another W owner cannot use the temporary diagnostic orientation.
+            const int north = BotConstants.CameraAngleBits.North_0Deg;
+            const short screenshotDistance = BotConstants.Camera.DefaultDistanceLock;
+            short topDown = camera?.StationaryVerticalLock ?? BotConstants.Camera.StationaryVerticalLock;
+            short stationaryPitch = 0;
+            short originalDistance = 0;
+            bool restorePitch = false;
+            bool restoreDistance = false;
             try
             {
-                var virtualScreen = System.Windows.Forms.SystemInformation.VirtualScreen;
+                restorePitch = _memoryService.TryGetCameraVerticalLock(out stationaryPitch) && stationaryPitch != topDown;
+                restoreDistance = _memoryService.TryGetCameraDistance(out originalDistance) && originalDistance != screenshotDistance;
+                if (restorePitch)
+                    _memoryService.TrySetCameraVerticalLock(topDown);
+                if (restoreDistance)
+                    _memoryService.TrySetCameraDistance(screenshotDistance);
+                _memoryService.TrySetCameraAngleBits(north);
 
-                using (Bitmap bitmap = new Bitmap(virtualScreen.Width, virtualScreen.Height))
-                using (Graphics graphics = Graphics.FromImage(bitmap))
+                Thread.Sleep(StuckScreenshotCameraSettleMs);
+                bool northVerified = _memoryService.TryGetCameraAngleBits(out int settledYaw) &&
+                    MathF.Abs(MathF.IEEERemainder(BitConverter.Int32BitsToSingle(settledYaw), MathF.Tau)) <=
+                    GeometryUtils.DegToRad(BotConstants.Camera.StartAngleLockToleranceDeg);
+                bool topDownVerified = _memoryService.TryGetCameraVerticalLock(out short settledPitch) && settledPitch == topDown;
+                bool distanceVerified = _memoryService.TryGetCameraDistance(out short settledDistance) && settledDistance == screenshotDistance;
+                _log(northVerified && topDownVerified && distanceVerified
+                    ? $"[Unstuck] Capturing NORTH with top-down camera (pitch={topDown}, distance={screenshotDistance})."
+                    : $"[Unstuck] Capturing the available view. North verified={northVerified}, top-down verified={topDownVerified}, distance verified={distanceVerified}.");
+                SaveStuckScreenshot();
+            }
+            finally
+            {
+                try
                 {
-                    graphics.CopyFromScreen(virtualScreen.X, virtualScreen.Y, 0, 0, bitmap.Size);
-
-                    string screenshotsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "Screenshots", "Stuck");
-                    Directory.CreateDirectory(screenshotsDir);
-
-                    string fileName = $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.png";
-                    string filePath = Path.Combine(screenshotsDir, fileName);
-
-                    bitmap.Save(filePath, ImageFormat.Png);
-                    _log($"[Unstuck] Screenshot saved: {filePath}");
+                    if (!_memoryService.TrySetCameraAngleBits(originalYaw))
+                        _log("[Unstuck] Could not restore the original camera yaw after the screenshot.");
+                    if (restorePitch && !_memoryService.TrySetCameraVerticalLock(stationaryPitch))
+                        _log("[Unstuck] Could not restore the stationary pitch after the screenshot.");
+                    if (restoreDistance && !_memoryService.TrySetCameraDistance(originalDistance))
+                        _log("[Unstuck] Could not restore the original camera distance after the screenshot.");
+                }
+                finally
+                {
+                    camera?.ReleaseExternalCameraOwner(screenshotOwner, restoreStationary: false);
                 }
             }
-            catch (Exception ex)
-            {
-                _log($"[Unstuck] Failed to capture screenshot: {ex.Message}");
-            }
         }
+
+        protected virtual void SaveStuckScreenshot()
+            => ScreenshotService.CaptureFullScreen("Stuck", _log, "[Unstuck]");
 
         /// <summary>
         /// Diagnostic screenshot for a failed/cancelled CombatGate waypoint return. Reuses the
