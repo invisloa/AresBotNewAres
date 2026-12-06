@@ -13,8 +13,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\DisconnectedDialogTextMask.png" />
-    <None Update="LootScanCameraDistances.json"
-          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="LootScanCameraDistances.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
@@ -23,6 +22,7 @@
     <Folder Include="Screenshots\Dead\" />
     <Folder Include="Screenshots\LootTest\" />
     <Folder Include="Screenshots\LowHpPotions\" />
+    <Folder Include="Screenshots\PlayerPixels\" />
     <Folder Include="Screenshots\SellDialogScanFailed\" />
     <Folder Include="Screenshots\Stuck\" />
     <Folder Include="Screenshots\TownPortals\" />
