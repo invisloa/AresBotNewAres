@@ -64,13 +64,13 @@ namespace DriverScanTester.Services
             _holdStartedAt = CastConfirmed ? now : null;
         }
 
-        public void ObserveMana(DateTime now, short? sampledMana)
+        public void ObserveMana(DateTime now, short? sampledMana, bool canConfirmCast)
         {
             if (CastConfirmed || sampledMana is not short mana)
                 return;
 
             HasManaComparison |= _lastMana.HasValue;
-            if (_lastMana is short previous && mana < previous)
+            if (canConfirmCast && _lastMana is short previous && mana < previous)
             {
                 CastConfirmed = true;
                 _holdStartedAt = now;

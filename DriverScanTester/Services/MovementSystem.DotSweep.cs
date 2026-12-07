@@ -368,9 +368,12 @@ namespace DriverScanTester.Services
                 return;
             }
 
+            now = DotOpeningNowProvider();
             _dotAttackVerifiedAt = now;
             bool castAlreadyConfirmed = encounter.CastConfirmed;
-            encounter.ObserveMana(now, mana);
+            // Refresh the baseline while approaching, since a delayed mana drop can
+            // still belong to the previous target.
+            encounter.ObserveMana(now, mana, canConfirmCast: !running);
             if (!castAlreadyConfirmed && encounter.CastConfirmed)
                 _combatManaStallRecovery.Reset();
             if (encounter.IsSequenceComplete(now))

@@ -491,7 +491,9 @@ namespace DriverScanTester.Tests
 
             client.Action = BotConstants.ActionValues.RunningWeapon;
             client.X++;
+            client.Mana--; // A delayed mana change while the client is still approaching B.
             await rig.Tick(1000);
+            Assert.False(rig.DotOpeningController.CastConfirmed);
             client.Action = 127;
             client.X++;
             await rig.Tick(1000);
