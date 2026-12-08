@@ -1961,8 +1961,7 @@ namespace DriverScanTester
             // ── LOOT PRIORITY weight relief (pot dump before the town teleport) ──
             // When the bag hits the weight limit in LOOT PRIORITY mode the bot first
             // drinks surplus potions to free weight instead of teleporting to the city
-            // immediately. The dump only starts while EVERY stack is above its keep
-            // value (so the hunt keeps a usable potion supply) and drinks in this order:
+            // immediately. Each stack has its own reserve. The dump drinks in this order:
             //   white/red buff potions → mana potions → HP potions.
             // These are the counts that are KEPT (never drunk below).
 

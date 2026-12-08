@@ -1641,6 +1641,7 @@ namespace DriverScanTester.Services
         // cannot walk away from.
         private int _repositionRetryCount = 0;
         private (float X, float Y)? _lastRepositionPos = null;
+        private bool _continueRouteWithoutCombat;
         private const int REPOSITION_MAX_ATTEMPTS = 4;
 
         // Combat unstuck escalations that could not start because the mandatory loot hold
@@ -2337,6 +2338,7 @@ namespace DriverScanTester.Services
             if (!PressSpeedPotion(GameInput.VK_6, GameInput.SCAN_6))
                 return;
 
+            ReleaseTurnKey("speed potion wait", preserveWaypointHeading: true);
             _log($"[Tick {_tickCount}] Speed pot buff missing ({speedDetail}). Pressed key 6.");
             _log("[Key] 6 (pot1, red)");
             await DelaySpeedPotionAsync(token);
@@ -2369,6 +2371,7 @@ namespace DriverScanTester.Services
             if (!PressSpeedPotion(potionVk, potionScan, mageRunSpeedBeforeUse: runSpeedBefore))
                 return;
 
+            ReleaseTurnKey("speed potion wait", preserveWaypointHeading: true);
             int potionKey = potionVk == GameInput.VK_6 ? 6 : 7;
             _log($"[SpeedPot] Mage white pot key {potionKey} pressed at run speed {runSpeedBefore} (red={redPots}, white={whitePots}).");
             await DelaySpeedPotionAsync(token);
@@ -5100,7 +5103,7 @@ namespace DriverScanTester.Services
             if (_waypoints.Count > 0)
             {
                 var currentWaypoint = _waypoints.Peek();
-                currentMode = _cotStalledAttackPosition.HasValue
+                currentMode = _continueRouteWithoutCombat || _cotStalledAttackPosition.HasValue
                     ? BotMode.OnlyMove
                     : currentWaypoint.Mode;
                 manhattanDistanceToTarget = GeometryUtils.ManhattanDistance(currX, currY, currentWaypoint.X, currentWaypoint.Y);
@@ -5257,6 +5260,7 @@ namespace DriverScanTester.Services
 
             if (_postPinkScanTargetCheckPending && currentMode == BotMode.MoveAndAttack)
             {
+                ReleaseTurnKey("post-loot target check", preserveWaypointHeading: true);
                 _postPinkScanTargetCheckPending = false;
                 short normalCameraDistance = _finalStandbyActive
                     ? _finalStandbyWaypoint.CameraDistanceLock
@@ -5519,6 +5523,7 @@ namespace DriverScanTester.Services
 
                 case CombatAction.Attack:
                     _resumeCombatSkillAfterGrouping = false;
+                    ReleaseTurnKey("attack target check", preserveWaypointHeading: true);
 
                     // Extra safety check on every newly selected attack target: verify that
                     // no other-player marker (player pixels) is visible on screen with the
@@ -5710,7 +5715,7 @@ namespace DriverScanTester.Services
             // monster, no retarget scan is pending, loot/grouping/recovery do not own the input
             // and the route context still matches the armed opportunity. Runs in the ordinary
             // combat flow AND in final-waypoint combat standby (both fall through here).
-            if (await TryCastManaRegenAsync(token))
+            if (!_continueRouteWithoutCombat && await TryCastManaRegenAsync(token))
                 return;
 
             // Once regeneration starts, waypoint navigation stays parked until mana
@@ -6125,6 +6130,13 @@ namespace DriverScanTester.Services
                 }
 
                 _waypoints.Dequeue();
+                if (_continueRouteWithoutCombat && !isGhost && !target.IsOperationStep && !cotApproachPoint)
+                {
+                    _continueRouteWithoutCombat = false;
+                    _repositionRetryCount = 0;
+                    _lastRepositionPos = null;
+                    _log("[CombatRecovery] Waypoint reached. Resuming the configured combat mode.");
+                }
                 if (cotApproachPoint)
                     _cotApproachPointsRemaining--;
                 bool completedCombatManaBacktrack = _combatManaBacktrackWaypointsRemaining > 0 &&
@@ -7713,12 +7725,13 @@ namespace DriverScanTester.Services
             GameInput.keybd_event(vk, scan, flags, 0);
         }
 
-        private void ReleaseTurnKey(string reason)
+        private void ReleaseTurnKey(string reason, bool preserveWaypointHeading = false)
         {
             lock (_inputLock)
             {
                 SetTurnKey(TurnKeyState.None, reason);
-                _keyboardFrozenBearingDeg = null;
+                if (!preserveWaypointHeading)
+                    _keyboardFrozenBearingDeg = null;
                 // Direct-camera takeover / recovery release: never leave the accelerated
                 // turn cursor behind when keyboard steering no longer owns the turn.
                 ReleaseKeyboardFastTurnMouse(reason);
@@ -8315,6 +8328,7 @@ namespace DriverScanTester.Services
             }
             _cotApproachPointsRemaining = 0;
             _cotStalledAttackPosition = null;
+            _continueRouteWithoutCombat = false;
 
             while (_combatManaBacktrackWaypointsRemaining > 0 && _waypoints.Count > 0)
             {
@@ -9284,6 +9298,7 @@ namespace DriverScanTester.Services
 
                 case CombatRepositionResult.InsufficientDisplacement:
                     _log($"[Combat] Reposition failed — moved only {displacement:F2} units (< {BotConstants.ReverseDiagonal.SuccessDisplacement:F2}); {report}.");
+                    ContinueRouteAfterFailedCombatReposition(token);
                     return;
 
                 case CombatRepositionResult.NoWaypointProgress:
@@ -9291,6 +9306,7 @@ namespace DriverScanTester.Services
                         ? "moved away from the waypoint"
                         : "no meaningful progress toward the waypoint";
                     _log($"[Combat] Reposition failed — {direction} (improvement {distanceImprovement:F2} < {BotConstants.ReverseDiagonal.SuccessDistImprove:F2}); {report}.");
+                    ContinueRouteAfterFailedCombatReposition(token);
                     return;
 
                 case CombatRepositionResult.InputDenied:
@@ -9333,6 +9349,20 @@ namespace DriverScanTester.Services
             }
             await Task.Delay(BotConstants.Delays.PreTabWaitMs, token);
             ResumePostKillLootWithNoTarget(token);
+        }
+
+        private void ContinueRouteAfterFailedCombatReposition(CancellationToken token)
+        {
+            RefreshLootBarrier();
+            if (_finalStandbyActive || _waypoints.Count == 0 || _lootNavigationBarrierHoldsInput ||
+                _lootBarrier.IsBlockingNavigation || token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
+                return;
+
+            // A timed target skip can expire before navigation has enough time to detect a stall.
+            // Give navigation the rest of the leg and let its normal stuck handling own any retry.
+            _continueRouteWithoutCombat = true;
+            _routeResyncPendingAfterCombat = false;
+            _log("[CombatRecovery] Reposition made no waypoint progress. Continuing without combat until a waypoint is reached.");
         }
 
         private async Task RunCombatRecoveryAsync(CombatAction action, float currX, float currY, CancellationToken token)
@@ -10363,6 +10393,9 @@ namespace DriverScanTester.Services
         /// Internal so regression tests can reproduce an in-flight search.</summary>
         internal void StartCombatRetargetSearch()
         {
+            // The search can own several ticks with no bearing sample. End steering
+            // before that gap so a held key or edge cursor cannot turn unchecked.
+            ReleaseTurnKey("combat retarget search", preserveWaypointHeading: true);
             // A new enhanced search starts: any previously armed no-enemy cast opportunity
             // belongs to an older, already-superseded target check.
             ClearManaRegenCastOpportunity("new retarget scan started", log: false);
@@ -10729,6 +10762,7 @@ namespace DriverScanTester.Services
                 return false;
             }
 
+            ReleaseTurnKey("combat retarget camera check", preserveWaypointHeading: true);
             if (!_memoryService.TryGetSelectedTargetId(out int selectedTargetId) && _dotOpeningController.HasEncounter)
             {
                 _dotSelectionSample = null;
@@ -10906,6 +10940,7 @@ namespace DriverScanTester.Services
             out bool cameraReadSucceeded,
             out short actualCameraDistance)
         {
+            ReleaseTurnKey("TAB target cycle", preserveWaypointHeading: true);
             bool pressed = false;
             bool localCameraCheckAttempted = false;
             bool localCameraReadSucceeded = false;

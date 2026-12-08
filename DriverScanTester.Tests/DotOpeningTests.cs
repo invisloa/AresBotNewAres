@@ -647,6 +647,34 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task FailedDotRepositionLetsNavigationHandleTheStallAfterTargetAvoidanceExpires()
+        {
+            var client = new FakeClient { Action = 25, X = 5005, Y = 4980 };
+            using var rig = new DotOpeningRig(client) { StopOnNavigationStuck = true };
+
+            await rig.Tick();
+            await rig.Tick(1500);
+            Assert.False(rig.IsSweeping);
+            Assert.Contains(rig.Logs, line => line.Contains("Reposition made no waypoint progress"));
+
+            var combat = (CombatHandler)typeof(MovementSystem).GetField("_combatHandler", PrivateInstance)!
+                .GetValue(rig)!;
+            typeof(CombatHandler).GetField("_avoidTargetUntil", PrivateInstance)!
+                .SetValue(combat, DateTime.MinValue);
+            await rig.Tick();
+            Assert.True(rig.MovementDowns > 1, string.Join(Environment.NewLine, rig.Logs));
+
+            typeof(MovementSystem).GetField("_lastNavigationProgressTime", PrivateInstance)!
+                .SetValue(rig, DateTime.UtcNow.AddSeconds(-16));
+            await rig.Tick();
+
+            Assert.Equal(new[] { MonsterA }, rig.SkillFourTargets);
+            Assert.Empty(rig.SkillThreeTargets);
+            Assert.Equal(0, rig.TabCount);
+            Assert.True(rig.Logs.Any(line => line.Contains("[NavigationStall]")), string.Join(Environment.NewLine, rig.Logs));
+        }
+
+        [Fact]
         public async Task RepeatedStallsWithDeferredLootReleaseTheSameTargetWithoutAnotherTab()
         {
             var client = new FakeClient();

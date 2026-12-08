@@ -2446,7 +2446,8 @@ namespace DriverScanTester.Services
             _weightDumpService ??= new LootPriorityWeightDumpService(_memoryService, _log, PausableDelayAsync);
             bool reserveKeySix = _autoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.VK_6) == true &&
                 _memoryService.GetPlayerClass() is PlayerClass.Mage or PlayerClass.Unknown;
-            WeightDumpResult result = await _weightDumpService.TryDumpSurplusAsync(token, reserveKeySix, waypointCollectsLoot);
+            // Looting starts the dump. A waypoint transition during it must not discard the remaining surplus.
+            WeightDumpResult result = await _weightDumpService.TryDumpSurplusAsync(token, reserveKeySix);
             token.ThrowIfCancellationRequested();
             if (result == WeightDumpResult.Deferred || !waypointCollectsLoot())
                 return null;

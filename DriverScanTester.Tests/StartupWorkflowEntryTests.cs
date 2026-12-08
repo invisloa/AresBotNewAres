@@ -561,11 +561,12 @@ namespace DriverScanTester.Tests
         // ─────────────────────── route entry gates / resumption ───────────────────────
 
         [Theory]
-        [InlineData(BotMode.MoveAndAttackAndLoot, false, true)]
-        [InlineData(BotMode.OnlyMove, false, false)]
-        [InlineData(BotMode.MoveAndAttackAndLoot, true, false)]
-        public async Task TravelUsesExpPotionDumpOnlyForAnActiveCollectingWaypoint(
-            BotMode mode, bool disableLoot, bool expectDump)
+        [InlineData(BotMode.MoveAndAttackAndLoot, false, false, true)]
+        [InlineData(BotMode.MoveAndAttackAndLoot, false, true, true)]
+        [InlineData(BotMode.OnlyMove, false, false, false)]
+        [InlineData(BotMode.MoveAndAttackAndLoot, true, false, false)]
+        public async Task TravelStartsPotionDumpOnACollectingWaypointAndFinishesAfterLootStops(
+            BotMode mode, bool disableLoot, bool stopLootDuringDump, bool expectDump)
         {
             var profile = new BotProfile { MaxWeightRatio = 0.93f, MinHpPotions = 2, MinManaPotions = 2 };
             var memory = new FakeMemory
@@ -589,6 +590,8 @@ namespace DriverScanTester.Tests
                         case "Hp": memory.HpPotions--; break;
                     }
                     memory.Weight -= 15;
+                    if (stopLootDuringDump)
+                        movement.DisableAllLootOverride = true;
                 });
             typeof(BotWorkflowCoordinator).GetField("_weightDumpService", PrivateInstance)!.SetValue(rig.Coordinator, dump);
             using var stop = new CancellationTokenSource();

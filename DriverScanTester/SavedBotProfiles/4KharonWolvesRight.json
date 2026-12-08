@@ -110,8 +110,8 @@
       "RepotPaths": []
     }
   ],
-  "MinHpPotions": 2,
-  "MinManaPotions": 2,
+  "MinHpPotions": 4,
+  "MinManaPotions": 4,
   "MaxWeightRatio": 1,
   "MinMana": 100,
   "HpBuyTarget": 999,
@@ -129,12 +129,23 @@
       "ManaBuyTarget": 55,
       "RedBuyTarget": 1,
       "WhiteBuyTarget": 9
+    },
+    "Archer": {
+      "MinHpPotions": 2,
+      "MinManaPotions": 2,
+      "MaxWeightRatio": 1,
+      "MaxWeightValue": 0,
+      "MinMana": 100,
+      "HpBuyTarget": 999,
+      "ManaBuyTarget": 125,
+      "RedBuyTarget": 6,
+      "WhiteBuyTarget": 6
     }
   },
   "DotOpeningByClass": {
     "Archer": {
       "Enabled": true,
-      "AttackIntervalMs": 3000,
+      "AttackIntervalMs": 500,
       "IsValid": true
     }
   },

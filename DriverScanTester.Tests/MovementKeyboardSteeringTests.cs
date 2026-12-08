@@ -460,7 +460,7 @@ namespace DriverScanTester.Tests
             // so no key-up is synthesized.
             MethodInfo release = typeof(MovementSystem).GetMethod("ReleaseTurnKey", PrivateInstance)
                 ?? throw new InvalidOperationException("MovementSystem.ReleaseTurnKey was not found.");
-            release.Invoke(movement, new object[] { "direct camera steering" });
+            release.Invoke(movement, new object[] { "direct camera steering", false });
 
             Assert.False((bool)fastMouseField.GetValue(movement)!);
             Assert.Equal("None", fastMouseSideField.GetValue(movement)!.ToString());

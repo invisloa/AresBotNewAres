@@ -8,30 +8,20 @@ namespace DriverScanTester.Tests
     /// <summary>
     /// LOOT PRIORITY weight relief: before the weight-triggered town teleport the bot
     /// drinks surplus potions — white/red buff potions first, then mana down to 4, then
-    /// HP down to 4 — and only repots when every stack is at its keep value.
+    /// HP down to 4 — preserving each stack's reserve.
     /// </summary>
     public sealed class LootPriorityWeightDumpTests
     {
-        // ── Gate: every stack must be above its keep value ──
-
         [Theory]
-        // All four stacks above the described limits → dump allowed.
         [InlineData(5, 5, 2, 2, true)]
-        [InlineData(120, 99, 4, 4, true)]
-        // HP must be MORE than 4.
-        [InlineData(4, 50, 3, 3, false)]
-        [InlineData(0, 50, 3, 3, false)]
-        // Mana must be MORE than 4.
-        [InlineData(50, 4, 3, 3, false)]
-        // White must be MORE than 1.
-        [InlineData(50, 50, 1, 3, false)]
-        [InlineData(50, 50, 0, 3, false)]
-        // Red must be MORE than 1.
-        [InlineData(50, 50, 3, 1, false)]
-        [InlineData(50, 50, 3, 0, false)]
-        // Nothing at all (unreadable offsets).
+        [InlineData(5, 4, 1, 1, true)]
+        [InlineData(4, 5, 1, 1, true)]
+        [InlineData(4, 4, 2, 2, true)]
+        [InlineData(4, 4, 1, 2, true)]
+        [InlineData(4, 4, 2, 1, true)]
+        [InlineData(4, 4, 1, 1, false)]
         [InlineData(0, 0, 0, 0, false)]
-        public void DumpOnlyStartsWhenEveryStackIsAboveItsKeepValue(
+        public void DumpCanStartWhenThereIsUsableSurplus(
             int hp, int mana, int white, int red, bool expected)
         {
             var counts = new LootPriorityWeightDumpService.PotionCounts(hp, mana, white, red);
@@ -43,14 +33,14 @@ namespace DriverScanTester.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task Dump_DrinksBuffsFirstThenManaThenHpAndKeepsTheReserves(bool swapBuffKeys)
+        public async Task Dump_DrinksBuffsFirstThenManaThenHpAndRemembersSwappedBindings(bool swapBuffKeys)
         {
             var simulation = new SimulatedPotions
             {
                 HpPotions = 20,
                 ManaPotions = 20,
-                WhitePotions = 3,
-                RedPotions = 3
+                WhitePotions = 2,
+                RedPotions = 2
             };
             var log = new List<string>();
             var service = new RecordingWeightDumpService(simulation, log.Add) { SwapBuffKeys = swapBuffKeys };
@@ -58,7 +48,7 @@ namespace DriverScanTester.Tests
             var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
             Assert.Equal(WeightDumpResult.Consumed, dumped);
-            // Buff potions first (both keys, 3 → 1), then mana 20 → 4, then HP 20 → 4.
+            // Either first buff press immediately brings its stack to the reserve.
             Assert.Equal(1, simulation.WhitePotions);
             Assert.Equal(1, simulation.RedPotions);
             Assert.Equal(4, simulation.ManaPotions);
@@ -72,50 +62,40 @@ namespace DriverScanTester.Tests
             Assert.DoesNotContain(service.Presses.Skip(firstMana).Take(firstHp - firstMana), key => key != "Mana");
             Assert.DoesNotContain(service.Presses.Skip(firstHp), key => key != "Hp");
             Assert.Contains(log, line => line.Contains("[WeightDump] Dump finished"));
+            service.Presses.Clear();
+            simulation.RedPotions = 2;
+            Assert.Equal(WeightDumpResult.Consumed, await service.TryDumpSurplusAsync(CancellationToken.None));
+            Assert.Equal(swapBuffKeys ? "White" : "Red", Assert.Single(service.Presses));
+            Assert.Equal(1, simulation.RedPotions);
+            Assert.Equal(1, simulation.WhitePotions);
         }
 
-        [Fact]
-        public async Task DumpStopsWhenTheActiveWaypointStopsCollecting()
+        [Theory]
+        [InlineData(34, 16, 1, 2, "Red")]
+        [InlineData(34, 4, 2, 1, "White")]
+        [InlineData(4, 16, 1, 2, "Red")]
+        [InlineData(4, 4, 1, 2, "Red")]
+        public async Task Dump_BringsEachStackToItsReserveEvenWhenOtherStacksStartAtTheirs(
+            int hp, int mana, int white, int red, string buffKey)
         {
             var simulation = new SimulatedPotions
             {
-                HpPotions = 20,
-                ManaPotions = 20,
-                WhitePotions = 3,
-                RedPotions = 3
+                HpPotions = hp,
+                ManaPotions = mana,
+                WhitePotions = white,
+                RedPotions = red
             };
             var service = new RecordingWeightDumpService(simulation, _ => { });
 
-            await service.TryDumpSurplusAsync(CancellationToken.None,
-                waypointStillCollecting: () => service.Presses.Count == 0);
-
-            Assert.Single(service.Presses);
-            Assert.Equal(20, simulation.HpPotions);
-            Assert.Equal(20, simulation.ManaPotions);
-        }
-
-        [Fact]
-        public async Task Dump_IsSkippedWhenAnyStackIsAlreadyAtItsKeepValue()
-        {
-            var simulation = new SimulatedPotions
-            {
-                HpPotions = 50,
-                ManaPotions = 50,
-                WhitePotions = 1, // white at the keep value gates the whole dump
-                RedPotions = 3
-            };
-            var log = new List<string>();
-            var service = new RecordingWeightDumpService(simulation, log.Add);
-
             var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
-            Assert.Equal(WeightDumpResult.NoPotionConsumed, dumped);
-            Assert.Empty(service.Presses);
-            Assert.Equal(50, simulation.HpPotions);
-            Assert.Equal(50, simulation.ManaPotions);
+            Assert.Equal(WeightDumpResult.Consumed, dumped);
+            Assert.Equal(4, simulation.HpPotions);
+            Assert.Equal(4, simulation.ManaPotions);
             Assert.Equal(1, simulation.WhitePotions);
-            Assert.Equal(3, simulation.RedPotions);
-            Assert.Contains(log, line => line.Contains("no surplus to drink"));
+            Assert.Equal(1, simulation.RedPotions);
+            Assert.Equal(new[] { buffKey }.Concat(Enumerable.Repeat("Mana", mana - 4))
+                .Concat(Enumerable.Repeat("Hp", hp - 4)), service.Presses);
         }
 
         [Fact]
@@ -175,9 +155,7 @@ namespace DriverScanTester.Tests
                 RedPotions = 3
             };
             var log = new List<string>();
-            // The white key consumes nothing (e.g. buff already active on that key), so only
-            // red is drained. The buff round stops as soon as red reaches its keep value and
-            // never presses the buff keys again, so no buff stack can drop below 1.
+            // The white key consumes nothing (e.g. buff already active on that key).
             var service = new RecordingWeightDumpService(simulation, log.Add) { WhiteKeyConsumes = false };
 
             await service.TryDumpSurplusAsync(CancellationToken.None);

@@ -137,6 +137,7 @@ namespace DriverScanTester.Tests
             public int ForwardKeyDowns { get; private set; }
             public int SkillThreeDowns { get; private set; }
             public List<string> InputOrder { get; } = new();
+            public List<(bool Left, bool Up)> TurnKeyEvents { get; } = new();
 
             protected override void SendTargetCycleKey()
             {
@@ -153,7 +154,8 @@ namespace DriverScanTester.Tests
             }
 
             protected override void SendSyntheticBackwardKeyEvent(bool keyUp) { }
-            protected override void SendTurnKeyEvent(bool leftA, bool keyUp) { }
+            protected override void SendTurnKeyEvent(bool leftA, bool keyUp)
+                => TurnKeyEvents.Add((leftA, keyUp));
             protected override void SendSkillThreeKeyEvent(bool keyUp)
             {
                 if (!keyUp)
@@ -2001,6 +2003,56 @@ namespace DriverScanTester.Tests
             Assert.Equal("None", typeof(MovementSystem)
                 .GetField("_combatRetargetCameraStage", PrivateInstance)!.GetValue(scenario.Movement)!.ToString());
             Assert.Equal(0, scenario.Movement.TargetCyclePresses);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RetargetReleasesFastLeftTurnBeforeTheFirstCameraWait(bool turnAfterSearchStarts)
+        {
+            using var scenario = CreateRetargetScenario();
+            if (turnAfterSearchStarts)
+                scenario.Movement.StartCombatRetargetSearch();
+
+            const float targetBearing = 330f;
+            InvokePrivate(scenario.Movement, "ApplyKeyboardSteeringBearing", targetBearing, true);
+            Assert.Equal((true, false), Assert.Single(scenario.Movement.TurnKeyEvents));
+
+            var turnState = typeof(MovementSystem).GetNestedType("TurnKeyState", BindingFlags.NonPublic)!;
+            SetPrivateField(scenario.Movement, "_keyboardFastTurnMouseActive", true);
+            SetPrivateField(scenario.Movement, "_keyboardFastTurnMouseDirection", Enum.Parse(turnState, "LeftA"));
+            SetPrivateField(scenario.Movement, "_keyboardFrozenBearingDeg", targetBearing);
+            scenario.Memory.AfterCameraWrite = () =>
+            {
+                Assert.Equal(new[] { (true, false), (true, true) }, scenario.Movement.TurnKeyEvents);
+                Assert.False((bool)typeof(MovementSystem)
+                    .GetField("_keyboardFastTurnMouseActive", PrivateInstance)!.GetValue(scenario.Movement)!);
+            };
+
+            if (!turnAfterSearchStarts)
+                scenario.Movement.StartCombatRetargetSearch();
+
+            Assert.True(await InvokePrivateBoolAsync(scenario.Movement,
+                "HandleCombatRetargetCameraStageAsync", BotMode.MoveAndAttackAndLoot, (short)17020, CancellationToken.None));
+
+            Assert.Equal(1, scenario.Movement.TargetCyclePresses);
+            Assert.Equal(1, scenario.Movement.ForwardKeyDowns);
+            Assert.Equal(targetBearing, (float)typeof(MovementSystem)
+                .GetField("_keyboardFrozenBearingDeg", PrivateInstance)!.GetValue(scenario.Movement)!);
+        }
+
+        [Fact]
+        public void RegularTabReleasesTheHeldRightTurnBeforeSendingTab()
+        {
+            using var scenario = CreateRetargetScenario();
+            InvokePrivate(scenario.Movement, "ApplyKeyboardSteeringBearing", 12.5f, true);
+            Assert.Equal((false, false), Assert.Single(scenario.Movement.TurnKeyEvents));
+            scenario.Movement.OnTargetCycle = () =>
+                Assert.Equal(new[] { (false, false), (false, true) }, scenario.Movement.TurnKeyEvents);
+
+            var cycle = typeof(MovementSystem).GetMethod("TryPressTargetCycleKey", PrivateInstance, Type.EmptyTypes)!;
+            Assert.True((bool)cycle.Invoke(scenario.Movement, null)!);
+            Assert.Equal(1, scenario.Movement.TargetCyclePresses);
         }
 
         [Fact]
