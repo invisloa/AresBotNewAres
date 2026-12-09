@@ -1754,6 +1754,12 @@ namespace DriverScanTester.Services
             return (hpRead ? hp : null, manaRead ? mana : null);
         }
 
+        internal short? ReadHpForPlayer(ulong expectedPlayerBase)
+            => expectedPlayerBase != 0 && TryGetPlayerAddress(out ulong playerBase) &&
+               playerBase == expectedPlayerBase && TryReadShort(playerBase + HpOffset, out short hp)
+                ? hp
+                : null;
+
         /// <summary>
         /// Attempts to read the player's current mana. Returns false when the pointer
         /// chain is broken OR the memory read itself fails — so callers can tell a real

@@ -2097,6 +2097,7 @@ namespace DriverScanTester.Services
         private bool IsManaRegenCastControlOwnedByRecovery()
             => IsRecoveryInputOwnershipActive ||
                _combatGateReturnActive ||
+               ExpContextReturnActive ||
                IsReportAndGoBackRequested;
 
         /// <summary>
@@ -4849,7 +4850,8 @@ namespace DriverScanTester.Services
             // Each game map has its own navigation file. If the player changed maps,
             // save the current map's data and load the new map's data.
             int currentMapId = _memoryService.GetMapNumber();
-            bool mapChanged = currentMapId != _currentMapId && (currentMapId > 0 || !_dotOpeningController.HasEncounter);
+            bool mapChanged = currentMapId != _currentMapId &&
+                (currentMapId > 0 || (!ExpHuntLoopMode && !_dotOpeningController.HasEncounter));
             if (mapChanged)
             {
                 _connectionWatchdog.Reset();
@@ -4927,7 +4929,7 @@ namespace DriverScanTester.Services
             if (!dotSweepActive && !mapChanged && await TryCastAutoBuffsAsync(token))
                 return;
 
-            var (currX, currY, success) = _memoryService.GetPlayerPosition();
+            var (currX, currY, success) = ReadMovementPosition();
             TimeSpan? connectionTime = PauseController is { } pauseController
                 ? pauseController.GetActiveElapsedTime()
                 : TimeSpan.FromMilliseconds(Environment.TickCount64);
@@ -4957,7 +4959,10 @@ namespace DriverScanTester.Services
             }
             _positionReadFailureSince = null;
 
-            // If movement/recovery input has been active but the server-side position
+            if (ExpHuntLoopMode && UpdateExpContextReturn(activeTime))
+                return;
+
+            // If movement/recovery input has been active but the client's position
             // has not changed for a sustained period, the client may be disconnected.
             // Stop before running another combat, loot, or recovery action.
             bool movementExpected = !dotSweepActive &&
@@ -4997,13 +5002,15 @@ namespace DriverScanTester.Services
             // Apply the optional per-waypoint start camera before any combat/movement
             // path in this tick can press W. Route resync above may have selected a
             // different first waypoint, so this runs after it.
-            if (_waypoints.Count > 0)
+            if (_waypoints.Count > 0 && !ExpContextReturnActive)
             {
                 await EnsureWaypointStartCameraAngleAsync(_waypoints.Peek(), token);
             }
 
             byte currentAction = _memoryService.GetCurrentAction();
-            int targetId = _memoryService.GetSelectedTargetId();
+            bool targetRead = _memoryService.TryGetSelectedTargetId(out int targetId);
+            if (!targetRead)
+                targetId = 0;
 
             // Raw "some entity is selected" indicator: kept for the existing combat/loot
             // timing logic. It is NOT proof of a monster (a real player was selected with
@@ -5049,6 +5056,8 @@ namespace DriverScanTester.Services
             // CombatGate release helper, whose click reserves a route-return handoff.
             RefreshLootBarrier();
             ResumeOrphanedPostKillLootObligation(targetId, confirmedMonsterTarget);
+            if (ObserveExpContextSearch(targetRead, targetId))
+                return;
             if (_postKillTargetReleaseId > 0)
             {
                 ProcessPostKillTargetRelease(token);
@@ -5111,7 +5120,7 @@ namespace DriverScanTester.Services
                 bool isAttackMode = currentMode is BotMode.MoveAndAttack or BotMode.MoveAndAttackAndLoot;
                 bool targetAlreadySuppressed = IsCombatGateTargetSuppressionActive &&
                                                targetId == _combatGateSuppressedTargetId;
-                if (isAttackMode && manhattanDistanceToTarget > currentWaypoint.AttackDisengageDistance &&
+                if (!ExpContextReturnActive && isAttackMode && manhattanDistanceToTarget > currentWaypoint.AttackDisengageDistance &&
                     !IsMobGroupingSequenceActive)
                 {
                     if (!_attackSuppressedForCurrentWaypoint)
@@ -5316,6 +5325,7 @@ namespace DriverScanTester.Services
                     return;
             }
 
+            int manaSpendCount = _combatHandler.VerifiedAttackManaSpendCount;
             var combatAction = _combatHandler.EvaluateCombatAction(
                 _memoryService,
                 currentMode,
@@ -5325,6 +5335,13 @@ namespace DriverScanTester.Services
                 () => ValidateCurrentTarget());
             if (_combatHandler.ManaConsumedOnCurrentTarget)
                 _combatManaStallRecovery.Reset();
+            if (targetValidation.AttackAllowed && _isSkillThreeHeld && _attackRetryTargetId == targetId &&
+                manaSpendCount != _combatHandler.VerifiedAttackManaSpendCount)
+                RecordExpContextCombat(targetId);
+            // CombatHandler also reports a lost selection or a long idle as TabAfterKill.
+            // During a return that never established an attack, this cannot prove a kill.
+            if (combatAction == CombatAction.TabAfterKill && SkipStalledExpContextTarget(targetId))
+                return;
             if (confirmedMonsterTarget && TryContinueCotRouteAfterStalledAttack(combatAction, targetId, currX, currY))
             {
                 currentMode = BotMode.OnlyMove;
@@ -5407,7 +5424,8 @@ namespace DriverScanTester.Services
                 _log($"[RouteResync] pending set: reason={combatAction}");
             }
 
-            if (combatAction != CombatAction.TabAfterKill &&
+            if (!ExpContextReturnActive &&
+                combatAction != CombatAction.TabAfterKill &&
                 combatAction != CombatAction.Unstuck && combatAction != CombatAction.RepositionAndRetry &&
                 combatAction != CombatAction.TargetRejected &&
                 TryObserveOrStartMobGrouping(
@@ -5517,6 +5535,8 @@ namespace DriverScanTester.Services
                         _combatHandler.SuspendForExternalMovement();
                         return;
                     }
+                    if (ExpHuntLoopMode && targetRead && targetId <= 0 && _isMovingForward)
+                        _expCombatContext.RecordTabAttempt();
                     ArmManaRegenCastOpportunity("TAB target cycle");
                     await Task.Delay(BotConstants.Delays.PreTabWaitMs, token);
                     return;
@@ -5710,6 +5730,9 @@ namespace DriverScanTester.Services
                 _lootWaitDeadline = DateTime.MinValue;
             }
 
+            if (TickExpContextReturn(currX, currY))
+                return;
+
             // ── Mana regen — automatic Sorcerer mana restoration (key 6) ──
             // Reached only after the existing enemy detection completed without acquiring a
             // monster, no retarget scan is pending, loot/grouping/recovery do not own the input
@@ -5758,6 +5781,7 @@ namespace DriverScanTester.Services
                 if (resyncResult != RouteResyncResult.TemporarySkip)
                 {
                     _routeResyncPendingAfterCombat = false;
+                    _expContextRouteResyncPending = false;
                     _log($"[RouteResync] result={resyncResult} pendingCleared=True");
                 }
                 else
@@ -6238,6 +6262,7 @@ namespace DriverScanTester.Services
             }
 
             _log($"[OnArrival] Waypoint ({target.X:F1},{target.Y:F1}) — running operation '{opName}'.");
+            ResetExpCombatContext();
             StopMoving();
             ReleaseCombatKeys();
             ClearCombatRetargetSearch();
@@ -8321,6 +8346,7 @@ namespace DriverScanTester.Services
         /// </summary>
         private void ResetStuckAndUnstuckState(string reason, bool preserveDotEncounter = false)
         {
+            ResetExpCombatContext();
             while (_cotApproachPointsRemaining > 0 && _waypoints.Count > 0)
             {
                 _waypoints.Dequeue();
@@ -9367,6 +9393,12 @@ namespace DriverScanTester.Services
 
         private async Task RunCombatRecoveryAsync(CombatAction action, float currX, float currY, CancellationToken token)
         {
+            if (ExpContextReturnActive)
+            {
+                SkipStalledExpContextTarget(_memoryService.GetSelectedTargetId());
+                return;
+            }
+
             if (action == CombatAction.Unstuck)
             {
                 BlockDotOpeningForRecovery("combat unstuck recovery");
@@ -9382,6 +9414,8 @@ namespace DriverScanTester.Services
         {
             if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0 || _memoryService.GetIsInCity())
                 return false;
+            if (SkipStalledExpContextTarget(targetId))
+                return true;
 
             bool stalledOnTwoTargets = _combatManaStallRecovery.RecordStalledAttack(targetId);
             _log($"[CombatRecovery] No mana drop on target {targetId}. " +
@@ -10225,7 +10259,11 @@ namespace DriverScanTester.Services
 
                 if (!_memoryService.TryGetMana(out short mana))
                     return;
-                _combatHandler.ObserveMana(mana);
+                byte retryAction = _memoryService.GetCurrentAction();
+                int manaSpendCount = _combatHandler.VerifiedAttackManaSpendCount;
+                _combatHandler.ObserveMana(mana, retryAction);
+                if (validation.AttackAllowed && manaSpendCount != _combatHandler.VerifiedAttackManaSpendCount)
+                    RecordExpContextCombat(targetId);
                 if (_combatHandler.AttackManaObserved)
                 {
                     _combatManaStallRecovery.Reset();
@@ -10247,7 +10285,6 @@ namespace DriverScanTester.Services
                 // would release and re-press skill 3 in the middle of a legitimate swing
                 // (the slow first-swing tail in production logs). Let the attack finish; the
                 // combat stall watchdog owns the no-mana reaction instead.
-                byte retryAction = _memoryService.GetCurrentAction();
                 bool retryActionIsIdle = retryAction == 0 ||
                                          retryAction == 100 ||
                                          StuckDetector.IsActionIdleOrStuck(retryAction);
@@ -11305,9 +11342,9 @@ namespace DriverScanTester.Services
             bool useWrapSegment = LoopPath && IsClosedLoop();
             bool openLoopBackward = LoopPath && !useWrapSegment && !_loopForward;
             int currentTargetIdx = GetCurrentWaypointIndex(openLoopBackward);
-            // The approach to the current return target can still be used for projection.
-            // Its higher-index endpoint has already been passed and cannot be a target.
-            int lastCandidateIndex = openLoopBackward && currentTargetIdx >= 0
+            // On a normal backward leg, points already passed are excluded. After
+            // retracing the player trail they can be physically ahead of the player again.
+            int lastCandidateIndex = openLoopBackward && currentTargetIdx >= 0 && !_expContextRouteResyncPending
                 ? currentTargetIdx
                 : _initialPath.Count - 1;
 
@@ -11467,6 +11504,9 @@ namespace DriverScanTester.Services
                 _log("[RouteResync] skipped terminal: no-positional-waypoint");
                 return RouteResyncResult.TerminalSkip;
             }
+
+            if (_expContextRouteResyncPending)
+                nextWpIndex = ConstrainExpContextResumeIndex(_initialPath, currentTargetIdx, nextWpIndex, openLoopBackward);
 
             if (cotRoute && bestSegmentStart >= 0)
             {

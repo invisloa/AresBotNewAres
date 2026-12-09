@@ -275,6 +275,8 @@ namespace DriverScanTester.ViewModels
 
         private const int PAGE_SIZE = 0x1000;
         private const string DEVICE_PATH = @"\\.\SexyDriver";
+        private static readonly TimeSpan DriverServiceStartTimeout = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan DriverServiceStopTimeout = TimeSpan.FromSeconds(5);
 
         // 1 MiB bitmap => up to 8 Mi elements per call (elem = byte/short/clong/long64).
         private const int MAX_BITMAP_BYTES = 1 << 20; // must mirror driver
@@ -1415,16 +1417,15 @@ namespace DriverScanTester.ViewModels
             _driverSupportsCLong = true;
             _loggedClongFallback = false;
 
-            _hDevice = OpenDriverDevice();
+            SafeFileHandle? device = OpenDriverDeviceWithAutoStart(out string? driverError);
 
-            if (_hDevice.IsInvalid)
+            if (device == null)
             {
-                int err = Marshal.GetLastWin32Error();
-                _hDevice.Dispose();
-                _hDevice = null;
-                LogAttachFailure(DescribeDriverOpenError(err));
+                LogAttachFailure(driverError ?? "SexyDriver is unavailable.");
                 return GameAttachmentOutcome.DriverUnavailable;
             }
+
+            _hDevice = device;
 
             _hProcess = PsApi.OpenProcess(PsApi.PROCESS_QUERY_INFORMATION | PsApi.PROCESS_VM_READ, false, pid);
             if (_hProcess == nint.Zero)
@@ -1495,10 +1496,134 @@ namespace DriverScanTester.ViewModels
             Native.FILE_ATTRIBUTE_NORMAL,
             nint.Zero);
 
-        private static string? GetDriverOpenError()
+        private string? GetDriverOpenError()
         {
-            using SafeFileHandle device = OpenDriverDevice();
-            return device.IsInvalid ? DescribeDriverOpenError(Marshal.GetLastWin32Error()) : null;
+            SafeFileHandle? device = OpenDriverDeviceWithAutoStart(out string? error);
+            device?.Dispose();
+            return error;
+        }
+
+        /// <summary>
+        /// Opens the driver device. When the SexyDriver service is stopped, start it and
+        /// retry; when it is running but the device cannot be opened, restart it. The old
+        /// game client is closed only when a stuck driver cannot unload without it.
+        /// </summary>
+        private SafeFileHandle? OpenDriverDeviceWithAutoStart(out string? error)
+        {
+            SafeFileHandle device = OpenDriverDevice();
+            if (!device.IsInvalid)
+            {
+                error = null;
+                return device;
+            }
+
+            int openError = Marshal.GetLastWin32Error();
+            device.Dispose();
+            AppendLog($"[Driver] {DescribeDriverOpenError(openError)} Starting {SexyDriverServiceControl.ServiceName} automatically.");
+
+            if (!SexyDriverServiceControl.TryStart(DriverServiceStartTimeout, out string? startError))
+            {
+                AppendLog($"[Driver] Automatic driver start failed. {startError}");
+
+                device = OpenDriverDevice();
+                if (!device.IsInvalid)
+                {
+                    error = null;
+                    return device;
+                }
+
+                openError = Marshal.GetLastWin32Error();
+                device.Dispose();
+                error = DescribeDriverOpenError(openError);
+                return null;
+            }
+
+            device = OpenDriverDevice();
+            if (!device.IsInvalid)
+            {
+                AppendLog("[Driver] SexyDriver is running; device opened.");
+                error = null;
+                return device;
+            }
+
+            openError = Marshal.GetLastWin32Error();
+            device.Dispose();
+            AppendLog($"[Driver] SexyDriver is running but the device is still unavailable " +
+                      $"({DescribeDriverOpenError(openError)}). Restarting the driver.");
+
+            if (!RestartDriverForAttach())
+            {
+                error = DescribeDriverOpenError(openError);
+                return null;
+            }
+
+            device = OpenDriverDevice();
+            if (!device.IsInvalid)
+            {
+                AppendLog("[Driver] SexyDriver restarted; device opened.");
+                error = null;
+                return device;
+            }
+
+            openError = Marshal.GetLastWin32Error();
+            device.Dispose();
+            error = DescribeDriverOpenError(openError);
+            return null;
+        }
+
+        private bool RestartDriverForAttach()
+        {
+            SexyDriverServiceControl.DriverStopOutcome stop =
+                SexyDriverServiceControl.TryStop(DriverServiceStopTimeout, out string? stopError);
+
+            if (stop == SexyDriverServiceControl.DriverStopOutcome.StopTimedOut)
+            {
+                AppendLog($"[Driver] SexyDriver did not stop. Closing the running game client " +
+                          $"to release the device. {stopError}");
+                StopGameClientsForDriverRestart();
+                stop = SexyDriverServiceControl.TryStop(DriverServiceStopTimeout, out stopError);
+            }
+
+            if (stop != SexyDriverServiceControl.DriverStopOutcome.Stopped)
+            {
+                AppendLog($"[Driver] Could not stop SexyDriver. {stopError}");
+                return false;
+            }
+
+            if (!SexyDriverServiceControl.TryStart(DriverServiceStartTimeout, out string? restartError))
+            {
+                AppendLog($"[Driver] Could not restart SexyDriver. {restartError}");
+                return false;
+            }
+
+            return true;
+        }
+
+        private void StopGameClientsForDriverRestart()
+        {
+            if (!AresProcessDetector.Instance.TryCapture(out var clients, out string reason))
+            {
+                AppendLog($"[Driver] Could not enumerate running Ares clients. {reason}");
+                return;
+            }
+
+            bool stoppedAny = false;
+            foreach (AresProcessIdentity client in clients
+                         .Where(candidate => candidate.SessionId == AresProcessDetector.CurrentSessionId))
+            {
+                if (AresProcessDetector.TryTerminate(client, out string killError))
+                {
+                    stoppedAny = true;
+                    AppendLog($"[Driver] Closed Ares PID={client.Id} so SexyDriver could unload.");
+                }
+                else
+                {
+                    AppendLog($"[Driver] Could not close Ares PID={client.Id}. {killError}");
+                }
+            }
+
+            if (!stoppedAny)
+                AppendLog("[Driver] No running Ares client had to be closed.");
         }
 
         private static string DescribeDriverOpenError(int error) =>
@@ -4273,7 +4398,7 @@ namespace DriverScanTester.ViewModels
                 return;
 
             const string title = "SexyDriver unavailable";
-            const string message = "The tester could not open the SexyDriver device.\n\n" +
+            const string message = "The tester could not start or open the SexyDriver device automatically.\n\n" +
                 "Automatic game startup or recovery has stopped. See the bot log for details.";
 
             Window? owner = application.Windows.OfType<Window>().FirstOrDefault(window => window.IsActive)
