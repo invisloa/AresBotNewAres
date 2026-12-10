@@ -15,10 +15,8 @@ namespace DriverScanTester.Models
     /// <see cref="Services.PositionSyncService"/> can validate the position against the
     /// destination instead of against "something changed".
     ///
-    /// The acceptance radius is intentionally a fixed synchronization constant (see
-    /// <see cref="BotConstants.Delays.PositionSyncDestinationValidationRadiusTiles"/>)
-    /// and NOT the user's configurable start-protection tolerance: the tolerance must
-    /// never be the sole proof of coordinate freshness.
+    /// The acceptance radius describes the expected destination area. Transition
+    /// synchronization also checks for stale coordinates from the previous location.
     /// </summary>
     public sealed class DestinationValidationContext
     {

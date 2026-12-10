@@ -3488,12 +3488,13 @@ namespace DriverScanTester.Services
             if (!route.StartCheckEnabled)
                 return true;
 
-            var destination = DestinationValidationContext.ForStartPosition(
+            int tolerance = Math.Max(0, route.StartPositionTolerance);
+            var destination = DestinationValidationContext.ForPosition(
                 route.ProtectionMapNumber,
                 route.StartPositionX,
                 route.StartPositionY,
+                Math.Max(BotConstants.Delays.PositionSyncDestinationValidationRadiusTiles, tolerance),
                 $"{stageName} route '{route.PathFile}' start");
-            int tolerance = Math.Max(0, route.StartPositionTolerance);
             _log($"[StartProtection] Checking {destination.Describe()} Tolerance={tolerance}.");
 
             PositionSyncResult sync = await _positionSync.EnsurePositionReadyAsync(

@@ -60,10 +60,10 @@ namespace DriverScanTester.Tests
         };
 
         private static async Task<bool> RunStartProtectionAsync(
-            BotWorkflowCoordinator coordinator, CancellationToken token = default)
+            BotWorkflowCoordinator coordinator, CancellationToken token = default, BotRouteStep? route = null)
         {
             var task = (Task<bool>?)RunRouteStartProtectionMethod.Invoke(
-                coordinator, new object[] { CotRoute(), "Path step", token });
+                coordinator, new object[] { route ?? CotRoute(), "Path step", token });
             Assert.NotNull(task);
             return await task!;
         }
@@ -1401,10 +1401,12 @@ namespace DriverScanTester.Tests
             Assert.Contains(log, line => line.Contains("Start check postponed"));
         }
 
-        [Fact]
-        public async Task StartProtectionPassesWhenSynchronizedPositionMatchesRouteStart()
+        [Theory]
+        [InlineData(145, 5)]
+        [InlineData(152, 20)]
+        public async Task StartProtectionPassesWhenSynchronizedPositionMatchesRouteStart(short y, int tolerance)
         {
-            var memory = new SyncMemory { Map = 36, X = 128, Y = 145 };
+            var memory = new SyncMemory { Map = 36, X = 128, Y = y };
             int nudges = 0;
             var service = CreateService(memory, FastOptions(), _ =>
             {
@@ -1413,7 +1415,9 @@ namespace DriverScanTester.Tests
             }, out List<string> log);
 
             var coordinator = CreateCoordinator(memory, service, log);
-            bool passed = await RunStartProtectionAsync(coordinator);
+            var route = CotRoute();
+            route.StartPositionTolerance = tolerance;
+            bool passed = await RunStartProtectionAsync(coordinator, route: route);
 
             Assert.True(passed);
             Assert.Equal(0, nudges);

@@ -140,7 +140,7 @@
           "StartPositionX": 128,
           "StartPositionY": 145,
           "ProtectionMapNumber": 36,
-          "StartPositionTolerance": 5
+          "StartPositionTolerance": 20
         }
       ],
       "CompletionMode": 0,
