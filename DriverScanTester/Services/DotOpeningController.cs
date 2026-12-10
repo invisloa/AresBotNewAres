@@ -53,6 +53,7 @@ namespace DriverScanTester.Services
             _holdStartedAt = null;
             _lastMana = null;
             CastConfirmed = false;
+            HasManaComparison = false;
             if (targetId > 0)
                 log($"[DoT] Selected target: 0x{targetId:X8}.");
         }
@@ -64,17 +65,30 @@ namespace DriverScanTester.Services
             _holdStartedAt = CastConfirmed ? now : null;
         }
 
-        public void ObserveMana(DateTime now, short? sampledMana, bool canConfirmCast)
+        public void ObserveMana(DateTime now, short? sampledMana, byte action, bool canConfirmCast)
         {
-            if (CastConfirmed || sampledMana is not short mana)
+            if (CastConfirmed)
                 return;
 
-            HasManaComparison |= _lastMana.HasValue;
-            if (canConfirmCast && _lastMana is short previous && mana < previous)
+            if (sampledMana is not short mana)
             {
-                CastConfirmed = true;
-                _holdStartedAt = now;
-                log($"[DoT] Target 0x{ActiveTargetId:X8} consumed mana. Holding skill 4 for {_remaining.TotalMilliseconds:F0} ms.");
+                _lastMana = null;
+                return;
+            }
+
+            HasManaComparison |= _lastMana.HasValue;
+            if (_lastMana is short previous && mana < previous)
+            {
+                if (canConfirmCast)
+                {
+                    CastConfirmed = true;
+                    _holdStartedAt = now;
+                    log($"[DoT] Target 0x{ActiveTargetId:X8} confirmed at action {action}, mana {previous} -> {mana}. Holding skill 4 for {_remaining.TotalMilliseconds:F0} ms.");
+                }
+                else
+                {
+                    log($"[DoT] Target 0x{ActiveTargetId:X8} ignored mana drop {previous} -> {mana} at action {action} while waiting for a fresh attack.");
+                }
             }
 
             _lastMana = mana;

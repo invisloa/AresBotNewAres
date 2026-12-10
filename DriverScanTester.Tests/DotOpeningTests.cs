@@ -240,7 +240,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, rig.TabCount);
             client.Mana += 5;
             await rig.Tick(100);
-            client.Mana--;
+            client.CastDot();
             await rig.Tick(900); // mana at the existing startup deadline still confirms the cast
             await rig.Tick(1700);
             Assert.Equal(0, rig.DottedCount);
@@ -259,7 +259,7 @@ namespace DriverScanTester.Tests
             await rig.FinishDoT(MonsterA);
             await rig.SettleTab();
             await rig.Tick();
-            client.Mana--;
+            client.CastDot();
             await rig.Tick(100);
             client.Target = -1;
             await rig.Tick(100);
@@ -279,7 +279,7 @@ namespace DriverScanTester.Tests
             var client = new FakeClient();
             var rig = new DotOpeningRig(client);
             await rig.Tick();
-            client.Mana--;
+            client.CastDot();
             await rig.Tick(100);
             await rig.Tick(300);
             client.Target = MonsterB;
@@ -288,7 +288,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
             await rig.Tick(500);
             Assert.Equal(0, rig.DottedCount);
-            client.Mana--;
+            client.CastDot();
             await rig.Tick(100);
             await rig.Tick(500);
             Assert.True(rig.DotOpeningController.IsDotted(MonsterB));
@@ -301,7 +301,7 @@ namespace DriverScanTester.Tests
             var client = new FakeClient();
             var rig = new DotOpeningRig(client);
             await rig.Tick();
-            client.Mana--;
+            client.CastDot();
             await rig.Tick(100);
             rig.OnSkillFourRelease = () => client.Target = MonsterB;
             await rig.Tick(500);
@@ -364,7 +364,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(new[] { MonsterA, MonsterB, newMob }, rig.SkillFourTargets);
             Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
             Assert.Equal(3, rig.TabCount);
-            client.Mana--;
+            client.CastDot();
             await rig.Tick(100);
             await rig.Tick(499);
             Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
@@ -505,8 +505,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(1, rig.TabCount);
             Assert.Equal(1, rig.DottedCount);
 
-            client.Action = BotConstants.ActionValues.Attacking;
-            client.Mana--;
+            client.CastDot();
             await rig.Tick(100);
             client.Y++;
             await rig.Tick(499);
@@ -522,6 +521,47 @@ namespace DriverScanTester.Tests
             Assert.Equal(2, rig.DottedCount);
             Assert.Equal(0, rig.MovementDowns);
             Assert.DoesNotContain(rig.Logs, line => line.Contains("Skipping target"));
+        }
+
+        [Fact]
+        public async Task TabbingDuringThePreviousCastDoesNotRegisterTheNextMobFromItsManaDrop()
+        {
+            var client = new FakeClient();
+            client.TabResults.EnqueueAll([MonsterB, MonsterA]);
+            using var rig = new DotOpeningRig(client);
+            rig.OnSkillFourRelease = () => client.Action = 137;
+            await rig.FinishDoT(MonsterA);
+            rig.OnSkillFourRelease = null;
+            await rig.SettleTab();
+            Assert.Equal(new[] { MonsterA }, rig.SkillFourTargets);
+
+            client.Mana--; // The previous target's animation and mana spend carry across Tab.
+            await rig.Tick(140);
+            Assert.Equal(new[] { MonsterA }, rig.SkillFourTargets);
+            client.Action = 125;
+            await rig.Tick(100);
+            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
+            client.Action = 127;
+            client.Mana--;
+            await rig.Tick(510);
+
+            Assert.False(rig.DotOpeningController.CastConfirmed);
+            Assert.Equal(1, rig.DottedCount);
+            Assert.Equal(1, rig.SkillFourReleases);
+            Assert.Equal(1, rig.TabCount);
+
+            client.Action = 137;
+            await rig.Tick(100);
+            Assert.False(rig.DotOpeningController.CastConfirmed);
+            client.CastDot(137);
+            await rig.Tick(100);
+            await rig.Tick(499);
+            Assert.Equal(1, rig.TabCount);
+            await rig.Tick(1);
+            await rig.SettleTab();
+
+            Assert.True(rig.DotOpeningController.IsDotted(MonsterB));
+            Assert.Equal(new[] { MonsterA }, rig.SkillThreeTargets);
         }
 
         [Fact]
@@ -576,7 +616,7 @@ namespace DriverScanTester.Tests
             await rig.Tick(1000);
             Assert.True(rig.IsSweeping);
             Assert.Equal(originalWDowns, rig.MovementDowns);
-            client.Mana--;
+            client.CastDot();
             await rig.Tick(100);
             await rig.Tick(500);
             Assert.Equal(ExpectedDotCameraDistance, client.Distance);
@@ -594,7 +634,7 @@ namespace DriverScanTester.Tests
         public async Task StalledDotRetargetsOnlyAfterVerifiedReposition(BotMode mode, byte action, int timeoutMs,
             bool canReposition)
         {
-            var client = new FakeClient { Action = action };
+            var client = new FakeClient();
             using var rig = new DotOpeningRig(client, mode: mode, sharedCamera: true);
             using var loot = new LootSystem(client.CreateMemory(), rig.Logs.Add, rig.Camera);
             long requestId = 0;
@@ -620,6 +660,7 @@ namespace DriverScanTester.Tests
             };
 
             await rig.Tick();
+            client.Action = action;
             await rig.Tick(timeoutMs - 1);
             Assert.Equal(0, rig.MovementDowns);
             Assert.Equal(0, rig.TabCount);
@@ -967,7 +1008,7 @@ namespace DriverScanTester.Tests
                 if (!SkillFourTargets.Contains(target))
                     await Tick();
                 Assert.True(SkillFourTargets.LastOrDefault() == target, string.Join(Environment.NewLine, Logs));
-                _client.Mana--;
+                _client.CastDot();
                 await Tick(100);
                 await Tick(500);
             }
@@ -1038,6 +1079,8 @@ namespace DriverScanTester.Tests
                 if (keyUp)
                 {
                     SkillFourReleases++;
+                    if (_client.Action == BotConstants.ActionValues.Attacking)
+                        _client.Action = BotConstants.ActionValues.IdleOrStuck1;
                     OnSkillFourRelease?.Invoke();
                 }
                 else SkillFourTargets.Add(_client.Target!.Value);
@@ -1067,10 +1110,16 @@ namespace DriverScanTester.Tests
             public short X = 5000;
             public short Y = 5000;
             public int Map = 5;
-            public byte Action = BotConstants.ActionValues.Attacking;
+            public byte Action = BotConstants.ActionValues.IdleOrStuck1;
             public short Distance = 17800;
             public short Vertical = BotConstants.Camera.MovementVerticalLock;
             public readonly TabQueue TabResults = new();
+
+            public void CastDot(byte action = BotConstants.ActionValues.Attacking)
+            {
+                Action = action;
+                Mana--;
+            }
 
             public GameMemoryService CreateMemory() => new(ProcessId, Read, Write, 0, 8, _ => { });
 

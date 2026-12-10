@@ -33,6 +33,7 @@ namespace DriverScanTester.Services
         private DateTime? _dotPositionSettlingSince;
         private bool _dotWasRunning;
         private bool _dotTargetHadAnimation;
+        private DateTime? _dotWaitingForPreviousAttackSince;
         private bool _dotSweepSawKill;
         private int _dotLastNormalTarget;
 
@@ -65,7 +66,7 @@ namespace DriverScanTester.Services
                 if (_dotOpeningController.HasManaComparison && TryHandleCombatManaStall(stalledTargetId, token))
                     return true;
 
-                _log($"[DoT] Skill 4 stalled on 0x{stalledTargetId:X8} without mana consumption or movement progress. Starting combat recovery.");
+                _log($"[DoT] Skill 4 stalled on 0x{stalledTargetId:X8} without a verified cast or movement progress. Starting combat recovery.");
                 RefreshLootBarrier();
                 await RunCombatRecoveryAsync(CombatAction.RepositionAndRetry, x, y, token);
             }
@@ -337,7 +338,9 @@ namespace DriverScanTester.Services
                 return;
             }
             // A new running action before key-down can still be the tail of route movement.
-            bool running = action is BotConstants.ActionValues.RunningWeapon or BotConstants.ActionValues.RunningNoWeapon;
+            byte baseAction = action >= 100 ? (byte)(action - 100) : action;
+            bool running = baseAction is BotConstants.ActionValues.RunningWeapon or BotConstants.ActionValues.RunningNoWeapon;
+            bool attacking = CombatHandler.IsSkillAttackAction(action);
             if (running && !_dotWasRunning && !_isSkillFourHeld)
                 _dotPositionSettlingSince = now;
             _dotWasRunning = running;
@@ -355,7 +358,21 @@ namespace DriverScanTester.Services
 
             if (!_isSkillFourHeld)
             {
-                _log($"[Key] 4 down (DoT target 0x{targetId:X8})");
+                // Tab can settle while the previous target's animation and mana spend are still pending.
+                if (attacking)
+                {
+                    if (!_dotWaitingForPreviousAttackSince.HasValue)
+                    {
+                        _dotWaitingForPreviousAttackSince = now;
+                        _log($"[DoT] Waiting to cast on 0x{targetId:X8} while attack action {action} is still playing.");
+                    }
+                    if ((now - _dotWaitingForPreviousAttackSince.Value).TotalMilliseconds >= BotConstants.Combat.CombatManaStuckTimeoutMs)
+                        stalledTargetId = targetId;
+                    return;
+                }
+
+                _dotWaitingForPreviousAttackSince = null;
+                _log($"[Key] 4 down (DoT target 0x{targetId:X8}, action {action}, mana {mana?.ToString() ?? "unreadable"})");
                 _isSkillFourHeld = true;
                 _dotPositionSettlingSince = null;
                 _dotLastAttackProgressAt = DotOpeningNowProvider();
@@ -371,11 +388,12 @@ namespace DriverScanTester.Services
             now = DotOpeningNowProvider();
             _dotAttackVerifiedAt = now;
             bool castAlreadyConfirmed = encounter.CastConfirmed;
-            // Refresh the baseline while approaching, since a delayed mana drop can
-            // still belong to the previous target.
-            encounter.ObserveMana(now, mana, canConfirmCast: !running);
+            encounter.ObserveMana(now, mana, action, canConfirmCast: attacking);
             if (!castAlreadyConfirmed && encounter.CastConfirmed)
+            {
                 _combatManaStallRecovery.Reset();
+                RecordExpContextCombat(targetId);
+            }
             if (encounter.IsSequenceComplete(now))
             {
                 ReleaseSkillFour();
@@ -434,6 +452,7 @@ namespace DriverScanTester.Services
             ReleaseSkillFour();
             _dotOpeningController.SelectTarget(targetId, durationMs);
             _dotTargetHadAnimation = false;
+            _dotWaitingForPreviousAttackSince = null;
             _dotTargetUnverifiedSince = null;
         }
 
@@ -525,6 +544,7 @@ namespace DriverScanTester.Services
                 _dotSelectionSample = null;
                 if (_dotOpeningController.IsOpeningActive)
                 {
+                    _dotWaitingForPreviousAttackSince = null;
                     _dotLastPosition = null;
                     _dotPositionSettlingSince = DotOpeningNowProvider();
                     _dotWasRunning = false;
@@ -576,6 +596,7 @@ namespace DriverScanTester.Services
             _dotPendingTabFor = null;
             _dotSelectionSample = null;
             _dotTargetUnverifiedSince = null;
+            _dotWaitingForPreviousAttackSince = null;
             _dotLastPosition = null;
             _dotPositionSettlingSince = null;
             _dotWasRunning = false;

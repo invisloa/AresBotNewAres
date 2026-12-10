@@ -139,6 +139,7 @@ namespace DriverScanTester.Services
         private bool _attackManaObserved;
 
         internal bool AttackManaObserved => _attackInputAt != DateTime.MinValue && _attackManaObserved;
+        internal int VerifiedAttackManaSpendCount { get; private set; }
         internal bool ManaConsumedOnCurrentTarget => _manaConsumedOnCurrentTarget;
         internal int StalledTargetWithoutMana { get; private set; }
 
@@ -432,7 +433,7 @@ namespace DriverScanTester.Services
             // reposition or unstuck.
             bool canCompareMana = sampledMana.HasValue && _lastManaValue != int.MinValue;
             if (sampledMana is short mana)
-                ObserveMana(mana, now);
+                ObserveMana(mana, now, currentAction);
 
             if (position is not { } current)
                 return CombatAction.None;
@@ -670,18 +671,31 @@ namespace DriverScanTester.Services
             _lastManaChangeAt = _attackInputAt;
         }
 
-        internal void ObserveMana(short mana) => ObserveMana(mana, DateTime.Now);
+        internal void ObserveMana(short mana, byte action = 0) => ObserveMana(mana, DateTime.Now, action);
 
-        private void ObserveMana(short mana, DateTime now)
+        private void ObserveMana(short mana, DateTime now, byte action)
         {
             if (_lastManaValue != int.MinValue && mana < _lastManaValue)
             {
                 _lastManaChangeAt = now;
                 _manaConsumedOnCurrentTarget = true;
                 if (_attackInputAt != DateTime.MinValue)
+                {
                     _attackManaObserved = true;
+                    if (IsSkillAttackAction(action))
+                        VerifiedAttackManaSpendCount++;
+                }
             }
             _lastManaValue = mana;
+        }
+
+        internal static bool IsSkillAttackAction(byte action)
+        {
+            // The live ranged combat trace reports 137 through the mana-consuming swing.
+            const byte rangedAttackAction = 137;
+            int baseAction = action >= 100 ? action - 100 : action;
+            return action == rangedAttackAction ||
+                   baseAction is BotConstants.ActionValues.Attacking or BotConstants.ActionValues.AttackingNoWeapon;
         }
 
         /// <summary>

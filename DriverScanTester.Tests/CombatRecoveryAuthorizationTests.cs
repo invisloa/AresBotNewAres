@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using DriverScanTester.Models;
 using DriverScanTester.Services;
 using static DriverScanTester.Services.LootSystem;
 using Xunit;
@@ -49,6 +50,7 @@ namespace DriverScanTester.Tests
             public int TargetId = 5000;   // valid mob (< MaxMobTargetId)
             public bool TargetReadAvailable = true;
             public int MapId;
+            public short? Hp;
             public byte Action = 39;      // attacking (non-idle)
             public Func<(short X, short Y)> Position = () => ((short)100, (short)100);
 
@@ -67,6 +69,9 @@ namespace DriverScanTester.Tests
 
                         if (address == PlayerBase + BotConstants.MemoryOffsets.CurrentMap)
                             return Fill(buffer, BitConverter.GetBytes(MapId), out bytesRead);
+
+                        if (address == PlayerBase + BotConstants.MemoryOffsets.Hp && Hp is short hp)
+                            return Fill(buffer, BitConverter.GetBytes(hp), out bytesRead);
 
                         if (address == PlayerBase + BotConstants.MemoryOffsets.CurrentAction)
                         {
@@ -341,6 +346,77 @@ namespace DriverScanTester.Tests
         private static LootScanPassOutcome ValidEmptyOutcome()
             => new(LootScanPassResult.NoItem, LootScanPassResult.NoItem,
                 LootScanPassResult.NoItem, CameraVerified: true, "test empty pass");
+
+        [Fact]
+        public async Task ExpReturnLosingAnUnverifiedTargetDoesNotCreatePostKillLoot()
+        {
+            using var scenario = new Scenario(BotMode.MoveAndAttackAndLoot,
+                MediumWaypoint(110, 110, BotMode.MoveAndAttackAndLoot));
+            var movement = scenario.Movement;
+            PrepareExpReturn(scenario);
+            SetWasAttacking(movement, true);
+
+            await movement.Update(CancellationToken.None);
+
+            Assert.False(movement.LootBarrier.IsActive);
+            Assert.False(movement.IsWaypointRepotRequested);
+            Assert.Contains(scenario.Log, line => line.Contains("No verified attack on target"));
+            Assert.False(GetWasAttacking(movement));
+        }
+
+        [Fact]
+        public async Task ExpReturnWithoutAWorkingAttackHandsOffToRepotAfterTheAnchorSearch()
+        {
+            using var scenario = new Scenario();
+            var movement = scenario.Movement;
+            PrepareExpReturn(scenario);
+            typeof(MovementSystem).GetField("_expContextArrivedAt", PrivateInstance)!
+                .SetValue(movement, TimeSpan.FromMilliseconds(Environment.TickCount64) - TimeSpan.FromSeconds(7));
+
+            await movement.Update(CancellationToken.None);
+
+            Assert.True(movement.IsWaypointRepotRequested);
+            Assert.False(IsMovingForward(movement));
+            Assert.Contains(scenario.Log, line => line.Contains("no working attack near the last combat position"));
+        }
+
+        [Fact]
+        public void ExpPositionRemainsReadableWhenMapIsZero()
+        {
+            using var scenario = new Scenario();
+            scenario.Movement.ExpHuntLoopMode = true;
+            scenario.Stub.MapId = 0;
+
+            var sample = ((float X, float Y, bool Success))InvokePrivate(scenario.Movement, "ReadMovementPosition")!;
+
+            Assert.Equal((100f, 100f, true), sample);
+        }
+
+        [Fact]
+        public void ExpHpReadCannotUseAReplacementPlayerObject()
+        {
+            var memory = new CombatMemoryStub { Hp = 341 }.Create(_ => { });
+            ulong playerBase = memory.GetPlayerStateSnapshot().PlayerBase;
+
+            Assert.Equal((short?)341, memory.ReadHpForPlayer(playerBase));
+            Assert.Null(memory.ReadHpForPlayer(playerBase + 100));
+        }
+
+        private static void PrepareExpReturn(Scenario scenario)
+        {
+            scenario.Stub.MapId = 45;
+            scenario.Stub.TargetId = -1;
+            var movement = scenario.Movement;
+            movement.ExpHuntLoopMode = true;
+            movement.AllowSpeedPotionBuff = false;
+            typeof(MovementSystem).GetField("_currentMapId", PrivateInstance)!.SetValue(movement, 45);
+            InvokePrivate(movement, "ReadMovementPosition");
+            var trail = new Queue<PlayerStateSnapshot>();
+            trail.Enqueue(scenario.Stub.Create(scenario.Log.Add).GetPlayerStateSnapshot());
+            typeof(MovementSystem).GetField("_expContextReturnTrail", PrivateInstance)!.SetValue(movement, trail);
+            typeof(MovementSystem).GetField("_expContextReturnStarted", PrivateInstance)!
+                .SetValue(movement, TimeSpan.FromMilliseconds(Environment.TickCount64));
+        }
 
         private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs)
         {
