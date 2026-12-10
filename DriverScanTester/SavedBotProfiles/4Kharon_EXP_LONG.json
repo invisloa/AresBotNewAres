@@ -1,0 +1,204 @@
+{
+  "Name": "4Kharon_EXP_LONG",
+  "FlowSteps": [
+    {
+      "Type": 1,
+      "StartMapNumber": 0,
+      "PathFile": "",
+      "StartDelayMs": 0,
+      "Routes": [],
+      "CompletionMode": 0,
+      "ExpectedDestinationMapNumber": 0,
+      "OperationName": "",
+      "RepotPaths": [
+        {
+          "PathFile": "4KharonRepor_01.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 44,
+          "StartCheckEnabled": true,
+          "StartPositionX": 127,
+          "StartPositionY": 114,
+          "ProtectionMapNumber": 44,
+          "StartPositionTolerance": 5
+        }
+      ]
+    },
+    {
+      "Type": 0,
+      "StartMapNumber": 0,
+      "PathFile": "4KharonGoExp_1.json",
+      "StartDelayMs": 0,
+      "Routes": [
+        {
+          "PathFile": "4KharonGoExp_1.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 0,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "4KharonGoExp_2.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 0,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        },
+        {
+          "PathFile": "4KharonGoExp_3.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 0,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        }
+      ],
+      "CompletionMode": 1,
+      "ExpectedDestinationMapNumber": 45,
+      "OperationName": "",
+      "RepotPaths": []
+    },
+    {
+      "Type": 0,
+      "StartMapNumber": 0,
+      "PathFile": "4KharonGoWolvesRight.json",
+      "StartDelayMs": 10000,
+      "Routes": [
+        {
+          "PathFile": "4KharonGoWolvesRight.json",
+          "StartDelayMs": 10000,
+          "StartMapNumber": 45,
+          "StartCheckEnabled": true,
+          "StartPositionX": 75,
+          "StartPositionY": 68,
+          "ProtectionMapNumber": 45,
+          "StartPositionTolerance": 5
+        }
+      ],
+      "CompletionMode": 0,
+      "ExpectedDestinationMapNumber": 0,
+      "OperationName": "Wait",
+      "RepotPaths": []
+    },
+    {
+      "Type": 3,
+      "StartMapNumber": 0,
+      "PathFile": "4KharonEXP__NEW_LONG.json",
+      "StartDelayMs": 0,
+      "Routes": [
+        {
+          "PathFile": "4KharonEXP__NEW_LONG.json",
+          "StartDelayMs": 0,
+          "StartMapNumber": 0,
+          "StartCheckEnabled": false,
+          "StartPositionX": 0,
+          "StartPositionY": 0,
+          "ProtectionMapNumber": 0,
+          "StartPositionTolerance": 5
+        }
+      ],
+      "CompletionMode": 0,
+      "ExpectedDestinationMapNumber": 0,
+      "OperationName": "",
+      "RepotPaths": []
+    }
+  ],
+  "MinHpPotions": 4,
+  "MinManaPotions": 4,
+  "MaxWeightRatio": 1,
+  "MinMana": 100,
+  "HpBuyTarget": 999,
+  "ManaBuyTarget": 66,
+  "RedBuyTarget": 5,
+  "WhiteBuyTarget": 5,
+  "RepotSettingsByClass": {
+    "Mage": {
+      "MinHpPotions": 2,
+      "MinManaPotions": 2,
+      "MaxWeightRatio": 1,
+      "MaxWeightValue": 0,
+      "MinMana": 100,
+      "HpBuyTarget": 999,
+      "ManaBuyTarget": 55,
+      "RedBuyTarget": 1,
+      "WhiteBuyTarget": 9
+    },
+    "Archer": {
+      "MinHpPotions": 2,
+      "MinManaPotions": 2,
+      "MaxWeightRatio": 1,
+      "MaxWeightValue": 0,
+      "MinMana": 100,
+      "HpBuyTarget": 999,
+      "ManaBuyTarget": 125,
+      "RedBuyTarget": 6,
+      "WhiteBuyTarget": 6
+    }
+  },
+  "DotOpeningByClass": {
+    "Archer": {
+      "Enabled": true,
+      "AttackIntervalMs": 500,
+      "IsValid": true
+    }
+  },
+  "AutoBuffByClass": {
+    "Archer": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "668cee54-41f5-45cc-af0c-6c3d6cb82c24",
+          "Name": "Move_SPeed",
+          "Enabled": true,
+          "VirtualKey": 53
+        }
+      ]
+    },
+    "Mage": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "05b5d7ad-75fa-4e8d-b888-40910e72f0af",
+          "Name": "Rapid",
+          "Enabled": true,
+          "VirtualKey": 52
+        },
+        {
+          "Id": "4e6c4938-3bfe-41a5-bb2b-09354b1a1594",
+          "Name": "MannaBuff",
+          "Enabled": true,
+          "VirtualKey": 53
+        },
+        {
+          "Id": "585ebba4-7f66-4c5c-b3de-8f6420de1809",
+          "Name": "AC_Buff",
+          "Enabled": true,
+          "VirtualKey": 54
+        }
+      ]
+    }
+  },
+  "DryRunRepot": false,
+  "EnableStartPositionCheck": true,
+  "StartPositionX": 127,
+  "StartPositionY": 114,
+  "ProtectionMapNumber": 44,
+  "StartPositionTolerance": 5,
+  "LootPriority": false,
+  "DisableAllLoot": false,
+  "EnableManaRegen": false,
+  "IgnoreAlliancePlayers": false,
+  "IgnoreEmpirePlayers": false,
+  "TeleportKey": 56,
+  "TeleportScanCode": 9,
+  "MaxTeleportRetries": 3,
+  "WindowOffsetX": 0,
+  "WindowOffsetY": 0
+}

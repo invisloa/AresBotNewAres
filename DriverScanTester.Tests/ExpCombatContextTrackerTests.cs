@@ -18,9 +18,9 @@ public sealed class ExpCombatContextTrackerTests
         tracker.TrackPosition(turn, At(3));
 
         Assert.Equal(0, tracker.ObserveSearch(turn, At(3), 1230, 2160));
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(3));
         Assert.Equal(0, tracker.ObserveSearch(Player(174, 569), At(4), 1286, 2160));
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(4));
         Assert.Equal(0, tracker.ObserveSearch(Player(172, 575), At(5), 1286, 2160));
         Assert.Equal(47, tracker.ObserveSearch(Player(171, 581), At(6), 1239, 2160));
 
@@ -32,14 +32,14 @@ public sealed class ExpCombatContextTrackerTests
     {
         var tracker = new ExpCombatContextTracker();
         Assert.Equal(0, tracker.ObserveSearch(Player(0, 0), At(0), 1800, 2160));
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(0));
         Assert.Equal(0, tracker.ObserveSearch(Player(8, 0), At(1), 1700, 2160));
         tracker.ResetSearch();
 
         Assert.Equal(0, tracker.ObserveSearch(Player(8, 0), At(1), 1700, 2160));
         for (int i = 2; i < 10; i++)
         {
-            tracker.RecordTabAttempt();
+            tracker.RecordTabAttempt(At(i - 1));
             Assert.Equal(0, tracker.ObserveSearch(Player((short)(i * 8), 0), At(i), 1700, 2160));
         }
     }
@@ -49,11 +49,11 @@ public sealed class ExpCombatContextTrackerTests
     {
         var tracker = new ExpCombatContextTracker();
         tracker.ObserveSearch(Player(0, 0), At(0), 1800, 2160);
-        tracker.RecordTabAttempt();
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(0));
+        tracker.RecordTabAttempt(At(0));
         Assert.Equal(0, tracker.ObserveSearch(Player(20, 0), At(3), 1700, 2160));
-        tracker.RecordTabAttempt();
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(3));
+        tracker.RecordTabAttempt(At(3));
         Assert.Equal(0, tracker.ObserveSearch(Player(26, 0), At(4), null, 2160));
         Assert.Equal(0, tracker.ObserveSearch(Player(32, 0), At(5), 1500, 2160));
     }
@@ -66,7 +66,7 @@ public sealed class ExpCombatContextTrackerTests
 
         for (short second = 1; second <= 10; second++)
         {
-            tracker.RecordTabAttempt();
+            tracker.RecordTabAttempt(At(second - 1));
             Assert.Equal(0, tracker.ObserveSearch(Player(second, 0), At(second), 1800 - second * 7, 2160));
         }
     }
@@ -78,15 +78,15 @@ public sealed class ExpCombatContextTrackerTests
     {
         var tracker = new ExpCombatContextTracker();
         tracker.ObserveSearch(Player(0, 0), At(0), 1800, 2160);
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(0));
         tracker.ObserveSearch(Player(4, 0), At(1), 1800, 2160);
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(1));
         tracker.ObserveSearch(Player(8, 0), At(2), 1800, 2160);
 
         for (short second = 3; second <= 10; second++)
         {
             if (keepPressingTab)
-                tracker.RecordTabAttempt();
+                tracker.RecordTabAttempt(At(second - 1));
             short x = keepMoving ? (short)(second * 4) : (short)8;
             int hp = second == 10 ? 1700 : 1800;
             Assert.Equal(0, tracker.ObserveSearch(Player(x, 0), At(second), hp, 2160));
@@ -98,11 +98,11 @@ public sealed class ExpCombatContextTrackerTests
     {
         var tracker = new ExpCombatContextTracker();
         tracker.ObserveSearch(Player(0, 0), At(0), 1800, 2160);
-        tracker.RecordTabAttempt();
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(0));
+        tracker.RecordTabAttempt(At(0));
 
         Assert.Equal(0, tracker.ObserveSearch(Player(6, 0), At(1), 1700, 2160));
-        tracker.RecordTabAttempt();
+        tracker.RecordTabAttempt(At(1));
         Assert.Equal(100, tracker.ObserveSearch(Player(10, 0), At(2), 1700, 2160));
     }
 
@@ -120,6 +120,47 @@ public sealed class ExpCombatContextTrackerTests
         Assert.Equal(1, combat.VerifiedAttackManaSpendCount);
         combat.ObserveMana(420, 139);
         Assert.Equal(2, combat.VerifiedAttackManaSpendCount);
+    }
+
+    [Fact]
+    public void EmptySearchSurvivesBriefStopsAndMissingHp()
+    {
+        var tracker = new ExpCombatContextTracker();
+        tracker.ObserveSearch(Player(0, 0), At(0), null, 0);
+        for (short second = 1; second <= 75; second++)
+        {
+            if (second is 50 or 51)
+                continue;
+            tracker.ObserveSearch(Player((short)(second * 7), 0), At(second), null, 0);
+            tracker.RecordTabAttempt(At(second));
+        }
+
+        Assert.Equal(At(75), tracker.EmptySearchWithProgress);
+        tracker.ObserveSearch(Player(570, 0), At(81), null, 0);
+        Assert.Equal(TimeSpan.Zero, tracker.EmptySearchWithProgress);
+    }
+
+    [Fact]
+    public void EmptySearchTimerRestartsWhenTheWaypointModeChanges()
+    {
+        var tracker = new ExpCombatContextTracker();
+        for (short second = 0; second <= 10; second++)
+        {
+            tracker.ObserveSearch(Player((short)(second * 7), 0), At(second), null, 0,
+                trackEmptySearch: second != 7);
+            tracker.RecordTabAttempt(At(second));
+        }
+
+        Assert.Equal(At(2), tracker.EmptySearchWithProgress);
+    }
+
+    [Fact]
+    public void LongReturnGetsAProportionalBudgetWithAnUpperBound()
+    {
+        var origin = Player(0, 0);
+        Assert.Equal(At(45), MovementSystem.ExpContextReturnBudget(origin, new[] { Player(10, 0) }));
+        Assert.Equal(At(135), MovementSystem.ExpContextReturnBudget(origin, new[] { Player(300, 0), Player(300, 300) }));
+        Assert.Equal(At(150), MovementSystem.ExpContextReturnBudget(origin, new[] { Player(1_000, 0) }));
     }
 
     [Theory]

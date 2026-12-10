@@ -51,6 +51,7 @@ namespace DriverScanTester.Tests
             public bool TargetReadAvailable = true;
             public int MapId;
             public short? Hp;
+            public short? MaxHp;
             public byte Action = 39;      // attacking (non-idle)
             public Func<(short X, short Y)> Position = () => ((short)100, (short)100);
 
@@ -72,6 +73,9 @@ namespace DriverScanTester.Tests
 
                         if (address == PlayerBase + BotConstants.MemoryOffsets.Hp && Hp is short hp)
                             return Fill(buffer, BitConverter.GetBytes(hp), out bytesRead);
+
+                        if (address == PlayerBase + BotConstants.MemoryOffsets.MaxHp && MaxHp is short maxHp)
+                            return Fill(buffer, BitConverter.GetBytes(maxHp), out bytesRead);
 
                         if (address == PlayerBase + BotConstants.MemoryOffsets.CurrentAction)
                         {
@@ -378,6 +382,89 @@ namespace DriverScanTester.Tests
             Assert.True(movement.IsWaypointRepotRequested);
             Assert.False(IsMovingForward(movement));
             Assert.Contains(scenario.Log, line => line.Contains("no working attack near the last combat position"));
+        }
+
+        [Theory]
+        [InlineData(BotMode.MoveAndAttack, true, true)]
+        [InlineData(BotMode.MoveAndAttack, false, true)]
+        [InlineData(BotMode.MoveAndAttackAndLoot, true, false)]
+        [InlineData(BotMode.OnlyMove, true, false)]
+        public void EmptyExpSearchRequestsRepotAt75SecondsOnlyInMoveAndAttack(
+            BotMode mode, bool hasCombatAnchor, bool shouldRepot)
+        {
+            using var scenario = new Scenario(mode, MediumWaypoint(900, 200, mode));
+            PrepareExpReturn(scenario);
+            var movement = scenario.Movement;
+            var movementType = typeof(MovementSystem);
+            var trail = movementType.GetField("_expContextReturnTrail", PrivateInstance)!;
+            trail.SetValue(movement, null);
+            movementType.GetField("_isMovingForward", PrivateInstance)!.SetValue(movement, true);
+            var tracker = (ExpCombatContextTracker)movementType.GetField("_expCombatContext", PrivateInstance)!
+                .GetValue(movement)!;
+            var anchor = scenario.Stub.Create(scenario.Log.Add).GetPlayerStateSnapshot();
+            if (hasCombatAnchor)
+                tracker.ConfirmCombat(anchor, TimeSpan.Zero);
+
+            for (int second = 0; second <= 75; second++)
+            {
+                short x = (short)(anchor.X + second * 8);
+                scenario.Stub.Position = () => (x, anchor.Y);
+                TimeSpan now = TimeSpan.FromSeconds(second);
+                InvokePrivate(movement, "ReadMovementPosition");
+                Assert.False((bool)InvokePrivate(movement, "UpdateExpContextReturn", now)!);
+                bool handled = (bool)InvokePrivate(movement, "ObserveExpContextSearch", true, -1)!;
+                bool repotNow = shouldRepot && second == 75;
+                Assert.Equal(repotNow, handled);
+                Assert.Equal(repotNow, movement.IsWaypointRepotRequested);
+                Assert.Null(trail.GetValue(movement));
+                tracker.RecordTabAttempt(now);
+            }
+
+            Assert.Equal(!shouldRepot, IsMovingForward(movement));
+            Assert.Equal(shouldRepot, scenario.Log.Any(line =>
+                line.Contains("[ExpContext] Requesting Repot: No target after 75s")));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void DamageJustAfterAKillKeepsExpMovingUnlessHpIsCritical(bool critical)
+        {
+            using var scenario = new Scenario(BotMode.MoveAndAttack, MediumWaypoint(900, 200));
+            PrepareExpReturn(scenario);
+            var movement = scenario.Movement;
+            var movementType = typeof(MovementSystem);
+            var trail = movementType.GetField("_expContextReturnTrail", PrivateInstance)!;
+            trail.SetValue(movement, null);
+            movementType.GetField("_isMovingForward", PrivateInstance)!.SetValue(movement, true);
+            var tracker = (ExpCombatContextTracker)movementType.GetField("_expCombatContext", PrivateInstance)!
+                .GetValue(movement)!;
+            tracker.ConfirmCombat(scenario.Stub.Create(scenario.Log.Add).GetPlayerStateSnapshot(), TimeSpan.Zero);
+            scenario.Stub.MaxHp = 2176;
+
+            for (int second = 0; second <= (critical ? 4 : 26); second++)
+            {
+                short x = (short)(100 + second * 5);
+                scenario.Stub.Position = () => (x, 100);
+                scenario.Stub.Hp = second switch
+                {
+                    4 when critical => 500,
+                    24 or 25 => 1346,
+                    26 => 1240,
+                    _ => 1453
+                };
+                var now = TimeSpan.FromSeconds(second);
+                InvokePrivate(movement, "ReadMovementPosition");
+                InvokePrivate(movement, "UpdateExpContextReturn", now);
+                if (second == 0)
+                    InvokePrivate(movement, "BeginExpContextPostKillGrace");
+                bool handled = (bool)InvokePrivate(movement, "ObserveExpContextSearch", true, -1)!;
+                Assert.Equal(critical ? second == 4 : second == 26, handled);
+                tracker.RecordTabAttempt(now);
+            }
+
+            Assert.Equal(critical, movement.IsWaypointRepotRequested);
+            Assert.Equal(critical, trail.GetValue(movement) is null);
         }
 
         [Fact]

@@ -5440,6 +5440,7 @@ namespace DriverScanTester.Services
             switch (combatAction)
             {
                 case CombatAction.TabAfterKill:
+                    BeginExpContextPostKillGrace();
                     _resumeCombatSkillAfterGrouping = false;
                     // A kill starts a fresh SOD/SOP, target and normal-loot generation.
                     _postKillNormalLootWithheld = CurrentMode == BotMode.MoveAndAttackAndLoot &&
@@ -5536,7 +5537,7 @@ namespace DriverScanTester.Services
                         return;
                     }
                     if (ExpHuntLoopMode && targetRead && targetId <= 0 && _isMovingForward)
-                        _expCombatContext.RecordTabAttempt();
+                        _expCombatContext.RecordTabAttempt(_expContextNow);
                     ArmManaRegenCastOpportunity("TAB target cycle");
                     await Task.Delay(BotConstants.Delays.PreTabWaitMs, token);
                     return;
