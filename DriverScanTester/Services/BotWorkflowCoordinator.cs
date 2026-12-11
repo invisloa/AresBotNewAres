@@ -176,6 +176,9 @@ namespace DriverScanTester.Services
         private float _repotPointY;
 
         private int _teleportRetryCount;
+        private bool _repotRequiresTeleport;
+        private readonly HashSet<int> _stepsAwaitingSuccessfulRetry = new();
+        private bool _waitInTownBeforeRepot;
 
         /// <summary>
         /// Consecutive post-repot verification failures (potion counts below the
@@ -567,14 +570,8 @@ namespace DriverScanTester.Services
                     return;
                 }
 
-                // The map-based startup entry already validated the player's map and position
-                // for the selected action, so the profile-wide spawn-point requirement is NOT
-                // enforced for that entry: being away from the profile's first configured spawn
-                // point must not trigger a destructive town teleport. The validated map +
-                // position of the startup location are the mandatory gate instead, and the
-                // route-level start checks keep running for every later entry.
-                _log("[StartProtection] Map-based startup entry in effect — the profile-wide start position check is not enforced for this initial action " +
-                     "(the observed map and position were validated for the selected action instead). Normal route protection stays active.");
+                if (!_repotRequiresTeleport)
+                    _log("[StartProtection] Map-based startup entry in effect — the selected action's map and position were validated. Normal route protection stays active.");
 
                 healTask = Task.Run(async () =>
                 {
@@ -906,19 +903,56 @@ namespace DriverScanTester.Services
         // recovery. The next action starts in the same coordinator loop.
         private void ResetWorkflowExecution()
         {
-            _flowIndex = 0;
             _repotPathIndex = 0;
             _repotRouteLastUsed.Clear();
             _repotRouteUseCount = 0;
-            _repotRouteRetry = null;
             _stepRouteIndex.Clear();
+            _stepsAwaitingSuccessfulRetry.Clear();
+            ResetStepExecution();
+            _flowIndex = 0;
+        }
+
+        private void ResetStepExecution()
+        {
+            _repotRouteRetry = null;
             _routeStartFailure = null;
             _startupRouteEntry = null;
             _moveToRepotRetryCount = 0;
             _pathStepRetryCount = 0;
             _teleportRetryCount = 0;
+            _repotRequiresTeleport = false;
+            _waitInTownBeforeRepot = false;
             _postRepotVerifyRetryCount = 0;
             _playerMarkerInterruptionsSinceFullExpCycle = 0;
+        }
+
+        private bool RestartFromRepot(string reason, bool duringStartup = false)
+        {
+            if (_stopRequested || IsDeathRecoveryRequested)
+                return false;
+
+            var steps = _profile.FlowSteps;
+            int repotIndex = steps?.FindIndex(step => step?.Type == BotFlowStepType.Repot &&
+                step.RepotPaths?.Any(route => !string.IsNullOrWhiteSpace(route?.PathFile)) == true) ?? -1;
+            if (repotIndex < 0)
+            {
+                _log($"[Recovery] {reason}. The profile has no configured Repot route.");
+                CurrentPhase = BotPhase.Failed;
+                return false;
+            }
+
+            ResetStepExecution();
+            _waitInTownBeforeRepot = !duringStartup && !_stepsAwaitingSuccessfulRetry.Add(_flowIndex);
+            if (_waitInTownBeforeRepot)
+                _log($"[Recovery] Step {_flowIndex + 1} failed again before completing. A cooldown will start after town arrival.");
+            _hasRepotPoint = false;
+            _shopClosedRepotRestartCount = 0;
+            RepotStartUnconfirmed = false;
+            _flowIndex = repotIndex;
+            _repotRequiresTeleport = true;
+            CurrentPhase = BotPhase.Repot;
+            _log($"[Recovery] {reason}. Restarting from Repot step {repotIndex + 1} with a town teleport.");
+            return true;
         }
 
         private async Task RunWorkflowLoop(CancellationToken token)
@@ -983,6 +1017,7 @@ namespace DriverScanTester.Services
 
                 if (advance)
                 {
+                    _stepsAwaitingSuccessfulRetry.Remove(_flowIndex);
                     _flowIndex++;
                 }
                 // When !advance the step already moved _flowIndex itself (e.g. a failed
@@ -1049,7 +1084,8 @@ namespace DriverScanTester.Services
                 var startupEntry = _startupRouteEntry!;
                 if (!await EnsureStartupRouteEntryValidatedAsync(route, startupEntry.StartMapNumber, "Path", token))
                 {
-                    CurrentPhase = BotPhase.Failed;
+                    if (!token.IsCancellationRequested)
+                        RestartFromRepot("The starting location for the travel route could not be validated");
                     return false;
                 }
                 ConsumeStartupRouteEntry(step, routeIndex);
@@ -1105,10 +1141,14 @@ namespace DriverScanTester.Services
                     _flowIndex = 0;
                     return false;
 
-                default:
-                    // MissingSegment, ExpectedMapNotReached, UnexpectedMapReached, InvalidMapState
-                    _log($"[Path] Path step failed ({result}).");
+                case TravelRouteRunResult.ExpectedMapNotReached:
+                case TravelRouteRunResult.UnexpectedMapReached:
+                case TravelRouteRunResult.InvalidMapState:
+                    RestartFromRepot($"Travel ended without a usable destination ({result})");
+                    return false;
 
+                default:
+                    _log($"[Path] Path step failed ({result}).");
                     // If the player ended up in the city (e.g. teleported mid-route), do
                     // not fail the whole workflow — restart from the beginning of the flow.
                     if (_memoryService.GetIsInCity())
@@ -1137,7 +1177,7 @@ namespace DriverScanTester.Services
             // On the bounded retry, do not spend the attempt validating the old pending
             // transition before issuing the next teleport; TeleportToCity marks a fresh
             // transition and validates that attempt before any repot-path movement.
-            if (_teleportRetryCount == 0 &&
+            if (!_repotRequiresTeleport && _teleportRetryCount == 0 &&
                 !await EnsurePendingTransitionResolvedAsync("Repot step", token))
                 return false;
 
@@ -1145,11 +1185,14 @@ namespace DriverScanTester.Services
             // position-validated. An InCity flag alone cannot release a pending sync.
             bool retryingUnvalidatedTownArrival =
                 _teleportRetryCount > 0 && _positionSync.HasPendingTransition;
-            if (!_memoryService.GetIsInCity() || retryingUnvalidatedTownArrival)
+            if (_repotRequiresTeleport || !_memoryService.GetIsInCity() || retryingUnvalidatedTownArrival)
             {
-                _log(retryingUnvalidatedTownArrival
-                    ? "[Repot] Town flag was seen but PositionSync is still pending; retrying town teleport/validation before any movement."
-                    : "[Repot] Not in city. Teleporting before repot.");
+                if (_repotRequiresTeleport)
+                    _log("[Repot] Returning to town to start the full Repot step.");
+                else
+                    _log(retryingUnvalidatedTownArrival
+                        ? "[Repot] Town flag was seen but PositionSync is still pending; retrying town teleport/validation before any movement."
+                        : "[Repot] Not in city. Teleporting before repot.");
                 CaptureLowHpPotionsScreenshotIfNeeded();
                 bool teleportPositionReady = await TeleportToCity(token);
                 if (token.IsCancellationRequested)
@@ -1172,7 +1215,24 @@ namespace DriverScanTester.Services
                 }
 
                 _log("[NavigationFailure] Town arrival validated; continuing the existing Repot workflow.");
+                _repotRequiresTeleport = false;
                 _teleportRetryCount = 0;
+                if (_waitInTownBeforeRepot)
+                {
+                    _waitInTownBeforeRepot = false;
+                    CurrentStepText = $"Repot recovery: waiting {TimeSpan.FromMilliseconds(InCityStuckResetDelayMs).TotalMinutes:g} min in town";
+                    _log($"[Recovery] Repeated step failure. {CurrentStepText} before retrying.");
+                    using var cooldown = CancellationTokenSource.CreateLinkedTokenSource(token, DeathRecoveryCancellationToken);
+                    try
+                    {
+                        await PausableDelayAsync(InCityStuckResetDelayMs, cooldown.Token);
+                    }
+                    catch (OperationCanceledException) when (IsDeathRecoveryRequested && !token.IsCancellationRequested)
+                    {
+                        return false;
+                    }
+                    return false; // Recheck the live town position on the next Repot iteration.
+                }
             }
 
             // 2. Walk to the repot point using the selected route.
@@ -1217,8 +1277,7 @@ namespace DriverScanTester.Services
                     if (!position.IsReady)
                     {
                         _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Position validation: {position.Kind} ({position.Message}).");
-                        RepotStartUnconfirmed = true;
-                        CurrentPhase = BotPhase.Failed;
+                        RestartFromRepot("Repot route selection could not validate the current location");
                         return false;
                     }
 
@@ -1235,8 +1294,7 @@ namespace DriverScanTester.Services
                     if (routeIndex < 0)
                     {
                         _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Check Start map, Start X, Start Y and Tolerance.");
-                        RepotStartUnconfirmed = true;
-                        CurrentPhase = BotPhase.Failed;
+                        RestartFromRepot("No Repot route starts at this location");
                         return false;
                     }
                 }
@@ -1564,8 +1622,7 @@ namespace DriverScanTester.Services
                 if (!sync.IsReady)
                 {
                     string observedMap = sync.State.MapReadSucceeded ? sync.State.Map.ToString() : "unreadable";
-                    _log($"[PositionSync] Operation '{step.OperationName}' completed, but the position is not ready ({sync.Kind}: {sync.Message}; observed map {observedMap}). Stopping before the next step.");
-                    CurrentPhase = BotPhase.Failed;
+                    RestartFromRepot($"Operation '{step.OperationName}' ended at an unconfirmed location ({sync.Kind}, map {observedMap})");
                     return false;
                 }
 
@@ -1608,7 +1665,8 @@ namespace DriverScanTester.Services
                 var startupEntry = _startupRouteEntry!;
                 if (!await EnsureStartupRouteEntryValidatedAsync(route, startupEntry.StartMapNumber, "ExpLoop", token))
                 {
-                    CurrentPhase = BotPhase.Failed;
+                    if (!token.IsCancellationRequested)
+                        RestartFromRepot("The starting location for the EXP route could not be validated");
                     return false;
                 }
                 ConsumeStartupRouteEntry(step, routeIndex);
@@ -1625,7 +1683,7 @@ namespace DriverScanTester.Services
                 if (!await EnsureRouteEntryValidatedAsync(route, "ExpLoop", token))
                 {
                     if (!route.StartCheckEnabled && !token.IsCancellationRequested)
-                        CurrentPhase = BotPhase.Failed;
+                        RestartFromRepot("The EXP route entry could not be validated");
                     return false;
                 }
             }
@@ -1856,7 +1914,7 @@ namespace DriverScanTester.Services
             // ── Confirmed unexpected map transition (highest workflow priority) ──
             // The obsolete route is already dead. The position is synchronized through
             // the existing PositionSync lifecycle before ANY new position-dependent
-            // action; a failed synchronization stops the workflow instead of guessing.
+            // action. An unresolved position restarts Repot with a town teleport.
             if (mapTransitionDetected ||
                 _pathRunner.LastStopReason == PathRunStopReason.MapTransition ||
                 _pathRunner.CurrentMovement?.IsMapRouteInvalidated == true ||
@@ -1957,8 +2015,7 @@ namespace DriverScanTester.Services
 
             if (!repotNeeded)
             {
-                _log($"[ExpLoop] Hunting ended unexpectedly (path: {_pathRunner.LastStopReason}).");
-                CurrentPhase = BotPhase.Failed;
+                RestartFromRepot($"Hunting ended unexpectedly (path: {_pathRunner.LastStopReason})");
                 return false;
             }
 
@@ -1995,7 +2052,7 @@ namespace DriverScanTester.Services
             if (!sync.IsReady)
             {
                 _log($"[PositionSync] {stepDescription} blocked: position not ready ({sync.Kind}: {sync.Message}; {sync.State.Describe()}).");
-                CurrentPhase = BotPhase.Failed;
+                RestartFromRepot($"{stepDescription} has an unresolved position transition");
                 return false;
             }
 
@@ -2074,9 +2131,7 @@ namespace DriverScanTester.Services
 
             if (!sync.IsReady)
             {
-                _log($"[ExpLoop] Post-transition position not ready ({sync.Kind}: {sync.Message}) — " +
-                     "stopping without movement or town teleport.");
-                CurrentPhase = BotPhase.Failed;
+                RestartFromRepot($"Post-transition EXP position is unresolved ({sync.Kind}: {sync.Message})");
                 return false;
             }
 
@@ -3087,13 +3142,18 @@ namespace DriverScanTester.Services
                 return StartupEntryOutcome.Failed;
             }
 
-            // Every flow action that may be started must declare the map it starts on; the
-            // startup never falls back to step 1 and never invents starting maps.
+            StartupEntryOutcome SelectRepotRecovery(string reason, StartupEntryOutcome failure)
+            {
+                if (!RestartFromRepot(reason, duringStartup: true))
+                    return failure;
+
+                StartupSelectionText = $"Repot recovery at flow step {_flowIndex + 1}";
+                return StartupEntryOutcome.Selected;
+            }
+
             if (!BotStartupActionSelector.HasConfiguredStartupMaps(_profile))
             {
-                _log("[Startup] No flow step or route declares a starting map — the workflow will not start. " +
-                     "Configure the starting map of every action/route that may be started (the first action whose starting map matches the player's map is used).");
-                return StartupEntryOutcome.Failed;
+                return SelectRepotRecovery("No flow step or route declares a starting map", StartupEntryOutcome.Failed);
             }
 
             _log("[Startup] Map-based startup detection running — resolving the player's current map and position...");
@@ -3103,8 +3163,7 @@ namespace DriverScanTester.Services
 
             if (location is not { HasCoherentState: true } observed)
             {
-                _log("[Startup] No trustworthy player location (map/position) could be validated — the workflow will not start.");
-                return StartupEntryOutcome.LocationUnconfirmed;
+                return SelectRepotRecovery("The current location did not resolve a startup action", StartupEntryOutcome.LocationUnconfirmed);
             }
 
             BotStartupSelection selection = BotStartupActionSelector.Select(_profile, observed.Map);
@@ -3115,9 +3174,8 @@ namespace DriverScanTester.Services
                     return StartupEntryOutcome.Failed;
 
                 case BotStartupSelectionStatus.NoMatchingAction:
-                    _log($"[Startup] Startup aborted: observed map {observed.Map} at ({observed.X},{observed.Y}) does not match any configured starting action. {selection.Reason}");
-                    _log("[Startup] No unrelated action was chosen and no teleport was attempted. Configure the starting map for the action(s) that belong to this location.");
-                    return StartupEntryOutcome.Failed;
+                    return SelectRepotRecovery($"Observed map {observed.Map} at ({observed.X},{observed.Y}) does not match a starting action",
+                        StartupEntryOutcome.Failed);
 
                 case BotStartupSelectionStatus.InvalidInput:
                     _log($"[Startup] Startup aborted: {selection.Reason}");
@@ -3183,8 +3241,7 @@ namespace DriverScanTester.Services
         ///      failure — map 36 exposed while X/Y still belong to Etana — can never select a
         ///      waypoint from stale data.
         ///
-        /// Returns the validated snapshot, or null when the location could not be proven
-        /// (the caller must stop the startup without navigation or teleport).
+        /// Returns the validated snapshot, or null so the caller can select Repot recovery.
         /// </summary>
         private async Task<PlayerStateSnapshot?> ResolveStartupLocationAsync(CancellationToken token)
         {
@@ -3248,7 +3305,7 @@ namespace DriverScanTester.Services
 
             if (stableReads < BotConstants.Delays.MapTransitionStableReadCount)
             {
-                _log($"[Startup] Map did not stabilize within {BotConstants.Delays.MapTransitionSettleTimeoutMs} ms (pending map transition?) — the workflow will not start from an unconfirmed map.");
+                _log($"[Startup] Map did not stabilize within {BotConstants.Delays.MapTransitionSettleTimeoutMs} ms.");
                 return null;
             }
 
@@ -3319,25 +3376,25 @@ namespace DriverScanTester.Services
             if (repotByPosition && !sync.IsReady)
             {
                 RepotStartUnconfirmed = true;
-                _log($"[Repot] Could not confirm a configured start. {sync.State.Describe()}. Check Start map, Start X, Start Y and Tolerance.");
+                _log($"[Repot] Could not match the current position to a configured start. {sync.State.Describe()}.");
             }
 
             if (!sync.IsReady)
             {
                 _log($"[Startup] Position NOT validated ({sync.Kind}: {sync.Message}; {sync.State.Describe()}) — " +
-                     "no waypoint will be selected and no teleport is attempted.");
+                     "no waypoint will be selected from this position.");
                 return null;
             }
 
             if (!IsStartupLocationReadCoherent(sync.State))
             {
-                _log($"[Startup] Post-validation snapshot is incomplete ({DescribeStartupLocationFailure(sync.State)}) — the workflow will not start.");
+                _log($"[Startup] Post-validation snapshot is incomplete ({DescribeStartupLocationFailure(sync.State)}).");
                 return null;
             }
 
             if (sync.State.Map != snapshot.Map)
             {
-                _log($"[Startup] Map changed during position validation ({snapshot.Map} -> {sync.State.Map}) — restarting the startup decision is not attempted automatically; the workflow will not start.");
+                _log($"[Startup] Map changed during position validation ({snapshot.Map} -> {sync.State.Map}).");
                 return null;
             }
 

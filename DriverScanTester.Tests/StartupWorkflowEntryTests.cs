@@ -448,7 +448,7 @@ namespace DriverScanTester.Tests
             Assert.Null(resolved);
             Assert.Equal(0, rig.TownTeleports);
             Assert.Contains(rig.Log, line => line.Contains("[Startup] Position NOT validated"));
-            Assert.Contains(rig.Log, line => line.Contains("no waypoint will be selected and no teleport is attempted"));
+            Assert.Contains(rig.Log, line => line.Contains("no waypoint will be selected from this position"));
         }
 
         [Theory]
@@ -517,20 +517,20 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task StartingOnAnUnsupportedMapFailsClearlyWithoutFallbackOrTeleport()
+        public async Task StartingOnAnUnsupportedMapSelectsRepotEvenWhenItIsNotTheFirstStep()
         {
             var memory = new FakeMemory { Map = 77, X = 10, Y = 10, InCity = false };
-            var rig = CreateRig(CotProfile("startup-unused-exp.json"), memory, (m, _) => { m.X = 11; });
+            var profile = CotProfile("startup-unused-exp.json");
+            profile.FlowSteps.Insert(0, new BotFlowStep { Type = BotFlowStepType.Operation });
+            var rig = CreateRig(profile, memory, (m, _) => { m.X = 11; });
 
             string outcome = await ApplyStartupSelectionAsync(rig.Coordinator);
 
-            Assert.Equal("Failed", outcome);
-            Assert.Equal(0, GetFlowIndex(rig.Coordinator));
+            Assert.Equal("Selected", outcome);
+            Assert.Equal(1, GetFlowIndex(rig.Coordinator));
             Assert.Null(StartupRouteEntryField.GetValue(rig.Coordinator));
-            Assert.Equal(string.Empty, rig.Coordinator.StartupSelectionText);
-            Assert.Equal(0, rig.TownTeleports);
-            Assert.Contains(rig.Log, line => line.Contains("observed map 77") && line.Contains("does not match any configured starting action"));
-            Assert.Contains(rig.Log, line => line.Contains("No unrelated action was chosen and no teleport was attempted"));
+            Assert.Contains("Repot recovery", rig.Coordinator.StartupSelectionText);
+            Assert.Contains(rig.Log, line => line.Contains("Observed map 77") && line.Contains("town teleport"));
         }
 
         [Fact]
@@ -555,7 +555,7 @@ namespace DriverScanTester.Tests
             Assert.Null(StartupRouteEntryField.GetValue(rig.Coordinator));
             Assert.Equal(string.Empty, rig.Coordinator.StartupSelectionText);
             Assert.Contains(rig.Log, line => line.Contains("No flow step or route declares a starting map"));
-            Assert.Contains(rig.Log, line => line.Contains("the workflow will not start"));
+            Assert.Contains(rig.Log, line => line.Contains("no configured Repot route"));
         }
 
         // ─────────────────────── route entry gates / resumption ───────────────────────
@@ -949,12 +949,14 @@ namespace DriverScanTester.Tests
         [Theory]
         [InlineData(36, 335, 146)]
         [InlineData(37, -1, 117)]
-        public async Task UnconfirmedPositionStopsManualStartupAndReportsLocationFailure(short map, short x, short y)
+        public async Task UnconfirmedPositionWithoutARepotStepReportsLocationFailure(short map, short x, short y)
         {
             // The stale post-portal coordinates never refresh, so the startup resolution must
             // fail and the workflow must never enter the loop, navigate or teleport.
             var memory = new FakeMemory { Map = map, X = x, Y = y, InCity = false };
-            var rig = CreateRig(CotProfile("startup-unused-exp.json"), memory,
+            var profile = CotProfile("startup-unused-exp.json");
+            profile.FlowSteps.RemoveAt(0);
+            var rig = CreateRig(profile, memory,
                 recoverRuntimeFailures: true, getAttachedHpThreshold: static () => 1297);
 
             var vm = MainViewModelTestHarness.CreateAttached();
@@ -1029,7 +1031,7 @@ namespace DriverScanTester.Tests
                 else
                 {
                     Assert.False(await step.WaitAsync(timeout.Token));
-                    Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
+                    Assert.Equal(BotPhase.Repot, rig.Coordinator.CurrentPhase);
                     Assert.Contains(rig.Log, line => line.Contains("Hunting ended unexpectedly"));
                 }
             }
@@ -1211,35 +1213,126 @@ namespace DriverScanTester.Tests
             }
         }
 
-        [Fact]
-        public async Task PositionBasedRepotStopsWhenNoConfiguredStartMatches()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task LostPositionTeleportsAndRunsRepotFromTheArrivalRoute(bool atStartup)
         {
-            var profile = CotProfile("startup-unused-exp.json");
-            var step = profile.FlowSteps[0];
-            step.SelectRepotRouteByStartPosition = true;
-            step.RepotPaths =
-            [
-                new() { PathFile = "other-location.json", StartMapNumber = 35, StartPositionX = 465, StartPositionY = 513 },
-                new() { PathFile = "other-map.json", StartMapNumber = 36, StartPositionX = 589, StartPositionY = 558 }
-            ];
-            var rig = CreateRig(profile, new FakeMemory { Map = 35, X = 589, Y = 558, InCity = true });
+            string arrivalPath = CreateArrivalPathFile(592, 558);
+            try
+            {
+                var profile = CotProfile("startup-unused-exp.json");
+                profile.DryRunRepot = true;
+                var step = profile.FlowSteps[0];
+                step.StartMapNumber = 17;
+                step.SelectRepotRouteByStartPosition = true;
+                step.RepotPaths =
+                [
+                    new() { PathFile = "other-location.json", StartPositionX = 464, StartPositionY = 511 },
+                    new() { PathFile = arrivalPath, StartPositionX = 592, StartPositionY = 558 }
+                ];
+                var memory = new FakeMemory { Map = 17, X = 534, Y = 534, InCity = true };
+                var rig = CreateRig(profile, memory, (m, _) => m.X++);
+                rig.Coordinator.TownTeleportOverride = _ =>
+                {
+                    rig.TownTeleports++;
+                    memory.X = 592;
+                    memory.Y = 558;
+                    return Task.FromResult(true);
+                };
 
-            var task = (Task<bool>)ExecuteFlowStepMethod.Invoke(rig.Coordinator, [step, CancellationToken.None])!;
-            Assert.False(await task);
-            Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
-            Assert.True(rig.Coordinator.RepotStartUnconfirmed);
-            Assert.True(rig.Nudges > 0);
-            Assert.Contains(rig.Log, line => line.Contains("No route start matches"));
-            Assert.DoesNotContain(rig.Log, line => line.Contains("Walking to repot point"));
-            Assert.Equal(0, rig.TownTeleports);
+                Task<bool> RunRepot() => (Task<bool>)ExecuteFlowStepMethod.Invoke(rig.Coordinator, [step, CancellationToken.None])!;
+                if (atStartup)
+                    Assert.Equal("Selected", await ApplyStartupSelectionAsync(rig.Coordinator));
+                else
+                    Assert.False(await RunRepot());
 
-            var vm = MainViewModelTestHarness.CreateAttached();
-            var client = new AresProcessIdentity(123, DateTime.UnixEpoch, AresProcessDetector.CurrentSessionId);
-            MainViewModelTestHarness.SetField(vm, "_workflowCoordinator", rig.Coordinator);
-            MainViewModelTestHarness.SetField(vm, "_workflowTask", task);
-            MainViewModelTestHarness.SetField(vm, "_attachedGameClient", client);
-            await (Task)MainViewModelTestHarness.InvokePrivate(vm, "ObserveWorkflowFailureAsync", rig.Coordinator, task, client)!;
-            Assert.Equal(0, MainViewModelTestHarness.GetField<int>(vm, "_gameFailureStopHandled"));
+                Assert.DoesNotContain(rig.Log, line => line.Contains("Walking to repot point"));
+                Assert.True(await RunRepot());
+                Assert.Equal(1, rig.TownTeleports);
+                Assert.False(rig.Coordinator.RepotStartUnconfirmed);
+                Assert.Contains(arrivalPath, Assert.Single(rig.Log.Where(line => line.Contains("Walking to repot point"))));
+                Assert.Contains(rig.Log, line => line.Contains("DryRunRepot=true"));
+            }
+            finally
+            {
+                File.Delete(Path.Combine(SaveDirectory, arrivalPath));
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RepeatedFailureWaitsInTownBeforeReplayingARoute(bool stopDuringWait)
+        {
+            string[] paths = [CreateArrivalPathFile(), CreateArrivalPathFile()];
+            try
+            {
+                var repot = new BotFlowStep
+                {
+                    Type = BotFlowStepType.Repot, StartMapNumber = 35, SelectRepotRouteByStartPosition = true,
+                    RepotPaths = paths.Select(path => new BotRouteStep
+                    {
+                        PathFile = path, StartPositionX = 100, StartPositionY = 100
+                    }).ToList()
+                };
+                var profile = new BotProfile
+                {
+                    DryRunRepot = true,
+                    FlowSteps = [repot, new() { Type = BotFlowStepType.ExpLoop, PathFile = paths[0], StartMapNumber = 35 }]
+                };
+                var memory = new FakeMemory { InCity = true };
+                var rig = CreateRig(profile, memory);
+                rig.Coordinator.InCityStuckResetDelayMs = stopDuringWait ? 600_000 : 100;
+                rig.Coordinator.TownTeleportOverride = _ =>
+                {
+                    rig.TownTeleports++;
+                    memory.InCity = true;
+                    return Task.FromResult(true);
+                };
+                using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                int expAttempts = 0;
+                rig.Coordinator.ExpPathOverride = _ =>
+                {
+                    memory.InCity = false;
+                    if (++expAttempts == 3)
+                        stop.Cancel();
+                    return Task.FromResult(false);
+                };
+
+                Task workflow = (Task)MainViewModelTestHarness.InvokePrivate(rig.Coordinator, "RunWorkflowLoop", stop.Token)!;
+                try
+                {
+                    await WaitForLogAsync(rig.Log, "Repeated step failure.", TimeSpan.FromSeconds(12));
+                    if (stopDuringWait)
+                        stop.Cancel();
+                }
+                catch
+                {
+                    stop.Cancel();
+                    throw;
+                }
+                finally
+                {
+                    try { await workflow; }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                }
+
+                Assert.Equal(2, rig.TownTeleports);
+                Assert.Equal(stopDuringWait ? 2 : 3, expAttempts);
+                string[] walks = rig.Log.Where(line => line.Contains("Walking to repot point")).ToArray();
+                Assert.Equal(expAttempts, walks.Length);
+                Assert.Contains(paths[0], walks[0]);
+                Assert.Contains(paths[1], walks[1]);
+                if (!stopDuringWait)
+                    Assert.Contains(paths[0], walks[2]);
+                Assert.Single(rig.Log.Where(line => line.Contains("Repeated step failure.")));
+            }
+            finally
+            {
+                foreach (string path in paths)
+                    File.Delete(Path.Combine(SaveDirectory, path));
+            }
         }
 
         [Theory]
@@ -1319,9 +1412,10 @@ namespace DriverScanTester.Tests
             var rig = CreateRig(CotProfile("startup-unused-exp.json"), memory);
 
             // The user stops the bot while the startup location is being validated.
+            Task run = rig.Coordinator.StartAsync();
             rig.Coordinator.Stop();
 
-            await WaitForTaskAsync(rig.Coordinator.StartAsync(), TimeSpan.FromSeconds(15));
+            await WaitForTaskAsync(run, TimeSpan.FromSeconds(15));
 
             Assert.False(rig.Coordinator.IsRunning);
             Assert.Equal(string.Empty, rig.Coordinator.StartupSelectionText);
