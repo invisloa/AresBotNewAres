@@ -61,7 +61,11 @@ namespace DriverScanTester.Services
         private readonly object _buffInputGate = new();
         private bool _autoBuffInputReserved;
         private bool _weightDumpInputReserved;
+        private bool _speedPotionRebuffReserved;
         private int _speedPotionInputsInProgress;
+        private bool _redPotionKeyConfirmed;
+        private bool _whitePotionKeyConfirmed;
+        private bool _speedPotionBindingMismatch;
         private long _lastSpeedPotionInputTicks;
         internal DateTime LastSpeedPotionInputAt => new(Interlocked.Read(ref _lastSpeedPotionInputTicks), DateTimeKind.Utc);
 
@@ -103,6 +107,67 @@ namespace DriverScanTester.Services
                 _mageWhitePotionSpeedBeforeUse = 0;
         }
 
+        internal bool CanUseSpeedPotion(byte key, int red, int white)
+        {
+            lock (_buffInputGate)
+            {
+                if (_speedPotionBindingMismatch || red < 0 || white < 0)
+                    return false;
+
+                const int reserve = BotConstants.Repot.PotionSlotReserve;
+                // Confirm a key while a mistaken press cannot empty the other stack.
+                return key switch
+                {
+                    GameInput.RedPotionKey => red > reserve && (_redPotionKeyConfirmed || white == 0 || white > reserve),
+                    GameInput.WhitePotionKey => white > reserve && (_whitePotionKeyConfirmed || red == 0 || red > reserve),
+                    _ => false
+                };
+            }
+        }
+
+        internal bool ObserveSpeedPotionConsumption(byte key, bool redConsumed, bool whiteConsumed)
+        {
+            lock (_buffInputGate)
+            {
+                bool redKey = key == GameInput.RedPotionKey;
+                if (redKey ? whiteConsumed : redConsumed)
+                {
+                    _speedPotionBindingMismatch = true;
+                }
+                else if (redKey)
+                {
+                    _redPotionKeyConfirmed |= redConsumed;
+                }
+                else
+                {
+                    _whitePotionKeyConfirmed |= whiteConsumed;
+                }
+
+                if (!_speedPotionBindingMismatch)
+                    return true;
+            }
+
+            _log($"[SpeedPot] Key {GameInput.FormatVirtualKey(key)} consumed the wrong potion. Set key 6 to red and key 7 to white in the game and reconnect the bot. Automatic speed potions are paused for this attachment.");
+            return false;
+        }
+
+        internal bool TryReserveSpeedPotionRebuff()
+        {
+            lock (_buffInputGate)
+            {
+                if (_speedPotionRebuffReserved || _weightDumpInputReserved || _autoBuffInputReserved)
+                    return false;
+                _speedPotionRebuffReserved = true;
+                return true;
+            }
+        }
+
+        internal void ReleaseSpeedPotionRebuff()
+        {
+            lock (_buffInputGate)
+                _speedPotionRebuffReserved = false;
+        }
+
         internal bool TryReserveAutoBuffInput(out string? owner)
         {
             lock (_buffInputGate)
@@ -112,6 +177,7 @@ namespace DriverScanTester.Services
                     (true, _, _) => "Loot Priority Weight Dump",
                     (_, true, _) => "Automatic Buffs",
                     (_, _, > 0) => "a speed potion key press",
+                    _ when _speedPotionRebuffReserved => "a speed potion rebuff",
                     _ => null
                 };
                 if (owner != null)
@@ -131,7 +197,7 @@ namespace DriverScanTester.Services
         {
             lock (_buffInputGate)
             {
-                if (_autoBuffInputReserved || _weightDumpInputReserved)
+                if (_autoBuffInputReserved || _weightDumpInputReserved || _speedPotionRebuffReserved)
                     return false;
                 _weightDumpInputReserved = true;
                 return true;
@@ -144,8 +210,7 @@ namespace DriverScanTester.Services
                 _weightDumpInputReserved = false;
         }
 
-        // A press holds a reservation for its full synchronous send. Movement and Weight
-        // Dump may both drink as before, while Automatic Buffs waits for all sends to finish.
+        // A press holds a reservation for its full synchronous send.
         internal bool TryExecuteSpeedPotionInput(Action send, Func<DateTime> utcNow, int? mageRunSpeedBeforeUse = null)
         {
             lock (_buffInputGate)

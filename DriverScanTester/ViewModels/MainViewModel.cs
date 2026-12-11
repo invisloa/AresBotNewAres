@@ -3475,6 +3475,7 @@ namespace DriverScanTester.ViewModels
         private readonly Func<GameCrashRecoveryService>? _recoveryFactory;
         private readonly Action _showDriverUnavailableError;
         private readonly object _gameRecoveryGate = new();
+        private readonly GameRecoveryRetryPolicy _gameRecoveryRetries = new();
         private CancellationTokenSource? _gameRecoveryCts;
         private int _gameRecoveryActive;
         private bool _gameAutomationShuttingDown;
@@ -3829,6 +3830,8 @@ namespace DriverScanTester.ViewModels
             var repotDetector = new RepotDetectorService(AppendBotLog);
             var pathLoader = new SavedPathLoader(AppendBotLog);
             startupToken.ThrowIfCancellationRequested();
+            if (!fromCrashRecovery)
+                _gameRecoveryRetries.Reset();
             Interlocked.Exchange(ref _gameFailureStopHandled, 0);
             Interlocked.Exchange(ref _standalonePlayerDeathHandled, 0);
             var pathRunner = new PathRunnerService(
@@ -3903,6 +3906,7 @@ namespace DriverScanTester.ViewModels
             };
             _workflowCoordinator.OnCycleCompleted = count =>
             {
+                _gameRecoveryRetries.Reset();
                 // Session statistics also count cycles from previous runs.
                 BotStatisticsService.Instance.IncrementCompletedCycles();
                 System.Windows.Application.Current?.Dispatcher?.Invoke(() =>
@@ -4259,6 +4263,8 @@ namespace DriverScanTester.ViewModels
 
                 if (fromWatchdog)
                     Interlocked.Exchange(ref _gameFailureStopHandled, 1);
+                else
+                    _gameRecoveryRetries.Reset();
                 recoveryCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 _gameRecoveryCts = recoveryCts;
                 Volatile.Write(ref _gameRecoveryActive, 1);
@@ -4348,7 +4354,7 @@ namespace DriverScanTester.ViewModels
 
                 GameCrashRecoveryOutcome outcome = crashReason == null
                     ? await recovery.StartAutomaticallyAsync(profile, loginCharacter, token)
-                    : await recovery.RecoverAsync(failedPid, failedClient, profile, loginCharacter, token);
+                    : await recovery.RecoverAsync(failedPid, failedClient, profile, loginCharacter, token, _gameRecoveryRetries);
                 if (token.IsCancellationRequested)
                     return false;
 

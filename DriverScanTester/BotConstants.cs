@@ -259,9 +259,8 @@ namespace DriverScanTester
         /// monster — never during combat, a pending retarget scan, loot collection/scanning,
         /// mob grouping, recovery, travel, repot or city operations.
         ///
-        /// HOTKEY CONFLICT: key 6 is also the red speed potion of every non-mage class, the
-        /// key the mage white-potion auto-detection may switch to, and the town teleport of
-        /// any profile whose <c>TeleportKey</c> is 0x36 ('6'). The game must bind the
+        /// HOTKEY CONFLICT: key 6 is also the red speed potion of every non-mage class
+        /// and the town teleport when a profile sets <c>TeleportKey</c> to 0x36 ('6'). Bind the
         /// mana regen skill to 6 and the town teleport to a DIFFERENT hotkey (the shipped
         /// profiles use 0x38 = '8'); the existing teleport/recovery logic is unchanged.
         /// </summary>

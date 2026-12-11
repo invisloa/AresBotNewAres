@@ -620,41 +620,32 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task OnlyMoveKeepsMageSpeedPotionProbingAndLearnsAfterItSettles()
+        public async Task OnlyMoveStopsMageSpeedPotionsWhenKeySevenConsumesRedAndStillLearnsBuffs()
         {
             var buff = Add('4');
             var rig = CreateRig();
             rig.AllowSpeedPotionBuff = true;
             var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
             _memory.Set(runSpeed, [170]);
-            rig.OnPotion = key =>
-            {
-                if (key == GameInput.VK_6)
-                {
-                    SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 8);
-                    _memory.Set(runSpeed, [201]);
-                }
-                else
-                    SetPlayerShort(BotConstants.MemoryOffsets.RedPotionsCount, 6);
-            };
+            rig.OnPotion = _ => SetPlayerShort(BotConstants.MemoryOffsets.RedPotionsCount, 6);
             rig.OnCast = _ => SetSlots(1901);
 
             await rig.Update(CancellationToken.None);
             Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
-            Assert.Equal(new byte[] { GameInput.VK_7, GameInput.VK_6 }, rig.PotionKeys);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
             DateTime lastInput = rig.Memory.LastSpeedPotionInputAt;
-            Assert.Equal(Start.AddMilliseconds(BotConstants.SpeedPotion.PostPotionDelayMs), lastInput);
             Assert.Empty(rig.Keys);
-            Assert.Contains(_log, line => line.Contains("white-pot key has been switched to 6"));
+            Assert.Contains(_log, line => line.Contains("Key 7 consumed the wrong potion"));
 
             rig.Now = lastInput.AddMilliseconds(2000);
             await rig.Update(CancellationToken.None);
             AssertBuffKeys(rig, '4');
             Assert.Equal((short)1901, Load(buff));
+            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
         }
 
         [Fact]
-        public async Task MageBuffOnKeySixPreventsPotionProbingAndCastsThroughAutomaticBuffs()
+        public async Task MageBuffOnKeySixStillCastsAfterDetectingASwappedPotion()
         {
             var buff = Add('6');
             var rig = CreateRig();
@@ -666,7 +657,7 @@ namespace DriverScanTester.Tests
             await rig.Update(CancellationToken.None);
             Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
             Assert.Empty(rig.Keys);
-            Assert.Contains(_log, line => line.Contains("Key 6 is assigned to an automatic Mage buff"));
+            Assert.Contains(_log, line => line.Contains("Key 7 consumed the wrong potion"));
 
             rig.Now = rig.Memory.LastSpeedPotionInputAt.AddSeconds(2);
             await rig.Update(CancellationToken.None);
@@ -1556,7 +1547,7 @@ namespace DriverScanTester.Tests
         }
 
         private Rig CreateRig(AutoBuffController? controller = null) =>
-            new(_memory.CreateService(), controller ?? CreateController(), _log.Add);
+            new(_memory.CreateService(_log.Add), controller ?? CreateController(), _log.Add);
 
         private void SetSlots(params short[] values)
         {

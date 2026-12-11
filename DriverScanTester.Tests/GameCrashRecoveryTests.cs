@@ -178,10 +178,10 @@ namespace DriverScanTester.Tests
 
         private static async Task<GameCrashRecoveryOutcome> RecoverAsync(
             GameCrashRecoveryService service, AresProcessIdentity? oldClient = null,
-            LoginCharacter loginCharacter = LoginCharacter.Knight)
+            LoginCharacter loginCharacter = LoginCharacter.Knight, GameRecoveryRetryPolicy? retryPolicy = null)
         {
             using var timeout = new CancellationTokenSource(TestTimeout);
-            return await service.RecoverAsync((uint)(oldClient?.Id ?? 0), oldClient, Profile(), loginCharacter, timeout.Token);
+            return await service.RecoverAsync((uint)(oldClient?.Id ?? 0), oldClient, Profile(), loginCharacter, timeout.Token, retryPolicy);
         }
 
         private static async Task<GameCrashRecoveryOutcome> StartAsync(GameCrashRecoveryService service, BotProfile profile)
@@ -406,6 +406,69 @@ namespace DriverScanTester.Tests
             Assert.Contains(rig.Events, e => e.Contains("All 3 startup attempts failed in cycle 1"));
             Assert.Contains(rig.Events, e => e.Contains("attempt 1/3, cycle 2"));
             Assert.Equal(1, rig.ProfileStarts);
+        }
+
+        [Fact]
+        public async Task RecoveryBackoffPersistsAcrossLoginsUntilProgressOrAttemptLimit()
+        {
+            var rig = new Rig();
+            var delays = new List<TimeSpan>();
+            var retryPolicy = new GameRecoveryRetryPolicy((delay, _) =>
+            {
+                delays.Add(delay);
+                return Task.CompletedTask;
+            });
+
+            for (int attempt = 1; attempt <= 10; attempt++)
+            {
+                Assert.Equal(GameCrashRecoveryOutcome.Completed,
+                    await RecoverAsync(rig.CreateService(), retryPolicy: retryPolicy));
+                Assert.Equal(attempt, rig.Launches);
+                Assert.Equal(Math.Max(0, attempt - 3), delays.Count);
+            }
+
+            Assert.Equal(new[] { 5, 10, 15, 20, 25, 30, 35 }.Select(minutes => TimeSpan.FromMinutes(minutes)), delays);
+            AresProcessIdentity lastClient = Assert.Single(rig.RunningProcesses.Values);
+            Assert.Equal(GameCrashRecoveryOutcome.RetryLimitReached,
+                await RecoverAsync(rig.CreateService(), lastClient, retryPolicy: retryPolicy));
+            Assert.Equal(10, rig.Launches);
+            Assert.Equal(lastClient, Assert.Single(rig.RunningProcesses.Values));
+
+            retryPolicy.Reset();
+            Assert.Equal(GameCrashRecoveryOutcome.Completed,
+                await RecoverAsync(rig.CreateService(), lastClient, retryPolicy: retryPolicy));
+            Assert.Equal(11, rig.Launches);
+            Assert.Equal(7, delays.Count);
+        }
+
+        [Fact]
+        public async Task CancellingRecoveryBackoffPreventsAnotherClientRelaunch()
+        {
+            var rig = new Rig();
+            var waiting = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var retryPolicy = new GameRecoveryRetryPolicy((delay, token) =>
+            {
+                waiting.SetResult(delay);
+                return Task.Delay(Timeout.Infinite, token);
+            });
+
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                Assert.Equal(GameCrashRecoveryOutcome.Completed,
+                    await RecoverAsync(rig.CreateService(), retryPolicy: retryPolicy));
+            }
+
+            AresProcessIdentity lastClient = Assert.Single(rig.RunningProcesses.Values);
+            using var cts = new CancellationTokenSource(TestTimeout);
+            Task<GameCrashRecoveryOutcome> recovery = rig.CreateService().RecoverAsync(
+                (uint)lastClient.Id, lastClient, Profile(), LoginCharacter.Knight, cts.Token, retryPolicy);
+
+            Assert.Equal(TimeSpan.FromMinutes(5), await waiting.Task.WaitAsync(TestTimeout));
+            Assert.False(recovery.IsCompleted);
+            cts.Cancel();
+            Assert.Equal(GameCrashRecoveryOutcome.Cancelled, await recovery.WaitAsync(TestTimeout));
+            Assert.Equal(3, rig.Launches);
+            Assert.Equal(lastClient, Assert.Single(rig.RunningProcesses.Values));
         }
 
         [Theory]

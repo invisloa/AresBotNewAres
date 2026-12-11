@@ -30,25 +30,22 @@ namespace DriverScanTester.Tests
 
         // ── Drink order: buff → mana → HP is verified by the press sequence below ──
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task Dump_DrinksBuffsFirstThenManaThenHpAndRemembersSwappedBindings(bool swapBuffKeys)
+        [Fact]
+        public async Task Dump_DrinksBuffsFirstThenManaThenHpAndRemembersConfirmedKeys()
         {
             var simulation = new SimulatedPotions
             {
                 HpPotions = 20,
                 ManaPotions = 20,
-                WhitePotions = 2,
-                RedPotions = 2
+                WhitePotions = 3,
+                RedPotions = 3
             };
             var log = new List<string>();
-            var service = new RecordingWeightDumpService(simulation, log.Add) { SwapBuffKeys = swapBuffKeys };
+            var service = new RecordingWeightDumpService(simulation, log.Add);
 
             var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
             Assert.Equal(WeightDumpResult.Consumed, dumped);
-            // Either first buff press immediately brings its stack to the reserve.
             Assert.Equal(1, simulation.WhitePotions);
             Assert.Equal(1, simulation.RedPotions);
             Assert.Equal(4, simulation.ManaPotions);
@@ -65,37 +62,54 @@ namespace DriverScanTester.Tests
             service.Presses.Clear();
             simulation.RedPotions = 2;
             Assert.Equal(WeightDumpResult.Consumed, await service.TryDumpSurplusAsync(CancellationToken.None));
-            Assert.Equal(swapBuffKeys ? "White" : "Red", Assert.Single(service.Presses));
+            Assert.Equal("Red", Assert.Single(service.Presses));
             Assert.Equal(1, simulation.RedPotions);
             Assert.Equal(1, simulation.WhitePotions);
         }
 
         [Theory]
-        [InlineData(34, 16, 1, 2, "Red")]
-        [InlineData(34, 4, 2, 1, "White")]
-        [InlineData(4, 16, 1, 2, "Red")]
-        [InlineData(4, 4, 1, 2, "Red")]
-        public async Task Dump_BringsEachStackToItsReserveEvenWhenOtherStacksStartAtTheirs(
-            int hp, int mana, int white, int red, string buffKey)
+        [InlineData(false, 1, 2)]
+        [InlineData(false, 2, 1)]
+        [InlineData(true, 1, 2)]
+        [InlineData(true, 2, 1)]
+        public async Task Dump_PreservesTheLastPotionBeforeEitherBindingIsConfirmed(
+            bool swapBuffKeys, int white, int red)
         {
             var simulation = new SimulatedPotions
             {
-                HpPotions = hp,
-                ManaPotions = mana,
+                HpPotions = 5,
+                ManaPotions = 5,
                 WhitePotions = white,
                 RedPotions = red
             };
-            var service = new RecordingWeightDumpService(simulation, _ => { });
+            var service = new RecordingWeightDumpService(simulation, _ => { }) { SwapBuffKeys = swapBuffKeys };
 
             var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
             Assert.Equal(WeightDumpResult.Consumed, dumped);
             Assert.Equal(4, simulation.HpPotions);
             Assert.Equal(4, simulation.ManaPotions);
-            Assert.Equal(1, simulation.WhitePotions);
-            Assert.Equal(1, simulation.RedPotions);
-            Assert.Equal(new[] { buffKey }.Concat(Enumerable.Repeat("Mana", mana - 4))
-                .Concat(Enumerable.Repeat("Hp", hp - 4)), service.Presses);
+            Assert.Equal(white, simulation.WhitePotions);
+            Assert.Equal(red, simulation.RedPotions);
+            Assert.Equal(new[] { "Mana", "Hp" }, service.Presses);
+        }
+
+        [Fact]
+        public async Task Dump_SuspendsBuffPotionsAfterDetectingSwappedKeys()
+        {
+            var simulation = new SimulatedPotions { HpPotions = 4, ManaPotions = 4, WhitePotions = 3, RedPotions = 3 };
+            var log = new List<string>();
+            var service = new RecordingWeightDumpService(simulation, log.Add) { SwapBuffKeys = true };
+
+            Assert.Equal(WeightDumpResult.Consumed, await service.TryDumpSurplusAsync(CancellationToken.None));
+            Assert.Equal("Red", Assert.Single(service.Presses));
+            Assert.Equal(2, simulation.WhitePotions);
+            Assert.Equal(3, simulation.RedPotions);
+            Assert.Contains(log, line => line.Contains("Key 6 consumed the wrong potion"));
+
+            service.Presses.Clear();
+            Assert.Equal(WeightDumpResult.NoPotionConsumed, await service.TryDumpSurplusAsync(CancellationToken.None));
+            Assert.Empty(service.Presses);
         }
 
         [Fact]

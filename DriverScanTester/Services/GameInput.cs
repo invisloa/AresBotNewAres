@@ -60,6 +60,10 @@ namespace DriverScanTester.Services
         internal const byte SCAN_8 = BotConstants.Keyboard.Scan8;
         internal const byte VK_6 = BotConstants.Keyboard.Vk6;
         internal const byte SCAN_6 = BotConstants.Keyboard.Scan6;
+        internal const byte RedPotionKey = VK_6;
+        internal const byte RedPotionScan = SCAN_6;
+        internal const byte WhitePotionKey = VK_7;
+        internal const byte WhitePotionScan = SCAN_7;
         internal const byte VK_A = BotConstants.Keyboard.VkA;
         internal const byte SCAN_A = BotConstants.Keyboard.ScanA;
         internal const byte VK_D = BotConstants.Keyboard.VkD;

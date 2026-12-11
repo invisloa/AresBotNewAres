@@ -2444,7 +2444,9 @@ namespace DriverScanTester.Services
             }
 
             _weightDumpService ??= new LootPriorityWeightDumpService(_memoryService, _log, PausableDelayAsync);
-            bool reserveKeySix = _autoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.VK_6) == true &&
+            bool mageSkillUsesKeySix = _profile.EnableManaRegen ||
+                _autoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.RedPotionKey) == true;
+            bool reserveKeySix = mageSkillUsesKeySix &&
                 _memoryService.GetPlayerClass() is PlayerClass.Mage or PlayerClass.Unknown;
             // Looting starts the dump. A waypoint transition during it must not discard the remaining surplus.
             WeightDumpResult result = await _weightDumpService.TryDumpSurplusAsync(token, reserveKeySix);

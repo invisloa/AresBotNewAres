@@ -9,7 +9,7 @@ namespace DriverScanTester.Services
     /// </summary>
     internal enum WeightDumpPotion
     {
-        /// <summary>White (movement) and red (attack) buff potions — keys 6 and 7.</summary>
+        /// <summary>Red (attack) on key 6 and white (movement) on key 7.</summary>
         Buff = 0,
 
         /// <summary>Mana potions — key 2.</summary>
@@ -38,8 +38,8 @@ namespace DriverScanTester.Services
     ///      <see cref="BotConstants.Repot.LootPriorityWeightDumpKeepManaPotions"/>,
     ///   3. HP potions down to
     ///      <see cref="BotConstants.Repot.LootPriorityWeightDumpKeepHpPotions"/>.
-    /// Buff keys start with the client defaults (6 red, 7 white). Observed consumption
-    /// detects swapped keys and is retained for later dumps on the same attachment.
+    /// Buff keys are fixed at 6 for red and 7 for white. A press that consumes the wrong
+    /// potion disables automatic speed potions for the current attachment.
     ///
     /// Every press is verified against the memory potion counts: a key that does not
     /// consume a potion (buff already active, key bound to a skill, empty slot) is
@@ -52,7 +52,6 @@ namespace DriverScanTester.Services
         private readonly Action<string> _log;
         private readonly Func<int, CancellationToken, Task> _delay;
         private bool _deferralReported;
-        private bool _buffKeysSwapped;
 
         protected virtual DateTime UtcNow => DateTime.UtcNow;
 
@@ -100,10 +99,10 @@ namespace DriverScanTester.Services
         protected virtual void PressManaPotion() => GameInput.PressKey(GameInput.VK_2, GameInput.SCAN_2);
 
         /// <summary>Key 6 — the red (attack) potion on the current client mapping.</summary>
-        protected virtual void PressRedPotion() => GameInput.PressKey(GameInput.VK_6, GameInput.SCAN_6);
+        protected virtual void PressRedPotion() => GameInput.PressKey(GameInput.RedPotionKey, GameInput.RedPotionScan);
 
         /// <summary>Key 7 — the white (movement-speed) potion on the current client mapping.</summary>
-        protected virtual void PressWhitePotion() => GameInput.PressKey(GameInput.VK_7, GameInput.SCAN_7);
+        protected virtual void PressWhitePotion() => GameInput.PressKey(GameInput.WhitePotionKey, GameInput.WhitePotionScan);
 
         internal async Task<WeightDumpResult> TryDumpSurplusAsync(CancellationToken token, bool reserveKeySix = false)
         {
@@ -163,9 +162,9 @@ namespace DriverScanTester.Services
         private async Task<PotionCounts> DumpBuffPotionsAsync(PotionCounts counts, DateTime dumpDeadline, bool reserveKeySix,
             CancellationToken token)
         {
-            (Action Press, int Key)[] keys = reserveKeySix
-                ? [(PressWhitePotion, 7)]
-                : [(PressRedPotion, 6), (PressWhitePotion, 7)];
+            (Action Press, byte Key)[] keys = reserveKeySix
+                ? [(PressWhitePotion, GameInput.WhitePotionKey)]
+                : [(PressRedPotion, GameInput.RedPotionKey), (PressWhitePotion, GameInput.WhitePotionKey)];
             var stalledPresses = new int[keys.Length];
             int presses = 0;
             int maxPresses = BotConstants.Repot.LootPriorityWeightDumpMaxPressesPerType;
@@ -181,31 +180,39 @@ namespace DriverScanTester.Services
                     if (stalledPresses[i] >= maxStalledPresses)
                         continue;
 
-                    counts = ReadPotionCounts();
-                    bool whiteSurplus = counts.White > BotConstants.Repot.LootPriorityWeightDumpKeepWhitePotions;
-                    bool redSurplus = counts.Red > BotConstants.Repot.LootPriorityWeightDumpKeepRedPotions;
-                    bool keyDrinksWhite = (keys[i].Key == 7) != _buffKeysSwapped;
-                    bool canPress = keyDrinksWhite ? whiteSurplus : redSurplus;
-                    if (!canPress)
+                    if (_memoryService.ReadSpeedPotionCounts() is not { } current)
+                        return counts;
+
+                    var (press, key) = keys[i];
+                    counts = counts with { Red = current.Red, White = current.White };
+                    bool hasSurplus = key == GameInput.RedPotionKey
+                        ? counts.Red > BotConstants.Repot.LootPriorityWeightDumpKeepRedPotions
+                        : counts.White > BotConstants.Repot.LootPriorityWeightDumpKeepWhitePotions;
+                    if (!hasSurplus || !_memoryService.CanUseSpeedPotion(key, counts.Red, counts.White))
                         continue;
 
                     PotionCounts before = counts;
-                    if (!TryPressSpeedPotion(keys[i].Press))
+                    if (!TryPressSpeedPotion(press))
                         return counts;
                     pressed = true;
                     presses++;
                     counts = await WaitForConsumptionAsync(WeightDumpPotion.Buff, before, token);
-                    bool whiteConsumed = counts.White < before.White;
-                    bool redConsumed = counts.Red < before.Red;
+                    if (_memoryService.ReadSpeedPotionCounts() is not { } after)
+                        return counts;
+
+                    counts = counts with { Red = after.Red, White = after.White };
+                    bool whiteConsumed = after.White < before.White;
+                    bool redConsumed = after.Red < before.Red;
+                    if (!_memoryService.ObserveSpeedPotionConsumption(key, redConsumed, whiteConsumed))
+                        return counts;
+
                     if (whiteConsumed || redConsumed)
                     {
-                        if (whiteConsumed != redConsumed)
-                            _buffKeysSwapped = (keys[i].Key == 6) == whiteConsumed;
                         stalledPresses[i] = 0;
                     }
                     else if (++stalledPresses[i] == maxStalledPresses)
                     {
-                        _log($"[WeightDump] Buff key {keys[i].Key} consumed nothing after {maxStalledPresses} presses; moving on.");
+                        _log($"[WeightDump] Buff key {GameInput.FormatVirtualKey(key)} consumed nothing after {maxStalledPresses} presses; moving on.");
                     }
 
                     await _delay(BotConstants.Delays.PotionDumpBuffKeyGapMs, token);
@@ -322,10 +329,6 @@ namespace DriverScanTester.Services
                     break;
                 case WeightDumpPotion.Hp:
                     PressHpPotion();
-                    break;
-                case WeightDumpPotion.Buff:
-                    TryPressSpeedPotion(PressRedPotion);
-                    TryPressSpeedPotion(PressWhitePotion);
                     break;
             }
         }

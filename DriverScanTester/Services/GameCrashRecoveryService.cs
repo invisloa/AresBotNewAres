@@ -14,7 +14,8 @@ namespace DriverScanTester.Services
         ConfigurationError,
         DriverUnavailable,
         ProfileStartupRejected,
-        Cancelled
+        Cancelled,
+        RetryLimitReached
     }
 
     internal enum GameAttachmentOutcome
@@ -155,8 +156,9 @@ namespace DriverScanTester.Services
             AresProcessIdentity? crashedClient,
             BotProfile? profile,
             LoginCharacter loginCharacter,
-            CancellationToken token)
-            => RunAsync(new RecoveryClient(crashedGameProcessId, crashedClient), profile, loginCharacter, false, token);
+            CancellationToken token,
+            GameRecoveryRetryPolicy? retryPolicy = null)
+            => RunAsync(new RecoveryClient(crashedGameProcessId, crashedClient), profile, loginCharacter, false, token, retryPolicy);
 
         public Task<GameCrashRecoveryOutcome> StartAutomaticallyAsync(
             BotProfile? profile, LoginCharacter loginCharacter, CancellationToken token)
@@ -164,7 +166,7 @@ namespace DriverScanTester.Services
 
         private async Task<GameCrashRecoveryOutcome> RunAsync(
             RecoveryClient target, BotProfile? profile, LoginCharacter loginCharacter,
-            bool tryInitialStartup, CancellationToken token)
+            bool tryInitialStartup, CancellationToken token, GameRecoveryRetryPolicy? retryPolicy = null)
         {
             if (profile == null)
             {
@@ -191,15 +193,18 @@ namespace DriverScanTester.Services
                         await ReleaseAttachmentAsync(token);
                         return GameCrashRecoveryOutcome.DriverUnavailable;
                     }
-                    _log($"[GameRecovery] Recovery cycle {cycle} started.");
+                    if (retryPolicy != null && !await retryPolicy.TryBeginAttemptAsync(_log, token))
+                        return GameCrashRecoveryOutcome.RetryLimitReached;
 
+                    _log($"[GameRecovery] Recovery cycle {cycle} started.");
                     if (outcome == StartupAttemptOutcome.PreflightBlocked)
                         outcome = await VerifyInitialPreflightAsync(target, profile, token);
 
                     if (outcome == StartupAttemptOutcome.NeedsRecovery)
                         outcome = await TryRecoveryCycleAsync(target, profile, loginCharacter, cycle, token);
 
-                    if (outcome is StartupAttemptOutcome.PreflightBlocked or StartupAttemptOutcome.NeedsRecovery)
+                    if (retryPolicy == null &&
+                        outcome is (StartupAttemptOutcome.PreflightBlocked or StartupAttemptOutcome.NeedsRecovery))
                         await WaitForNextCycleAsync(token);
                 }
 

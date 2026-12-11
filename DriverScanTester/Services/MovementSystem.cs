@@ -1744,15 +1744,6 @@ namespace DriverScanTester.Services
         private bool _speedPotReserveLogged = false;
 
         /// <summary>
-        /// Hotkey currently used for the mage white potion. Starts at key 7 (legacy
-        /// SkillSelectorMageAlliance mapping) and is corrected at runtime when key 7 is
-        /// observed to consume a red potion instead of a white one.
-        /// </summary>
-        private byte _mageWhitePotionVk = GameInput.VK_7;
-        private byte _mageWhitePotionScan = GameInput.SCAN_7;
-        private bool _mageWhitePotionBindingMismatch;
-
-        /// <summary>
         /// Last time the class was resolved for the speed-potion decision. The class never
         /// changes mid-run, so re-reading it every movement tick is unnecessary work.
         /// </summary>
@@ -2334,105 +2325,58 @@ namespace DriverScanTester.Services
         protected virtual Task DelaySpeedPotionAsync(CancellationToken token) =>
             Task.Delay(BotConstants.SpeedPotion.PostPotionDelayMs, token);
 
-        private async Task UseRedAndWhitePotionsAsync(string speedDetail, CancellationToken token)
+        private async Task UseSpeedPotionsAsync(SpeedPotionPlan plan, CancellationToken token)
         {
-            if (!PressSpeedPotion(GameInput.VK_6, GameInput.SCAN_6))
+            if (!_memoryService.TryReserveSpeedPotionRebuff())
                 return;
 
-            ReleaseTurnKey("speed potion wait", preserveWaypointHeading: true);
-            _log($"[Tick {_tickCount}] Speed pot buff missing ({speedDetail}). Pressed key 6.");
-            _log("[Key] 6 (pot1, red)");
-            await DelaySpeedPotionAsync(token);
-            // Re-read both stacks after key 6. Potion key assignments vary between
-            // clients, so key 6 may have consumed the white stack. The original
-            // one-time check above could then let key 7 drink the last white potion.
-            int redPots = _memoryService.GetRedPotionCount();
-            int whitePots = _memoryService.GetWhitePotionCount();
-            if (redPots > BotConstants.Repot.PotionSlotReserve &&
-                whitePots > BotConstants.Repot.PotionSlotReserve)
+            try
             {
-                if (PressSpeedPotion(GameInput.VK_7, GameInput.SCAN_7))
-                    _log("[Key] 7 (pot2, white)");
+                if (plan.PressRed && !await UseSpeedPotionAsync(GameInput.RedPotionKey, GameInput.RedPotionScan, null, token))
+                    return;
+
+                int? mageRunSpeed = plan.WhitePotionOnly ? _memoryService.GetRunSpeed() : null;
+                await UseSpeedPotionAsync(GameInput.WhitePotionKey, GameInput.WhitePotionScan, mageRunSpeed, token);
             }
-            else
+            finally
             {
-                _log($"[Tick {_tickCount}] Skipping key 7 after key 6 left a potion stack at its slot reserve (red={redPots}, white={whitePots}) — keeping the last potion.");
+                _memoryService.ReleaseSpeedPotionRebuff();
             }
         }
 
-        private async Task UseMageWhitePotionAsync(int redPots, int whitePots, bool reserveKeySix, CancellationToken token)
+        private async Task<bool> UseSpeedPotionAsync(byte key, byte scan, int? mageRunSpeed, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (reserveKeySix && _mageWhitePotionBindingMismatch)
-                return;
-
-            int runSpeedBefore = _memoryService.GetRunSpeed();
-            byte potionVk = reserveKeySix ? GameInput.VK_7 : _mageWhitePotionVk;
-            byte potionScan = reserveKeySix ? GameInput.SCAN_7 : _mageWhitePotionScan;
-            if (!PressSpeedPotion(potionVk, potionScan, mageRunSpeedBeforeUse: runSpeedBefore))
-                return;
+            if (_memoryService.ReadSpeedPotionCounts() is not { } before ||
+                !_memoryService.CanUseSpeedPotion(key, before.Red, before.White) ||
+                !PressSpeedPotion(key, scan, mageRunSpeed))
+                return false;
 
             ReleaseTurnKey("speed potion wait", preserveWaypointHeading: true);
-            int potionKey = potionVk == GameInput.VK_6 ? 6 : 7;
-            _log($"[SpeedPot] Mage white pot key {potionKey} pressed at run speed {runSpeedBefore} (red={redPots}, white={whitePots}).");
+            string potion = key == GameInput.RedPotionKey ? "red" : "white";
+            _log($"[Key] {GameInput.FormatVirtualKey(key)} ({potion} potion, red={before.Red}, white={before.White}).");
             await DelaySpeedPotionAsync(token);
 
             var after = _memoryService.ReadSpeedPotionCounts();
-            int runSpeedAfter = _memoryService.GetRunSpeed();
-            _log($"[SpeedPot] Mage white pot press result: key {potionKey}, white {whitePots}->{after?.White.ToString() ?? "unreadable"}, red {redPots}->{after?.Red.ToString() ?? "unreadable"}, runSpeed={runSpeedAfter}.");
-
-            // A confirmed red-potion press cannot establish the white-potion speed.
-            // Only probe the other key when the counts actually show this mix-up.
-            if (after is { } counts && counts.White == whitePots && counts.Red < redPots)
+            if (after is { } counts &&
+                !_memoryService.ObserveSpeedPotionConsumption(key, counts.Red < before.Red, counts.White < before.White))
             {
-                _memoryService.DiscardMageWhitePotionObservation();
-                if (reserveKeySix)
-                {
-                    _mageWhitePotionBindingMismatch = true;
-                    _log("[SpeedPot] Key 6 is assigned to an automatic Mage buff. Bind the white potion to key 7.");
-                    return;
-                }
-
-                byte otherVk = potionVk == GameInput.VK_6 ? GameInput.VK_7 : GameInput.VK_6;
-                byte otherScan = otherVk == GameInput.VK_6 ? GameInput.SCAN_6 : GameInput.SCAN_7;
-                int otherKey = otherVk == GameInput.VK_6 ? 6 : 7;
-
-                token.ThrowIfCancellationRequested();
-                if (_memoryService.GetWhitePotionCount() <= BotConstants.Repot.PotionSlotReserve ||
-                    !PressSpeedPotion(otherVk, otherScan, mageRunSpeedBeforeUse: runSpeedAfter))
-                    return;
-
-                await DelaySpeedPotionAsync(token);
-                var afterProbe = _memoryService.ReadSpeedPotionCounts();
-                runSpeedAfter = _memoryService.GetRunSpeed();
-                _log($"[SpeedPot] Mage white pot check key {otherKey}: white {counts.White}->{afterProbe?.White.ToString() ?? "unreadable"}, red {counts.Red}->{afterProbe?.Red.ToString() ?? "unreadable"}, runSpeed={runSpeedAfter}.");
-
-                if (afterProbe is { } probeCounts && probeCounts.White < counts.White)
-                {
-                    _mageWhitePotionVk = otherVk;
-                    _mageWhitePotionScan = otherScan;
-                    _log($"[SpeedPot] White potion is on key {otherKey} for this client — the mage white-pot key has been switched to {otherKey}.");
-                }
+                if (mageRunSpeed.HasValue)
+                    _memoryService.DiscardMageWhitePotionObservation();
+                return false;
             }
 
-            if (!_memoryService.TryObserveMageWhitePotionSpeed(runSpeedAfter, AutoBuffNow))
+            if (mageRunSpeed.HasValue && !_memoryService.TryObserveMageWhitePotionSpeed(_memoryService.GetRunSpeed(), AutoBuffNow))
                 _log("[SpeedPot] Waiting for a valid post-use run-speed reading before another white-potion press.");
+
+            return after.HasValue;
         }
 
         /// <summary>
         /// Decides which speed-potion keys a class may press.
         ///
-        /// Sorcerer/Mage uses ONLY the white potion: the legacy bot's
-        /// SkillSelectorMageAlliance rebuffed with checkForWhitePotBuff(), while every other
-        /// class called checkForWhiteRed() (keys 6 and 7). The actual white-pot key is verified
-        /// at runtime in the movement loop (it starts on key 7 and switches to key 6 when key 7
-        /// is observed to consume a red potion). An unreadable or unknown class keeps the
-        /// historical two-key behaviour.
-        ///
-        /// The last potion of a CONSUMED type is never drunk
-        /// (<see cref="BotConstants.Repot.PotionSlotReserve"/>). For the mage only the white
-        /// count gates the rebuff, because a mage carrying no red pots (the class never
-        /// drinks them) must still receive the speed buff.
+        /// A Mage plans only the white potion on key 7. Other classes plan red on 6 and white
+        /// on 7 when both stacks have surplus. Each press also checks its inventory counts.
         /// </summary>
         internal static SpeedPotionPlan PlanSpeedPotions(PlayerClass playerClass, int redPots, int whitePots)
         {
@@ -4880,7 +4824,7 @@ namespace DriverScanTester.Services
             PlayerClass playerClass = AllowSpeedPotionBuff && !dotSweepActive
                 ? ResolvePlayerClassForPotions()
                 : PlayerClass.Unknown;
-            bool mageBuffUsesKeySix = AutoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.VK_6) == true;
+            bool mageBuffUsesKeySix = AutoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.RedPotionKey) == true;
             bool speedPotionDue = AllowSpeedPotionBuff && !dotSweepActive &&
                 (!mageBuffUsesKeySix || playerClass != PlayerClass.Unknown) &&
                 (playerClass == PlayerClass.Mage
@@ -4889,17 +4833,7 @@ namespace DriverScanTester.Services
 
             if (speedPotionDue)
             {
-                // Slot reserve: the last potion of a CONSUMED type is never drunk — it must
-                // stay so the inventory slot keeps its place. The 7:red / 8:white mapping is
-                // not pinned down anywhere in code, so for classes that drink both, a reserve
-                // on EITHER type skips both keys — a mapping-independent rule that can never
-                // eat the last potion of the wrong type. Buff is sacrificed to save the slot.
-                //
-                // Sorcerer/Mage drinks ONLY the white potion (key 7): the legacy bot's
-                // SkillSelectorMageAlliance rebuffed with checkForWhitePotBuff() while every
-                // other class called checkForWhiteRed(). The red potion is never consumed by
-                // this class, so its count (often 0) must not gate the white pot either —
-                // otherwise a mage carrying no red pots could never get the speed buff.
+                // Preserve the inventory slot of each speed potion used by this class.
                 int redPots = _memoryService.GetRedPotionCount();
                 int whitePots = _memoryService.GetWhitePotionCount();
                 SpeedPotionPlan plan = PlanSpeedPotions(playerClass, redPots, whitePots);
@@ -4913,16 +4847,10 @@ namespace DriverScanTester.Services
                         _speedPotReserveLogged = true;
                     }
                 }
-                else if (plan.PressRed && plan.PressWhite)
+                else
                 {
                     _speedPotReserveLogged = false;
-                    string speedDetail = $"atkSpd={_combatHandler.LastAttackSpeed}, need!={BotConstants.SpeedPotion.AttackSpeedThreshold}";
-                    await UseRedAndWhitePotionsAsync(speedDetail, token);
-                }
-                else if (plan.PressWhite)
-                {
-                    _speedPotReserveLogged = false;
-                    await UseMageWhitePotionAsync(redPots, whitePots, mageBuffUsesKeySix, token);
+                    await UseSpeedPotionsAsync(plan, token);
                 }
             }
 
