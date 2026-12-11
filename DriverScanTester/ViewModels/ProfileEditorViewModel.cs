@@ -930,6 +930,7 @@ namespace DriverScanTester.ViewModels
                 CompletionMode = s.CompletionMode,
                 ExpectedDestinationMapNumber = s.ExpectedDestinationMapNumber,
                 OperationName = s.OperationName ?? "",
+                SelectRepotRouteByStartPosition = s.SelectRepotRouteByStartPosition,
                 RepotPaths = s.RepotPaths
                     .Select(rp => new BotRouteStep
                     {
@@ -1153,7 +1154,8 @@ namespace DriverScanTester.ViewModels
                     StartMapNumber = step.StartMapNumber,
                     CompletionMode = step.CompletionMode,
                     ExpectedDestinationMapNumber = step.ExpectedDestinationMapNumber,
-                    OperationName = step.OperationName ?? ""
+                    OperationName = step.OperationName ?? "",
+                    SelectRepotRouteByStartPosition = step.SelectRepotRouteByStartPosition
                 };
                 foreach (var rp in step.RepotPaths ?? new List<BotRouteStep>())
                 {
@@ -1489,6 +1491,13 @@ namespace DriverScanTester.ViewModels
 
         /// <summary>Repot paths for a Repot step (cycled on each repot).</summary>
         public ObservableCollection<BotRouteStepViewModel> RepotPaths { get; } = new();
+
+        private bool _selectRepotRouteByStartPosition;
+        public bool SelectRepotRouteByStartPosition
+        {
+            get => _selectRepotRouteByStartPosition;
+            set => SetProperty(ref _selectRepotRouteByStartPosition, value);
+        }
 
         private BotRouteStepViewModel? _selectedRepotPath;
         public BotRouteStepViewModel? SelectedRepotPath

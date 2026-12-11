@@ -488,8 +488,24 @@
                                     </Style>
                                 </GroupBox.Style>
                                 <StackPanel Margin="3">
-                                    <TextBlock Text="The bot uses the NEXT route in this list every time this step runs (wraps back to the first). Repot: walk to the repot point. Path: walk the route once. ExpLoop: hunt the route until repot is needed. With several routes (e.g. repot 1, 2, 3) the step's route group rotates one route per flow cycle, so a Repot group of 3 and an ExpLoop group of 3 stay in sync: cycle 1 = repot 1 + exp 1, cycle 2 = repot 2 + exp 2, cycle 3 = repot 3 + exp 3. The 'Start check' column runs the start-position protection before that route using THAT ROUTE'S OWN start X / start Y / map / tolerance (select the route row and use 'Set from current position' to fill them)."
+                                    <TextBlock Text="Routes rotate in list order by default. Repot and ExpLoop groups of the same size rotate together. Start check runs the selected route's start-position protection. Select a route row and use 'Set from current position' to capture its start coordinates and protection map."
                                                TextWrapping="Wrap" Foreground="Gray" FontSize="10" Margin="0,0,0,6"/>
+
+                                    <CheckBox Content="Choose repot route by start position"
+                                              IsChecked="{Binding SelectedFlowStep.SelectRepotRouteByStartPosition}"
+                                              ToolTip="Set Start map (or the step's Start map), Start X, Start Y and Tolerance. Routes with the same start can still rotate."
+                                              Margin="0,0,0,6">
+                                        <CheckBox.Style>
+                                            <Style TargetType="CheckBox">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding SelectedFlowStep.Type}" Value="Repot">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </CheckBox.Style>
+                                    </CheckBox>
 
                                     <DataGrid ItemsSource="{Binding SelectedFlowStep.StepRoutes}"
                                               SelectedItem="{Binding SelectedFlowStep.SelectedStepRoute}"

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 
 namespace DriverScanTester.Models
 {
@@ -20,6 +21,8 @@ namespace DriverScanTester.Models
     /// </summary>
     public sealed class DestinationValidationContext
     {
+        private readonly DestinationValidationContext[]? _alternatives;
+
         public DestinationValidationContext(
             int expectedMap,
             int? expectedX,
@@ -33,6 +36,15 @@ namespace DriverScanTester.Models
             RadiusTiles = Math.Max(0, radiusTiles);
             Label = string.IsNullOrWhiteSpace(label) ? "destination" : label;
         }
+
+        private DestinationValidationContext(DestinationValidationContext[] alternatives, string label)
+            : this(0, null, null, 0, label)
+        {
+            _alternatives = alternatives;
+        }
+
+        internal static DestinationValidationContext ForAnyOf(DestinationValidationContext[] alternatives, string label)
+            => new(alternatives, label);
 
         /// <summary>Expected map number. Values &lt;= 0 mean "any map".</summary>
         public int ExpectedMap { get; }
@@ -95,6 +107,9 @@ namespace DriverScanTester.Models
             if (!state.HasCoherentState)
                 return false;
 
+            if (_alternatives != null)
+                return _alternatives.Any(alternative => alternative.Matches(state));
+
             if (HasMapExpectation && state.Map != ExpectedMap)
                 return false;
 
@@ -120,6 +135,9 @@ namespace DriverScanTester.Models
         /// <summary>Structured description used in diagnostics.</summary>
         public string Describe()
         {
+            if (_alternatives != null)
+                return $"Label={Label} Alternatives=[{string.Join(", ", _alternatives.Select(alternative => alternative.Describe()))}]";
+
             string map = HasMapExpectation ? ExpectedMap.ToString() : "any";
             string position = HasPositionExpectation
                 ? $"({ExpectedX!.Value},{ExpectedY!.Value})"

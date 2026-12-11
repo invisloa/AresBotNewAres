@@ -92,6 +92,11 @@ namespace DriverScanTester.Services
         /// </summary>
         private int _repotPathIndex;
 
+        // Keep rotation history for each position-based repot step across visits to different starts.
+        private readonly Dictionary<(BotFlowStep Step, int RouteIndex), long> _repotRouteLastUsed = new();
+        private long _repotRouteUseCount;
+        private (BotFlowStep Step, int RouteIndex)? _repotRouteRetry;
+
         /// <summary>
         /// Rotation index per flow step for its route group (<see cref="BotFlowStep.Routes"/>).
         /// Each time a step with a route group completes, its index advances (wrapping
@@ -901,6 +906,9 @@ namespace DriverScanTester.Services
         {
             _flowIndex = 0;
             _repotPathIndex = 0;
+            _repotRouteLastUsed.Clear();
+            _repotRouteUseCount = 0;
+            _repotRouteRetry = null;
             _stepRouteIndex.Clear();
             _routeStartFailure = null;
             _startupRouteEntry = null;
@@ -1165,7 +1173,7 @@ namespace DriverScanTester.Services
                 _teleportRetryCount = 0;
             }
 
-            // 2. Walk to the repot point using the next repot path (cycling).
+            // 2. Walk to the repot point using the selected route.
             var repotPaths = step.RepotPaths ?? new List<BotRouteStep>();
             if (repotPaths.Count == 0)
             {
@@ -1177,8 +1185,6 @@ namespace DriverScanTester.Services
             if (_repotPathIndex < 0 || _repotPathIndex >= repotPaths.Count)
                 _repotPathIndex = 0;
 
-            var repotPath = repotPaths[_repotPathIndex];
-
             if (IsStandingAtRecordedRepotPoint())
             {
                 // The character already stands at the repot point (right next to the shop),
@@ -1188,14 +1194,50 @@ namespace DriverScanTester.Services
                 // shop window was closed mid sequence. Skip the walk, keep the retry budget
                 // clean and continue with the normal sell + buy sequence, exactly like a
                 // fresh repot whose walk just finished here.
-                _log($"[Repot] Character is still at the repot point (map {_repotPointMap}, {_repotPointX:F0},{_repotPointY:F0}) — the walk to the shop is already done; skipping repot path {_repotPathIndex + 1}/{repotPaths.Count} ('{repotPath.PathFile}') and starting the sell/buy sequence again.");
+                _log($"[Repot] Character is still at the repot point (map {_repotPointMap}, {_repotPointX:F0},{_repotPointY:F0}) — the walk to the shop is already done; skipping repot path and starting the sell/buy sequence again.");
                 _moveToRepotRetryCount = 0;
+                _repotRouteRetry = null;
             }
             else
             {
-                _log($"[Repot] Walking to repot point using repot path {_repotPathIndex + 1}/{repotPaths.Count} — '{repotPath.PathFile}'.");
+                int routeIndex = _repotPathIndex;
+                bool retryingSelectedRoute = false;
+                if (step.SelectRepotRouteByStartPosition)
+                {
+                    PositionSyncResult position = await _positionSync.EnsurePositionReadyAsync(
+                        "repot route selection", expectedMap: 0, token);
+                    if (token.IsCancellationRequested || IsDeathRecoveryRequested)
+                        return false;
 
-                if (!await RunRouteStartProtectionAsync(repotPath, "Repot path", token))
+                    if (!position.IsReady)
+                    {
+                        _log($"[Repot] Route selection failed: position is unconfirmed ({position.Kind}: {position.Message}).");
+                        CurrentPhase = BotPhase.Failed;
+                        return false;
+                    }
+
+                    if (_repotRouteRetry is { } retry && retry.Step == step &&
+                        BotStartupActionSelector.ResolveStartMap(repotPaths[retry.RouteIndex].StartMapNumber, step.StartMapNumber) == position.State.Map)
+                    {
+                        routeIndex = retry.RouteIndex;
+                        retryingSelectedRoute = true;
+                    }
+                    else
+                    {
+                        routeIndex = FindRepotRouteAtPosition(step, position.State);
+                        if (routeIndex < 0)
+                        {
+                            _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Check Start map, Start X, Start Y and Tolerance.");
+                            CurrentPhase = BotPhase.Failed;
+                            return false;
+                        }
+                    }
+                }
+
+                var repotPath = repotPaths[routeIndex];
+                _log($"[Repot] Walking to repot point using repot path {routeIndex + 1}/{repotPaths.Count} — '{repotPath.PathFile}'.");
+
+                if (!retryingSelectedRoute && !await RunRouteStartProtectionAsync(repotPath, "Repot path", token))
                     return false;
 
                 var result = await RunRouteOnceAsync(repotPath, "Repot path", token);
@@ -1223,16 +1265,23 @@ namespace DriverScanTester.Services
                     {
                         _log($"[Repot] Could not reach the repot point after {_moveToRepotRetryCount} tries (player likely stuck in the city). Giving up.");
                         _moveToRepotRetryCount = 0;
+                        _repotRouteRetry = null;
                         CurrentPhase = BotPhase.Failed;
                         return false;
                     }
+                    if (step.SelectRepotRouteByStartPosition)
+                        _repotRouteRetry = (step, routeIndex);
                     _log($"[Repot] Could not reach the repot point (attempt {_moveToRepotRetryCount}/{BotConstants.Repot.MaxMoveToRepotRetries}). Retrying.");
                     return false; // stay on this step and retry
                 }
                 _moveToRepotRetryCount = 0;
+                _repotRouteRetry = null;
 
                 // The next repot trip will use the next path in the pool.
-                _repotPathIndex = (_repotPathIndex + 1) % repotPaths.Count;
+                if (step.SelectRepotRouteByStartPosition)
+                    _repotRouteLastUsed[(step, routeIndex)] = ++_repotRouteUseCount;
+                else
+                    _repotPathIndex = (routeIndex + 1) % repotPaths.Count;
 
                 // Remember where the walk ended: the shop is right here, so a repot that has
                 // to be repeated (e.g. the shop window closed mid sequence) continues with the
@@ -3076,8 +3125,9 @@ namespace DriverScanTester.Services
             }
 
             _flowIndex = selection.FlowIndex;
+            int startupRouteIndex = ResolveStartupRouteIndex(selection, observed);
 
-            if (step.Type == BotFlowStepType.Repot)
+            if (step.Type == BotFlowStepType.Repot && !step.SelectRepotRouteByStartPosition)
             {
                 // Alternative repot routes: start with the first matching repot route and let
                 // the existing _repotPathIndex advancement rotate from there.
@@ -3096,13 +3146,14 @@ namespace DriverScanTester.Services
             }
 
             StartupSelectionText = $"flow step {selection.FlowIndex + 1}/{steps.Count}" +
-                                    (selection.RouteIndex >= 0 ? $", route {selection.RouteIndex + 1}" : "") +
+                                    (startupRouteIndex >= 0 ? $", route {startupRouteIndex + 1}" : "") +
                                     $", start map {selection.StartMapNumber}";
 
             _log($"[Startup] Selected {StartupSelectionText}: {DescribeStep(step)}.");
-            _log($"[Startup] Reason: {selection.Reason}");
-            _log($"[Startup] Player location: map {observed.Map}, position ({observed.X},{observed.Y}). Earlier flow steps are not executed on this start; " +
-                 "the route index is initialized for map-based resume and skipped routes are not marked as completed.");
+            _log(SelectsRepotRouteByPosition(step)
+                ? "[Startup] The map matched a Repot step. Repot will select the route from the current position."
+                : $"[Startup] Reason: {selection.Reason}");
+            _log($"[Startup] Player location: map {observed.Map}, position ({observed.X},{observed.Y}). Earlier flow steps are not executed on this start, and skipped routes are not marked as completed.");
 
             return StartupEntryOutcome.Selected;
         }
@@ -3196,11 +3247,11 @@ namespace DriverScanTester.Services
 
             _log($"[Startup] Location confirmed: map {snapshot.Map}, position ({snapshot.X},{snapshot.Y}) (map read {stableReads}x stable).");
 
-            // A configured waypoint start camera must also cover the bounded mini-W refresh
-            // PositionSync may use to prove this location live. The startup route is chosen
-            // by map alone, so its first positional point's angle is already known here —
-            // write it now, before PositionSync can send any W.
-            ApplyStartupRouteStartCameraBeforeWRefresh(snapshot.Map);
+            // Apply the candidate's camera for the refresh only. Navigation still waits
+            // for the validated snapshot and a fresh repot position check.
+            BotStartupSelection selection = BotStartupActionSelector.Select(_profile, snapshot.Map);
+            int routeIndex = ResolveStartupRouteIndex(selection, snapshot);
+            ApplyStartupRouteStartCameraBeforeWRefresh(selection.Step, routeIndex);
 
             // ── 3. Post-transition freshness through the existing PositionSync lifecycle ──
             PositionSyncResult sync;
@@ -3210,9 +3261,10 @@ namespace DriverScanTester.Services
                 _log("[Startup] A position transition is still pending — validating it before any startup decision.");
                 sync = await _positionSync.SynchronizeAsync(snapshot.Map, token);
             }
-            else if (IsStartupLocationAtDeclaredBaseline(snapshot))
+            else if (IsStartupLocationAtDeclaredBaseline(snapshot) ||
+                     (SelectsRepotRouteByPosition(selection.Step) && routeIndex >= 0))
             {
-                _log("[Startup] The player stands on the profile's configured start location — no post-transition freshness proof is needed.");
+                _log("[Startup] The player stands at a configured start location — no post-transition freshness proof is needed.");
                 sync = await _positionSync.EnsurePositionReadyAsync(
                     "startup location detection",
                     snapshot.Map,
@@ -3273,25 +3325,22 @@ namespace DriverScanTester.Services
             return sync.State;
         }
 
-        /// <summary>
-        /// Writes the startup route's first positional waypoint start camera BEFORE any
-        /// position-freshness W refresh is sent. The startup route is selected by the
-        /// confirmed map only, so this cannot depend on the not-yet-verified position.
-        /// Without it the mini-W refresh at startup is the first W of the run and it would
-        /// be pressed on the previous camera, violating the "start camera before W"
-        /// contract before the path even starts.
-        /// </summary>
-        private void ApplyStartupRouteStartCameraBeforeWRefresh(int map)
+        private int ResolveStartupRouteIndex(BotStartupSelection selection, PlayerStateSnapshot state)
+            => SelectsRepotRouteByPosition(selection.Step)
+                ? FindRepotRouteAtPosition(selection.Step!, state)
+                : selection.RouteIndex;
+
+        // Set the candidate route's camera before the mini-W position refresh at startup.
+        private void ApplyStartupRouteStartCameraBeforeWRefresh(BotFlowStep? step, int routeIndex)
         {
-            BotStartupSelection selection = BotStartupActionSelector.Select(_profile, map);
-            if (!selection.HasSelection || selection.Step == null)
+            if (step == null)
                 return;
 
-            List<BotRouteStep>? routes = BotStartupActionSelector.GetCandidateRoutes(selection.Step);
-            if (selection.RouteIndex < 0 || routes == null || selection.RouteIndex >= routes.Count)
+            List<BotRouteStep>? routes = BotStartupActionSelector.GetCandidateRoutes(step);
+            if (routeIndex < 0 || routes == null || routeIndex >= routes.Count)
                 return;
 
-            BotRouteStep? route = routes[selection.RouteIndex];
+            BotRouteStep? route = routes[routeIndex];
             if (route == null || string.IsNullOrWhiteSpace(route.PathFile))
                 return;
 
@@ -3599,17 +3648,19 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Destination evidence for a town arrival. The profile's start baseline is the
-        /// known town position (see <see cref="BotProfile.EnableStartPositionCheck"/>): the
-        /// town teleport can stay on the SAME map and return the player to the same spawn,
-        /// so a map change or a coordinate delta cannot be the only acceptance signal.
-        /// Reusing the fixed synchronization radius keeps the user-configurable start
-        /// tolerance out of the freshness decision. Profiles without a configured town
-        /// baseline keep the legacy context-free behavior (a changed response to W or a
-        /// position clearly outside the pre-teleport neighbourhood).
+        /// Position-based repot steps accept any of their configured starts as town
+        /// arrival evidence. Other steps use the profile's town baseline when configured.
         /// </summary>
         private DestinationValidationContext? CreateTownDestinationValidationContext()
         {
+            if (GetNextRepotStep() is { SelectRepotRouteByStartPosition: true, RepotPaths: { } paths } step)
+            {
+                var starts = paths.Select(route => CreateRepotRouteStartContext(step, route))
+                    .OfType<DestinationValidationContext>()
+                    .ToArray();
+                return DestinationValidationContext.ForAnyOf(starts, "configured repot starts");
+            }
+
             if (!_profile.EnableStartPositionCheck)
                 return null;
 
@@ -3626,14 +3677,80 @@ namespace DriverScanTester.Services
                 "town start position (profile)");
         }
 
-        /// <summary>
-        /// Applies the next repot path's first-waypoint start camera before the mandatory
-        /// town-teleport W refresh. The refresh W is physically pressed right after the
-        /// teleport, i.e. before the repot path is selected — without this it runs on the
-        /// yaw left over from the exp route (reported: 172° instead of the repot 89°).
-        /// </summary>
+        private BotFlowStep? GetNextRepotStep()
+        {
+            var steps = _profile.FlowSteps;
+            if (steps == null || steps.Count == 0)
+                return null;
+
+            int current = _flowIndex >= 0 && _flowIndex < steps.Count ? _flowIndex : 0;
+            for (int offset = 0; offset < steps.Count; offset++)
+            {
+                var step = steps[(current + offset) % steps.Count];
+                if (step?.Type == BotFlowStepType.Repot)
+                    return step;
+            }
+
+            return null;
+        }
+
+        private static bool SelectsRepotRouteByPosition(BotFlowStep? step)
+            => step is { Type: BotFlowStepType.Repot, SelectRepotRouteByStartPosition: true };
+
+        private static DestinationValidationContext? CreateRepotRouteStartContext(BotFlowStep step, BotRouteStep? route)
+        {
+            if (route == null || string.IsNullOrWhiteSpace(route.PathFile) || route.StartPositionTolerance < 0 ||
+                (route.StartPositionX == 0 && route.StartPositionY == 0))
+                return null;
+
+            int map = BotStartupActionSelector.ResolveStartMap(route.StartMapNumber, step.StartMapNumber);
+            return map > 0
+                ? DestinationValidationContext.ForPosition(map, route.StartPositionX, route.StartPositionY,
+                    route.StartPositionTolerance, route.PathFile)
+                : null;
+        }
+
+        private int FindRepotRouteAtPosition(BotFlowStep step, PlayerStateSnapshot state)
+        {
+            if (!state.HasCoherentState || step.RepotPaths == null)
+                return -1;
+
+            int bestIndex = -1;
+            double bestDistance = double.PositiveInfinity;
+            long bestLastUsed = long.MaxValue;
+            for (int i = 0; i < step.RepotPaths.Count; i++)
+            {
+                var start = CreateRepotRouteStartContext(step, step.RepotPaths[i]);
+                if (start == null || !start.Matches(state))
+                    continue;
+
+                double dx = (double)state.X - start.ExpectedX!.Value;
+                double dy = (double)state.Y - start.ExpectedY!.Value;
+                double distance = dx * dx + dy * dy;
+                long lastUsed = _repotRouteLastUsed.GetValueOrDefault((step, i));
+                if (distance < bestDistance || (distance == bestDistance && lastUsed < bestLastUsed))
+                {
+                    bestIndex = i;
+                    bestDistance = distance;
+                    bestLastUsed = lastUsed;
+                }
+            }
+
+            return bestIndex;
+        }
+
         private void ApplyRepotStartCameraBeforeTownTeleportWRefresh()
         {
+            if (GetNextRepotStep() is { SelectRepotRouteByStartPosition: true } positionBasedStep)
+            {
+                // This reading only informs camera setup for W. The post-W position
+                // decides which route the bot walks.
+                int candidate = FindRepotRouteAtPosition(positionBasedStep, _positionSync.CaptureCurrentState());
+                if (candidate >= 0)
+                    ApplyRouteStartCameraBeforeWRefresh(positionBasedStep.RepotPaths[candidate], "TeleportToCity");
+                return;
+            }
+
             var repotStep = _profile.FlowSteps?.FirstOrDefault(
                 step => step != null && step.Type == BotFlowStepType.Repot);
             var routes = repotStep?.RepotPaths;
@@ -3669,6 +3786,7 @@ namespace DriverScanTester.Services
             byte scan = (byte)_profile.TeleportScanCode;
 
             _lastTownTeleportSync = null;
+            _repotRouteRetry = null;
             _positionSync.MarkTransitionImminent("TeleportToCity", requireWRefresh: true);
 
             bool arrived;

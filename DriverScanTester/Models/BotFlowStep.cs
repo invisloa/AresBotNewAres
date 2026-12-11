@@ -122,6 +122,9 @@ namespace DriverScanTester.Models
         public string OperationName { get; set; } = "";
 
         // ── Repot only ──
+        /// <summary>Find the closest configured start on the current map and rotate among its matching routes.</summary>
+        public bool SelectRepotRouteByStartPosition { get; set; }
+
         /// <summary>
         /// The pool of paths to the repot location. On every repot trip the bot uses the
         /// next path in this list, wrapping around, so the repot route is rotated.

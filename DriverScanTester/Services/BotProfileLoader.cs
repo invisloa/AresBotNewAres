@@ -241,6 +241,15 @@ namespace DriverScanTester.Services
                                         continue;
                                     }
                                     ValidatePathStep(errors, repotStep, repotLabel);
+                                    if (step.SelectRepotRouteByStartPosition)
+                                    {
+                                        if (BotStartupActionSelector.ResolveStartMap(repotStep.StartMapNumber, step.StartMapNumber) == 0)
+                                            errors.Add($"{repotLabel}: set the starting map on the route or step for position-based selection.");
+                                        if (repotStep.StartPositionX == 0 && repotStep.StartPositionY == 0)
+                                            errors.Add($"{repotLabel}: set Start X and Start Y for position-based selection.");
+                                        if (repotStep.StartPositionTolerance < 0 && !repotStep.StartCheckEnabled)
+                                            errors.Add($"{repotLabel}: start position tolerance cannot be negative.");
+                                    }
                                 }
                             }
                             break;

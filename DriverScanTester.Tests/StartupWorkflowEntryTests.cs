@@ -1129,6 +1129,110 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task PositionBasedRepotRotatesAlternativesEvenWhenTownStartsAlternate()
+        {
+            string[] paths = [CreateArrivalPathFile(465, 513), CreateArrivalPathFile(465, 513), CreateArrivalPathFile(589, 558)];
+            try
+            {
+                var profile = CotProfile("startup-unused-exp.json");
+                profile.DryRunRepot = true;
+                var step = profile.FlowSteps[0];
+                step.StartMapNumber = 35;
+                step.SelectRepotRouteByStartPosition = true;
+                step.RepotPaths =
+                [
+                    new() { PathFile = paths[0], StartPositionX = 465, StartPositionY = 513 },
+                    new() { PathFile = paths[1], StartPositionX = 465, StartPositionY = 513 },
+                    new() { PathFile = paths[2], StartPositionX = 589, StartPositionY = 558 }
+                ];
+                var memory = new FakeMemory { Map = 35, X = 589, Y = 558, InCity = true };
+                var rig = CreateRig(profile, memory);
+
+                Assert.Equal("Selected", await ApplyStartupSelectionAsync(rig.Coordinator));
+                Assert.Contains("route 3", rig.Coordinator.StartupSelectionText);
+
+                foreach (int expectedIndex in new[] { 2, 0, 2, 1, 2, 0 })
+                {
+                    var expectedRoute = step.RepotPaths[expectedIndex];
+                    memory.X = (short)expectedRoute.StartPositionX;
+                    memory.Y = (short)expectedRoute.StartPositionY;
+                    var task = (Task<bool>)ExecuteFlowStepMethod.Invoke(rig.Coordinator, [step, CancellationToken.None])!;
+                    Assert.True(await task);
+                    Assert.Contains(expectedRoute.PathFile, rig.Log.Last(line => line.Contains("Walking to repot point")));
+                }
+
+                Assert.Equal(0, rig.TownTeleports);
+            }
+            finally
+            {
+                foreach (string path in paths)
+                    File.Delete(Path.Combine(SaveDirectory, path));
+            }
+        }
+
+        [Fact]
+        public async Task PositionBasedRepotUsesTheRefreshedTownStartAfterTeleport()
+        {
+            string arrivalPath = CreateArrivalPathFile(589, 558);
+            try
+            {
+                var profile = CotProfile("startup-unused-exp.json");
+                profile.DryRunRepot = true;
+                profile.ProtectionMapNumber = 35;
+                profile.EnableStartPositionCheck = true;
+                profile.StartPositionX = 465;
+                profile.StartPositionY = 513;
+                var step = profile.FlowSteps[0];
+                step.SelectRepotRouteByStartPosition = true;
+                step.RepotPaths =
+                [
+                    new() { PathFile = "wrong-start.json", StartMapNumber = 35, StartPositionX = 465, StartPositionY = 513 },
+                    new() { PathFile = arrivalPath, StartMapNumber = 35, StartPositionX = 589, StartPositionY = 558 }
+                ];
+                var memory = new FakeMemory { Map = 36 };
+                var rig = CreateRig(profile, memory, (m, _) => { m.X = 589; m.Y = 558; });
+                rig.Coordinator.TownTeleportOverride = _ =>
+                {
+                    memory.InCity = true;
+                    memory.Map = 35;
+                    memory.X = 465;
+                    memory.Y = 513;
+                    return Task.FromResult(true);
+                };
+
+                var task = (Task<bool>)ExecuteFlowStepMethod.Invoke(rig.Coordinator, [step, CancellationToken.None])!;
+                Assert.True(await task);
+                Assert.Equal(1, rig.Nudges);
+                Assert.Contains(arrivalPath, rig.Log.Last(line => line.Contains("Walking to repot point")));
+            }
+            finally
+            {
+                File.Delete(Path.Combine(SaveDirectory, arrivalPath));
+            }
+        }
+
+        [Fact]
+        public async Task PositionBasedRepotStopsWhenNoConfiguredStartMatches()
+        {
+            var profile = CotProfile("startup-unused-exp.json");
+            var step = profile.FlowSteps[0];
+            step.SelectRepotRouteByStartPosition = true;
+            step.RepotPaths =
+            [
+                new() { PathFile = "other-location.json", StartMapNumber = 35, StartPositionX = 465, StartPositionY = 513 },
+                new() { PathFile = "other-map.json", StartMapNumber = 36, StartPositionX = 589, StartPositionY = 558 }
+            ];
+            var rig = CreateRig(profile, new FakeMemory { Map = 35, X = 589, Y = 558, InCity = true });
+
+            var task = (Task<bool>)ExecuteFlowStepMethod.Invoke(rig.Coordinator, [step, CancellationToken.None])!;
+            Assert.False(await task);
+            Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
+            Assert.Contains(rig.Log, line => line.Contains("No route start matches"));
+            Assert.DoesNotContain(rig.Log, line => line.Contains("Walking to repot point"));
+            Assert.Equal(0, rig.TownTeleports);
+        }
+
+        [Fact]
         public async Task StopThenExplicitStartRunsTheStartupDetectionAgainWithTheNewPosition()
         {
             string pathFile = CreateCsvPathFile();
@@ -1306,15 +1410,15 @@ namespace DriverScanTester.Tests
         /// Creates a 2-point path that already ends on the simulated player position (100,100),
         /// so the existing route runner completes it without any simulated walking.
         /// </summary>
-        private static string CreateArrivalPathFile()
+        private static string CreateArrivalPathFile(int x = 100, int y = 100)
         {
             Directory.CreateDirectory(SaveDirectory);
             string fileName = $"StartupEntryArrival_{Guid.NewGuid():N}.json";
             File.WriteAllText(
                 Path.Combine(SaveDirectory, fileName),
                 "{\"Name\":\"startup-entry-arrival\",\"Points\":[" +
-                "{\"X\":100,\"Y\":100,\"Precision\":2,\"Mode\":0,\"ZoneRestriction\":1}," +
-                "{\"X\":100,\"Y\":101,\"Precision\":2,\"Mode\":0,\"ZoneRestriction\":1}]}");
+                $"{{\"X\":{x},\"Y\":{y},\"Precision\":2,\"Mode\":0,\"ZoneRestriction\":1}}," +
+                $"{{\"X\":{x},\"Y\":{y + 1},\"Precision\":2,\"Mode\":0,\"ZoneRestriction\":1}}]}}");
             return fileName;
         }
 
