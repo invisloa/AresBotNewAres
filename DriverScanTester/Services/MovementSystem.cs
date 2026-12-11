@@ -4232,8 +4232,8 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            _log($"[CombatGateReturn] UNSTUCK attempt={attempts} — starting the standard combat unstuck (reverse-diagonal recovery).");
-            StartCombatUnstuck(x, y);
+            _log($"[CombatGateReturn] UNSTUCK attempt={attempts} — starting combat unstuck.");
+            await StartCombatUnstuckAsync(x, y, token);
             await Task.Delay(BotConstants.CombatGateReturn.FailureSettleMs, CancellationToken.None);
         }
 
@@ -8367,7 +8367,7 @@ namespace DriverScanTester.Services
             ResetActionStuckTracking();
         }
 
-        private void FinishSpecialRecovery(Waypoint target, bool succeeded)
+        private void FinishSpecialRecovery(Waypoint target, bool succeeded, bool retracedWaypointLeg = false)
         {
             _waypointMobRecovery?.Stop();
             _waypointMobRecovery = null;
@@ -8382,10 +8382,8 @@ namespace DriverScanTester.Services
             if (succeeded)
             {
                 ResetBearingState();
-                // A return positions us for another attempt at the same leg.
-                // Nearest-segment resync could immediately undo that choice.
-                _routeResyncPendingAfterCombat =
-                    target.StuckRecoveryType != WaypointStuckRecoveryType.ReturnToLastReachedWaypoint;
+                // Let normal arrival processing consume the retraced waypoint next tick.
+                _routeResyncPendingAfterCombat = !retracedWaypointLeg;
                 if (!_routeResyncPendingAfterCombat)
                     _lastNavigationProgressTime = DateTime.UtcNow;
             }
@@ -8607,7 +8605,7 @@ namespace DriverScanTester.Services
             string source)
         {
             token.ThrowIfCancellationRequested();
-            if (Volatile.Read(ref _stopRequested) != 0 || IsNavigationStuck)
+            if (Volatile.Read(ref _stopRequested) != 0 || IsNavigationStuck || _isCityStuckFatal)
                 return;
 
             if (StopOnNavigationStuck)
@@ -8630,35 +8628,31 @@ namespace DriverScanTester.Services
 
             CaptureStuckScreenshot();
 
-            // This branch deliberately remains the direct legacy path. Do not put
-            // special-recovery preparation before it: Default must have the same
-            // escalation/counter/reverse-diagonal behavior as current master.
-            if (!_enableWaypointSpecialRecoveries ||
-                target.StuckRecoveryType == WaypointStuckRecoveryType.Default)
+            if (!_enableWaypointSpecialRecoveries)
             {
                 StartReverseDiagonalRecovery(currX, currY, target, token, tryCorner: true);
                 return;
             }
 
-            bool returnToLastReached = target.StuckRecoveryType == WaypointStuckRecoveryType.ReturnToLastReachedWaypoint;
-            var blockedPoint = (target.X, target.Y);
-            bool alreadyAttempted = returnToLastReached
-                ? !_waypointReturnsAttempted.Add(blockedPoint)
-                : _specialRecoveryAttempted;
-            if (alreadyAttempted)
+            if (target.StuckRecoveryType is WaypointStuckRecoveryType.Default or WaypointStuckRecoveryType.ReturnToLastReachedWaypoint)
+            {
+                var fallbackPosition = await TryRetraceWaypointLegAsync((currX, currY), target, token);
+                if (fallbackPosition is { } position)
+                    StartReverseDiagonalRecovery(position.X, position.Y, target, token, tryCorner: true);
+                return;
+            }
+
+            if (_specialRecoveryAttempted)
             {
                 _log("[WaypointRecovery] Special recovery already attempted at this stuck location with no real progress — using standard unstuck.");
                 StartReverseDiagonalRecovery(currX, currY, target, token, tryCorner: true);
                 return;
             }
 
-            if (!returnToLastReached)
-            {
-                _specialRecoveryAttempted = true;
-                _specialRecoveryAnchor = (currX, currY);
-                _specialRecoveryTargetX = target.X;
-                _specialRecoveryTargetY = target.Y;
-            }
+            _specialRecoveryAttempted = true;
+            _specialRecoveryAnchor = (currX, currY);
+            _specialRecoveryTargetX = target.X;
+            _specialRecoveryTargetY = target.Y;
             _log($"[WaypointRecovery] Stuck at waypoint ({target.X:F1},{target.Y:F1}), configured={target.StuckRecoveryType}, source={source}.");
 
             if (target.StuckRecoveryType == WaypointStuckRecoveryType.Repot)
@@ -8702,11 +8696,7 @@ namespace DriverScanTester.Services
             bool succeeded = false;
             try
             {
-                if (returnToLastReached)
-                {
-                    succeeded = await ReturnToLastReachedWaypointAsync(token);
-                }
-                else if (WaypointRecoveryExecutor != null)
+                if (WaypointRecoveryExecutor != null)
                 {
                     succeeded = target.StuckRecoveryType == WaypointStuckRecoveryType.Operation
                         ? await WaypointRecoveryExecutor.RunOperationAsync(target.StuckRecoveryOperation, token)
@@ -8742,69 +8732,113 @@ namespace DriverScanTester.Services
             }
 
             FinishSpecialRecovery(target, succeeded: false);
-            if (returnToLastReached)
-            {
-                if (MobGroupingPausePredicate?.Invoke() == true)
-                {
-                    _waypointReturnsAttempted.Remove(blockedPoint);
-                    return;
-                }
-
-                // The return may have gotten partway. Use the real position for
-                // the fallback and let the main loop handle any map transition.
-                PlayerStateSnapshot current = _memoryService.GetPlayerStateSnapshot();
-                if (!current.HasCoherentState || current.Map != _currentMapId)
-                    return;
-                currX = current.X;
-                currY = current.Y;
-            }
-
             _log("[WaypointRecovery] Special recovery failed — falling back to standard unstuck.");
             StartReverseDiagonalRecovery(currX, currY, target, token);
         }
 
-        private async Task<bool> ReturnToLastReachedWaypointAsync(CancellationToken token)
+        // A position means the existing unstuck routine can start there. A null result
+        // means the retrace succeeded or movement needs to stay stopped.
+        private async Task<(float X, float Y)?> TryRetraceWaypointLegAsync(
+            (float X, float Y) stuckPosition, Waypoint target, CancellationToken token)
         {
-            if (_lastReachedWaypoint is not { } previous)
+            if (_lastReachedWaypoint is not { } previous || (previous.X, previous.Y) == (target.X, target.Y))
+                return stuckPosition;
+
+            var blockedPoint = (target.X, target.Y);
+            if (!_waypointReturnsAttempted.Add(blockedPoint))
             {
-                _log("[WaypointRecovery] No waypoint has been reached on this route yet.");
-                return false;
+                _log("[WaypointRecovery] Waypoint retrace already attempted for this point — using standard unstuck.");
+                return stuckPosition;
             }
 
             int map = _currentMapId;
             PlayerStateSnapshot state = _memoryService.GetPlayerStateSnapshot();
-            if (map <= 0 || !state.HasCoherentState || state.Map != map ||
-                MobGroupingPausePredicate?.Invoke() == true)
-                return false;
-
-            float threshold = Math.Min(GetEffectiveWaypointReachThreshold(previous), BotConstants.WaypointThresholds.Accurate);
-            float bestDistance = GeometryUtils.Distance(state.X, state.Y, previous.X, previous.Y);
-            if (bestDistance <= threshold)
-                return false;
+            if ((map > 0 && state.MapReadSucceeded && state.Map != map) || MobGroupingPausePredicate?.Invoke() == true)
+            {
+                StopMoving();
+                _waypointReturnsAttempted.Remove(blockedPoint);
+                ReleaseRecoveryOwnership("waypoint retrace deferred");
+                return null;
+            }
+            if (map <= 0 || !state.HasCoherentState)
+                return stuckPosition;
 
             _log($"[WaypointRecovery] Returning to last reached waypoint ({previous.X:F1},{previous.Y:F1}).");
-            token.ThrowIfCancellationRequested();
+            PrepareSpecialRecovery(target);
             ClearStartCameraAngleApplication();
             ResetBearingState();
-            ApplyCameraBearing(GeometryUtils.GetBearingToTargetDeg(state.X, state.Y, previous.X, previous.Y));
-            if (!TryStartMoving())
-                return false;
+            float exactThreshold = Math.Max(GeometryUtils.GetWaypointReachThreshold(MovementPrecision.Exact),
+                BotConstants.Movement.ExactMinThreshold);
+            bool succeeded = false;
+            bool interrupted;
+            try
+            {
+                if (await WalkWaypointRecoveryLegAsync(previous, exactThreshold, map, token))
+                {
+                    StopMoving();
+                    _log($"[WaypointRecovery] Retrying blocked waypoint ({target.X:F1},{target.Y:F1}).");
+                    succeeded = await WalkWaypointRecoveryLegAsync(target, GetEffectiveWaypointReachThreshold(target), map, token);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log($"[WaypointRecovery] Waypoint retrace threw: {ex.Message}");
+            }
+            finally
+            {
+                interrupted = !_isWaypointSpecialRecoveryActive;
+                if (!interrupted)
+                    FinishSpecialRecovery(target, succeeded, retracedWaypointLeg: true);
+            }
 
+            token.ThrowIfCancellationRequested();
+            if (interrupted || Volatile.Read(ref _stopRequested) != 0)
+                return null;
+
+            if (succeeded)
+            {
+                _log("[WaypointRecovery] Waypoint retrace succeeded — resuming original route.");
+                return null;
+            }
+
+            if (MobGroupingPausePredicate?.Invoke() == true)
+            {
+                _waypointReturnsAttempted.Remove(blockedPoint);
+                return null;
+            }
+
+            // Either leg may have moved before timing out. Use the live position for
+            // the escape and leave any map change to the main loop.
+            state = _memoryService.GetPlayerStateSnapshot();
+            if (!state.HasCoherentState || state.Map != map)
+                return null;
+
+            _log("[WaypointRecovery] Waypoint retrace failed — falling back to standard unstuck.");
+            return (state.X, state.Y);
+        }
+
+        private async Task<bool> WalkWaypointRecoveryLegAsync(
+            Waypoint waypoint, float threshold, int map, CancellationToken token)
+        {
             var timer = Stopwatch.StartNew();
+            float bestDistance = float.MaxValue;
             long lastProgressMs = 0;
+            int? appliedAngleBits = null;
             while (timer.ElapsedMilliseconds < BotConstants.WaypointRecovery.ReturnToLastReachedTimeoutMs)
             {
-                await Task.Delay(BotConstants.Combat.CombatRepositionPollMs, token);
-                if (!_isMovingForward || Volatile.Read(ref _stopRequested) != 0 ||
-                    MobGroupingPausePredicate?.Invoke() == true)
+                token.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref _stopRequested) != 0 || !_isWaypointSpecialRecoveryActive ||
+                    MobGroupingPausePredicate?.Invoke() == true ||
+                    (_lootNavigationBarrierHoldsInput && !IsCombatRecoveryMovementStillValid()) ||
+                    (appliedAngleBits.HasValue && !_isMovingForward))
                     return false;
 
-                state = _memoryService.GetPlayerStateSnapshot();
+                PlayerStateSnapshot state = _memoryService.GetPlayerStateSnapshot();
                 if (state.MapReadSucceeded && state.Map != map)
                     return false;
                 if (state.HasCoherentState)
                 {
-                    float distance = GeometryUtils.Distance(state.X, state.Y, previous.X, previous.Y);
+                    float distance = GeometryUtils.Distance(state.X, state.Y, waypoint.X, waypoint.Y);
                     if (distance <= threshold)
                         return true;
                     if (distance < bestDistance - 0.5f)
@@ -8812,10 +8846,23 @@ namespace DriverScanTester.Services
                         bestDistance = distance;
                         lastProgressMs = timer.ElapsedMilliseconds;
                     }
+
+                    float bearing = GeometryUtils.GetBearingToTargetDeg(state.X, state.Y, waypoint.X, waypoint.Y);
+                    int angleBits = BitConverter.SingleToInt32Bits(GeometryUtils.ConvertBearingToRadians(bearing));
+                    if (appliedAngleBits != angleBits)
+                    {
+                        bool angleApplied = _wKeyCameraController?.TrySetCameraAngleBits(angleBits) ??
+                            _memoryService.TrySetCameraAngleBits(angleBits);
+                        if (!angleApplied || (!appliedAngleBits.HasValue && !TryStartMoving()))
+                            return false;
+                        appliedAngleBits = angleBits;
+                    }
                 }
 
                 if (timer.ElapsedMilliseconds - lastProgressMs >= BotConstants.Movement.NoProgressTimeoutMs)
                     return false;
+
+                await Task.Delay(BotConstants.Combat.CombatRepositionPollMs, token);
             }
 
             return false;
@@ -9013,13 +9060,15 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Standard unstuck for the combat case: an unreachable / not-dying mob triggers
-        /// the same reverse-diagonal recovery as a movement stuck, so the player really
-        /// walks away from the spot instead of just TABbing. The recovery runs
-        /// uninterrupted (combat is suppressed via <see cref="_isUnstuckRoutineActive"/>).
+        /// An unreachable mob can trigger the same waypoint retrace and escape as a
+        /// navigation stall. Combat is suppressed while recovery owns movement.
         /// </summary>
-        private void StartCombatUnstuck(float currX, float currY)
+        private async Task StartCombatUnstuckAsync(float currX, float currY, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
+            if (Volatile.Read(ref _stopRequested) != 0 || _isCityStuckFatal)
+                return;
+
             CancelMobGrouping("combat unstuck started");
             ReleaseCombatKeys();
 
@@ -9036,7 +9085,7 @@ namespace DriverScanTester.Services
                 _combatRecoveryMovementDeniedLogged = false;
             }
 
-            // Start reverse-diagonal recovery under a mandatory loot hold only after the
+            // Start physical recovery under a mandatory loot hold only after the
             // exact Deferred request hands over input. A refusal counts toward the denial limit.
             if (_lootNavigationBarrierHoldsInput && !TryBeginCombatRecoveryMovement("combat unstuck"))
             {
@@ -9060,22 +9109,41 @@ namespace DriverScanTester.Services
             Waypoint target = _waypoints.Count > 0
                 ? _waypoints.Peek()
                 : new Waypoint(Waypoint2.X, Waypoint2.Y, GlobalPrecision, BotMode.OnlyMove);
-            _log("[Combat] Unreachable mob — starting standard unstuck (reverse-diagonal recovery).");
+            _log("[Combat] Unreachable mob — starting combat unstuck.");
 
-            CaptureStuckScreenshot();
-            // A repeated physical recovery at the same obstacle can also be a corner
-            // during combat, even if navigation never got to press W at that position.
-            bool nearPreviousStuck = _lastStuckAttemptPos is { } previous &&
-                target.X == _navigationProgressTargetX && target.Y == _navigationProgressTargetY &&
-                GeometryUtils.Distance(currX, currY, previous.X, previous.Y) <= CotCornerRetryDistance;
-            StartReverseDiagonalRecovery(currX, currY, target, tryCorner: nearPreviousStuck);
-            if (_reverseDiagonalRecovery.IsActive)
-                _combatManaReverseStart = (currX, currY);
+            try
+            {
+                AcquireRecoveryOwnership($"combat unstuck at ({currX:F0},{currY:F0})");
+                if (LootCollectionStillOwnsInput())
+                {
+                    LogRecoveryDeferredForLoot();
+                    return;
+                }
 
-            // The recovery never started (fatal route / loot collection still owns input):
-            // drop the authorization immediately so no input owner is left dangling.
-            if (!_reverseDiagonalRecovery.IsActive)
-                EndCombatRecoveryMovement("reverse diagonal did not start");
+                CaptureStuckScreenshot();
+                if (_enableWaypointSpecialRecoveries && _waypoints.Count > 0 &&
+                    target.StuckRecoveryType is WaypointStuckRecoveryType.Default or WaypointStuckRecoveryType.ReturnToLastReachedWaypoint)
+                {
+                    var fallbackPosition = await TryRetraceWaypointLegAsync((currX, currY), target, token);
+                    if (fallbackPosition is not { } position ||
+                        (_combatRecoveryMovementAuthorized && !IsCombatRecoveryMovementStillValid()))
+                        return;
+                    (currX, currY) = position;
+                }
+
+                // A repeated combat stall in the same spot can use the corner escape.
+                bool nearPreviousStuck = _lastStuckAttemptPos is { } previous &&
+                    target.X == _navigationProgressTargetX && target.Y == _navigationProgressTargetY &&
+                    GeometryUtils.Distance(currX, currY, previous.X, previous.Y) <= CotCornerRetryDistance;
+                StartReverseDiagonalRecovery(currX, currY, target, token, tryCorner: nearPreviousStuck);
+                if (_reverseDiagonalRecovery.IsActive)
+                    _combatManaReverseStart = (currX, currY);
+            }
+            finally
+            {
+                if (!_reverseDiagonalRecovery.IsActive)
+                    EndCombatRecoveryMovement("combat unstuck finished without reverse diagonal");
+            }
         }
 
         /// <summary>
@@ -9134,7 +9202,7 @@ namespace DriverScanTester.Services
                 _log($"[Combat] Reposition not needed — start=({currX:F1},{currY:F1}) is already inside the waypoint reach threshold " +
                      $"(target=({target.X:F1},{target.Y:F1}), initialDistance={initialDistance:F2}, reachThreshold={reachThreshold:F2}); " +
                      "starting standard unstuck to leave the unreachable target's position.");
-                StartCombatUnstuck(currX, currY);
+                await StartCombatUnstuckAsync(currX, currY, token);
                 return;
             }
 
@@ -9167,7 +9235,7 @@ namespace DriverScanTester.Services
                 _repositionRetryCount = 0;
                 _lastRepositionPos = null;
                 _log($"[Combat] {REPOSITION_MAX_ATTEMPTS} reposition attempts without escaping the broken target — starting standard unstuck.");
-                StartCombatUnstuck(currX, currY);
+                await StartCombatUnstuckAsync(currX, currY, token);
                 return;
             }
 
@@ -9331,7 +9399,7 @@ namespace DriverScanTester.Services
             if (action == CombatAction.Unstuck)
             {
                 BlockDotOpeningForRecovery("combat unstuck recovery");
-                StartCombatUnstuck(currX, currY);
+                await StartCombatUnstuckAsync(currX, currY, token);
                 return;
             }
 

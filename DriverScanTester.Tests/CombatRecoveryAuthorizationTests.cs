@@ -40,12 +40,16 @@ namespace DriverScanTester.Tests
     {
         private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
 
+        private static Task StartCombatUnstuck(MovementSystem movement, float x, float y) =>
+            (Task)InvokePrivate(movement, "StartCombatUnstuckAsync", x, y, CancellationToken.None)!;
+
         // ── Stub memory ─────────────────────────────────────────────────────────
 
         private sealed class CombatMemoryStub
         {
             private const ulong PlayerPtrOffset = BotConstants.MemoryOffsets.PlayerPtr;
             private const ulong PlayerBase = 0x100000;
+            private const ulong CameraBase = 0x200000;
 
             public int TargetId = 5000;   // valid mob (< MaxMobTargetId)
             public bool TargetReadAvailable = true;
@@ -54,6 +58,9 @@ namespace DriverScanTester.Tests
             public short? MaxHp;
             public byte Action = 39;      // attacking (non-idle)
             public Func<(short X, short Y)> Position = () => ((short)100, (short)100);
+            public Func<short>? ReadX;
+            public bool CameraAvailable;
+            public int CameraAngleBits;
 
             public GameMemoryService Create(Action<string> log)
             {
@@ -64,6 +71,12 @@ namespace DriverScanTester.Tests
 
                         if (address == PlayerPtrOffset)
                             return Fill(buffer, BitConverter.GetBytes(PlayerBase), out bytesRead);
+
+                        if (CameraAvailable && address == BotConstants.MemoryOffsets.CameraPtr)
+                            return Fill(buffer, BitConverter.GetBytes(CameraBase), out bytesRead);
+
+                        if (CameraAvailable && address == CameraBase + BotConstants.MemoryOffsets.CameraAngle)
+                            return Fill(buffer, BitConverter.GetBytes(CameraAngleBits), out bytesRead);
 
                         if (address == PlayerBase + BotConstants.MemoryOffsets.TargetSelected)
                             return TargetReadAvailable && Fill(buffer, BitConverter.GetBytes(TargetId), out bytesRead);
@@ -89,7 +102,7 @@ namespace DriverScanTester.Tests
 
                         if (address == PlayerBase + BotConstants.MemoryOffsets.X)
                         {
-                            (short x, _) = Position();
+                            short x = ReadX?.Invoke() ?? Position().X;
                             return Fill(buffer, BitConverter.GetBytes(x), out bytesRead);
                         }
 
@@ -106,7 +119,11 @@ namespace DriverScanTester.Tests
                     (uint pid, ulong address, byte[] buffer, out uint bytesWritten) =>
                     {
                         bytesWritten = 0;
-                        return false;
+                        if (!CameraAvailable || address != CameraBase + BotConstants.MemoryOffsets.CameraAngle)
+                            return false;
+                        CameraAngleBits = BitConverter.ToInt32(buffer);
+                        bytesWritten = sizeof(int);
+                        return true;
                     };
 
                 return new GameMemoryService(0, read, write, 0, 8, log);
@@ -142,17 +159,22 @@ namespace DriverScanTester.Tests
             public int ForwardKeyUps { get; private set; }
             public int TargetCyclePresses { get; private set; }
             public Action? OnTargetCycle { get; set; }
+            public Action? OnForwardKeyDown { get; set; }
 
             protected override bool IsGameClientForegroundForRecovery() => Foreground;
             protected override void SendSyntheticBackwardKeyEvent(bool keyUp) { }
             protected override void SendTurnKeyEvent(bool leftA, bool keyUp) { }
+            protected override void SaveStuckScreenshot() { }
 
             protected override void SendSyntheticForwardKeyEvent(bool keyUp)
             {
                 if (keyUp)
                     ForwardKeyUps++;
                 else
+                {
                     ForwardKeyDowns++;
+                    OnForwardKeyDown?.Invoke();
+                }
             }
 
             protected override void SendTargetCycleKey()
@@ -839,7 +861,7 @@ namespace DriverScanTester.Tests
             scenario.DeferForCombat();
             Assert.True(BarrierHoldsInput(scenario.Movement));
 
-            InvokePrivate(scenario.Movement, "StartCombatUnstuck", 100f, 100f);
+            await StartCombatUnstuck(scenario.Movement, 100f, 100f);
 
             Assert.True(scenario.Movement.IsCombatRecoveryMovementAuthorized,
                 "Combat unstuck must be authorized while a mob is selected and the post-kill request is Deferred.");
@@ -874,7 +896,7 @@ namespace DriverScanTester.Tests
             scenario.ArmPostKill();
             scenario.DeferForCombat();
 
-            InvokePrivate(scenario.Movement, "StartCombatUnstuck", 100f, 100f);
+            await StartCombatUnstuck(scenario.Movement, 100f, 100f);
             Assert.True(scenario.Movement.IsCombatRecoveryMovementAuthorized);
 
             await Task.Delay(220);
@@ -951,7 +973,7 @@ namespace DriverScanTester.Tests
         // ── 10. Denied authorization: combat unstuck is never activated ────────
 
         [Fact]
-        public void DeniedAuthorizationNeverLeavesAnActiveUnstuckThatCannotAdvance()
+        public async Task DeniedAuthorizationNeverLeavesAnActiveUnstuckThatCannotAdvance()
         {
             using var scenario = new Scenario();
             scenario.ArmPostKill();
@@ -960,7 +982,7 @@ namespace DriverScanTester.Tests
             // No selected mob: the mandatory hold refuses the recovery authorization.
             scenario.Stub.TargetId = 0;
 
-            InvokePrivate(scenario.Movement, "StartCombatUnstuck", 100f, 100f);
+            await StartCombatUnstuck(scenario.Movement, 100f, 100f);
 
             Assert.False(IsReverseDiagonalActive(scenario.Movement));
             Assert.False(IsUnstuckRoutineActive(scenario.Movement));
@@ -986,14 +1008,14 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, scenario.Movement.TargetCyclePresses);
 
             // Denied combat unstuck: never activates a recovery that cannot run.
-            InvokePrivate(scenario.Movement, "StartCombatUnstuck", 100f, 100f);
+            await StartCombatUnstuck(scenario.Movement, 100f, 100f);
             Assert.False(IsReverseDiagonalActive(scenario.Movement));
             Assert.False(IsUnstuckRoutineActive(scenario.Movement));
 
             // Bounded: the fourth denial trips the suspension instead of retrying forever.
-            InvokePrivate(scenario.Movement, "StartCombatUnstuck", 100f, 100f);
-            InvokePrivate(scenario.Movement, "StartCombatUnstuck", 100f, 100f);
-            InvokePrivate(scenario.Movement, "StartCombatUnstuck", 100f, 100f);
+            await StartCombatUnstuck(scenario.Movement, 100f, 100f);
+            await StartCombatUnstuck(scenario.Movement, 100f, 100f);
+            await StartCombatUnstuck(scenario.Movement, 100f, 100f);
 
             Assert.True(IsCombatRecoverySuspended(scenario.Movement));
             Assert.Contains(scenario.Log, l => l.Contains("combat unstuck cannot run under the mandatory loot hold", StringComparison.Ordinal));
@@ -1019,7 +1041,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(LootRequestState.Completed, scenario.Status().State);
             Assert.False(BarrierHoldsInput(scenario.Movement));
 
-            InvokePrivate(scenario.Movement, "StartCombatUnstuck", 100f, 100f);
+            await StartCombatUnstuck(scenario.Movement, 100f, 100f);
             Assert.False(IsCombatRecoverySuspended(scenario.Movement));
             Assert.True(IsReverseDiagonalActive(scenario.Movement));
             Assert.True(IsUnstuckRoutineActive(scenario.Movement));
@@ -1441,48 +1463,95 @@ namespace DriverScanTester.Tests
             Assert.True(scenario.Movement.LootBarrier.IsBlockingNavigation);
         }
 
-        [Fact]
-        public async Task WaypointReturnUsesTheLastReachedPointAfterAQueueResync()
+        [Theory]
+        [InlineData(WaypointStuckRecoveryType.Default, false)]
+        [InlineData(WaypointStuckRecoveryType.ReturnToLastReachedWaypoint, false)]
+        [InlineData(WaypointStuckRecoveryType.Default, true)]
+        public async Task FirstUnstuckRetracesFromTheLastReachedPointAfterAQueueResync(
+            WaypointStuckRecoveryType recoveryType, bool combatStuck)
         {
-            var stub = new CombatMemoryStub { MapId = 36, TargetId = 0 };
+            var stub = new CombatMemoryStub { MapId = 36, TargetId = 0, CameraAvailable = true };
             var log = new List<string>();
             var previous = MediumWaypoint(100, 100, BotMode.OnlyMove);
             var skipped = MediumWaypoint(120, 100, BotMode.OnlyMove);
             var blocked = new Waypoint(140, 100, MovementPrecision.Medium, BotMode.OnlyMove,
-                stuckRecoveryType: WaypointStuckRecoveryType.ReturnToLastReachedWaypoint);
+                stuckRecoveryType: recoveryType);
             var movement = new TestMovementSystem(stub.Create(log.Add), log.Add, new[] { previous, skipped, blocked });
             Assert.True(await (Task<bool>)InvokePrivate(movement,
                 "AdvanceReachedWaypoints", 100f, 100f, CancellationToken.None)!);
 
             InvokePrivate(movement, "RebuildWaypointQueueFromIndex", 2, skipped, false);
-            stub.Position = () => movement.ForwardKeyDowns == 0
-                ? ((short)132, (short)100)
-                : ((short)100, (short)100);
+            short x = 132;
+            var legStarts = new List<(short X, float Bearing)>();
+            movement.OnForwardKeyDown = () => legStarts.Add((x,
+                GeometryUtils.ConvertRadiansToBearingDeg(BitConverter.Int32BitsToSingle(stub.CameraAngleBits))));
+            stub.ReadX = () =>
+            {
+                if (!IsMovingForward(movement))
+                    return x;
+                x = movement.ForwardKeyDowns switch
+                {
+                    1 => x == 132 ? (short)102 : (short)101,
+                    2 => 136,
+                    _ => x
+                };
+                return x;
+            };
 
-            await (Task)InvokePrivate(movement, "HandleConfirmedNavigationStuckAsync",
-                132f, 100f, blocked, CancellationToken.None, "test")!;
+            if (combatStuck)
+                await StartCombatUnstuck(movement, 132f, 100f);
+            else
+                await (Task)InvokePrivate(movement, "HandleConfirmedNavigationStuckAsync",
+                    132f, 100f, blocked, CancellationToken.None, "test")!;
 
             var queue = (Queue<Waypoint>)typeof(MovementSystem).GetField("_waypoints", PrivateInstance)!.GetValue(movement)!;
             Assert.Equal(blocked, Assert.Single(queue));
-            Assert.Equal(1, movement.ForwardKeyDowns);
+            Assert.Collection(legStarts,
+                back => { Assert.Equal(132, back.X); Assert.Equal(270f, back.Bearing, 1); },
+                retry => { Assert.Equal(101, retry.X); Assert.Equal(90f, retry.Bearing, 1); });
             Assert.False(IsMovingForward(movement));
-            Assert.Contains(log, line => line.Contains("W up (StopMoving)"));
-            Assert.Contains(log, line => line.Contains("ReturnToLastReachedWaypoint succeeded"));
+            Assert.Contains(log, line => line.Contains("Waypoint retrace succeeded"));
+            Assert.False(IsReverseDiagonalActive(movement));
 
             // Another resync and more displacement cannot re-arm the return while
             // the blocked point is still outstanding.
             InvokePrivate(movement, "ResetSpecialRecoveryAttempt");
             await (Task)InvokePrivate(movement, "HandleConfirmedNavigationStuckAsync",
-                100f, 100f, blocked, CancellationToken.None, "test")!;
+                132f, 100f, blocked, CancellationToken.None, "test")!;
             Assert.Single(log.FindAll(line => line.Contains("Returning to last reached waypoint")));
             Assert.Contains(log, line => line.Contains("using standard unstuck"));
+            Assert.True(IsReverseDiagonalActive(movement));
+            movement.Stop();
+        }
+
+        [Fact]
+        public async Task StalledRetryUsesStandardUnstuckFromTheNewPosition()
+        {
+            var stub = new CombatMemoryStub { MapId = 36, TargetId = 0, CameraAvailable = true };
+            var log = new List<string>();
+            var previous = MediumWaypoint(100, 100, BotMode.OnlyMove);
+            var blocked = MediumWaypoint(140, 100, BotMode.OnlyMove);
+            var movement = new TestMovementSystem(stub.Create(log.Add), log.Add, new[] { previous, blocked });
+            Assert.True(await (Task<bool>)InvokePrivate(movement,
+                "AdvanceReachedWaypoints", 100f, 100f, CancellationToken.None)!);
+
+            stub.ReadX = () => movement.ForwardKeyDowns switch { 0 => 132, 1 => 100, _ => 120 };
+            await (Task)InvokePrivate(movement, "HandleConfirmedNavigationStuckAsync",
+                132f, 100f, blocked, CancellationToken.None, "test")!;
+
+            Assert.Equal(2, movement.ForwardKeyDowns);
+            Assert.False(IsMovingForward(movement));
+            Assert.Contains(log, line => line.Contains("Waypoint retrace failed") && line.Contains("falling back"));
+            Assert.True(IsReverseDiagonalActive(movement));
+            var lastAttemptPosition = typeof(MovementSystem).GetField("_lastStuckAttemptPos", PrivateInstance)!;
+            Assert.Equal((120f, 100f), lastAttemptPosition.GetValue(movement));
             movement.Stop();
         }
 
         [Fact]
         public async Task CancellingAWaypointReturnReleasesMovement()
         {
-            var stub = new CombatMemoryStub { MapId = 36, TargetId = 0 };
+            var stub = new CombatMemoryStub { MapId = 36, TargetId = 0, CameraAvailable = true };
             var log = new List<string>();
             var previous = MediumWaypoint(100, 100, BotMode.OnlyMove);
             var blocked = new Waypoint(140, 100, MovementPrecision.Medium, BotMode.OnlyMove,

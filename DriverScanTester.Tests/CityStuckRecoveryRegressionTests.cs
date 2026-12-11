@@ -580,14 +580,14 @@ namespace DriverScanTester.Tests
             var target = new Waypoint(262, 220, MovementPrecision.Medium, BotMode.OnlyMove);
             var movement = new SyntheticInputPathMovementSystem(simulation.CreateMemory(lines.Add),
                 lines.Add, new List<Waypoint> { target });
-            var startCombatUnstuck = typeof(MovementSystem).GetMethod("StartCombatUnstuck", PrivateInstance)!;
+            var startCombatUnstuck = typeof(MovementSystem).GetMethod("StartCombatUnstuckAsync", PrivateInstance)!;
 
-            startCombatUnstuck.Invoke(movement, new object[] { 262f, 188f });
+            await (Task)startCombatUnstuck.Invoke(movement, new object[] { 262f, 188f, CancellationToken.None })!;
             Assert.Contains(lines, line => line.Contains("[ReverseDiagonal] Started."));
             Assert.DoesNotContain(lines, line => line.Contains("[CornerRecovery]"));
             await DriveSuccessfulRecoveryAsync(movement, simulation, 262f, 188f, 265f, 185f);
 
-            startCombatUnstuck.Invoke(movement, new object[] { 265f, 185f });
+            await (Task)startCombatUnstuck.Invoke(movement, new object[] { 265f, 185f, CancellationToken.None })!;
             Assert.Contains(lines, line => line.Contains("[CornerRecovery] Attempt 1/2"));
             Assert.Equal(2, GetStuckCount(movement));
             Assert.Equal(2, movement.StuckScreenshotCount);
