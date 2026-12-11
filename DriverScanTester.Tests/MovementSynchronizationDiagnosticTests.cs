@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DriverScanTester.Services;
@@ -64,7 +66,8 @@ namespace DriverScanTester.Tests
             string? conflict = null,
             Func<(float x, float y, bool success)>? readPlayerPosition = null,
             Func<MovementDiagnosticOnlyMoveContext, CancellationToken, Task<MovementDiagnosticMovementRunResult>>? onlyMoveRunner = null,
-            Func<uint, Action<string>, IMovementDiagnosticMouseTurnAssist>? mouseAssistFactory = null)
+            Func<uint, Action<string>, IMovementDiagnosticMouseTurnAssist>? mouseAssistFactory = null,
+            GameMemoryService.ReadMemoryDelegate? memoryRead = null)
         {
             GameMemoryService.ReadMemoryDelegate read =
                 (uint pid, ulong address, byte[] buffer, out uint bytesRead) =>
@@ -79,7 +82,7 @@ namespace DriverScanTester.Tests
                     bytesWritten = 0;
                     return false;
                 };
-            var memory = new GameMemoryService(TestPid, read, write, 0, 8, _ => { });
+            var memory = new GameMemoryService(TestPid, memoryRead ?? read, write, 0, 8, _ => { });
 
             return new MovementSynchronizationDiagnosticService(
                 log: _ => { },
@@ -128,7 +131,7 @@ namespace DriverScanTester.Tests
             MovementDiagnosticSession session = await StartAndWaitAsync(
                 service,
                 MovementDiagnosticScenario.ManualKeyboardBaseline,
-                FastSettings(MovementDiagnosticScenario.ManualKeyboardBaseline));
+                FastSettings(MovementDiagnosticScenario.ManualKeyboardBaseline, autoObservation: true));
 
             Assert.Empty(_backends);
             Assert.Equal(0, session.TotalKeyDownEvents);
@@ -137,6 +140,27 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, _writeCalls);
             Assert.Contains(session.Events, e => e.EventType == "INPUT_INJECTION_STOPPED");
             Assert.True(session.Samples.Count > 0, "The baseline must record samples without injecting input.");
+            Assert.False(service.IsObservationActive);
+            Assert.False(service.BlocksOtherRuntimes);
+            Assert.DoesNotContain(session.Events, e => e.EventType == "POST_TEST_OBSERVATION_STARTED");
+            Assert.True(File.Exists(Path.Combine(session.OutputDirectory!, "position_neighbors.csv")));
+
+            TimeSpan finishedElapsed = service.GetStatus().Elapsed;
+            await Task.Delay(50);
+            Assert.Equal(finishedElapsed, service.GetStatus().Elapsed);
+        }
+
+        [Fact]
+        public void ReportWriterReturnsNoPathWhenExportFails()
+        {
+            string blockedDirectory = Path.Combine(_reportRoot, "not-a-folder");
+            File.WriteAllText(blockedDirectory, "report directory conflict");
+            var log = new List<string>();
+            var writer = new MovementDiagnosticReportWriter(log.Add, blockedDirectory);
+            var session = new MovementDiagnosticSession { SessionId = "failed-export" };
+
+            Assert.Null(writer.WriteReport(session, Array.Empty<MovementDiagnosticSessionSummary>()));
+            Assert.Contains(log, line => line.Contains("Report write failed"));
         }
 
         [Fact]
@@ -597,8 +621,169 @@ namespace DriverScanTester.Tests
             Assert.NotNull(directory);
             Assert.True(File.Exists(Path.Combine(directory!, "events.csv")));
             Assert.True(File.Exists(Path.Combine(directory!, "samples.csv")));
+            Assert.True(File.Exists(Path.Combine(directory!, "position_neighbors.csv")));
             Assert.True(File.Exists(Path.Combine(directory!, "session.json")));
             Assert.True(File.Exists(Path.Combine(directory!, "report.txt")));
+        }
+
+        [Theory]
+        [InlineData(false, 0x4415306D)]
+        [InlineData(true, 0x4415306D)]
+        [InlineData(false, 0x7FC00000)]
+        [InlineData(false, null)]
+        public async Task PositionCandidatesExportRawBitsAndOnlyCompareStableReadableCoordinates(
+            bool changesMap, int? candidateYBits)
+        {
+            const ulong playerBase = 0x7959508;
+            using var checkingContext = new ThreadLocal<bool>();
+            bool Read(uint pid, ulong address, byte[] buffer, out uint bytesRead)
+            {
+                byte[]? value;
+                switch (address)
+                {
+                    case 0x489BC8:
+                        value = BitConverter.GetBytes(playerBase);
+                        break;
+                    case playerBase + 0x5F8:
+                        value = BitConverter.GetBytes(checkingContext.Value && changesMap ? 67 : 17);
+                        checkingContext.Value = false;
+                        break;
+                    case playerBase + 0x144:
+                        value = BitConverter.GetBytes((short)590);
+                        break;
+                    case playerBase + 0xEE8:
+                        value = BitConverter.GetBytes((short)559);
+                        break;
+                    case playerBase + 0x134:
+                        checkingContext.Value = true;
+                        value = BitConverter.GetBytes(0x44139110);
+                        break;
+                    case playerBase + 0x13C:
+                        value = candidateYBits is int word ? BitConverter.GetBytes(word) : null;
+                        break;
+                    case playerBase + 0x3B0:
+                        value = [0];
+                        break;
+                    default:
+                        value = null;
+                        break;
+                }
+
+                bytesRead = 0;
+                if (value == null || value.Length != buffer.Length)
+                    return false;
+
+                value.CopyTo(buffer, 0);
+                bytesRead = (uint)value.Length;
+                return true;
+            }
+
+            using var service = CreateService(memoryRead: Read);
+            const MovementDiagnosticScenario scenario = MovementDiagnosticScenario.ManualKeyboardBaseline;
+            var session = await StartAndWaitAsync(service, scenario, FastSettings(scenario));
+            var sample = Assert.IsType<MovementDiagnosticSample>(session.Samples.FirstOrDefault());
+            Assert.Equal(590f, sample.PlayerX);
+            Assert.Equal(559f, sample.PlayerY);
+            Assert.Equal(0x44139110, sample.CandidateXBits);
+            Assert.Equal(candidateYBits, sample.CandidateYBits);
+            Assert.Equal(!changesMap, sample.SamePlayerAndMap);
+            Assert.Equal(590.2666015625f, sample.CandidateX);
+            float? expectedY = candidateYBits == 0x4415306D ? 596.7566528320312f : null;
+            Assert.Equal(expectedY, sample.CandidateY);
+            Assert.Equal(changesMap ? null : 0.2666015625f, sample.CandidateDeltaX);
+            Assert.Equal(changesMap ? null : expectedY - 559, sample.CandidateDeltaY);
+            Assert.Null(sample.CameraAngleRadians);
+            Assert.Equal((byte)0, sample.CurrentAction);
+            Assert.Null(sample.Animation1);
+            Assert.Equal(0, _writeCalls);
+
+            var csv = File.ReadAllLines(Path.Combine(session.OutputDirectory!, "samples.csv"));
+            string[] header = csv[0].Split(',');
+            string[] row = csv[1].Split(',');
+            string Field(string name) => row[Array.IndexOf(header, name)];
+            Assert.Equal(header.Length, row.Length);
+            Assert.Equal("0x7959508", Field("player_base"));
+            Assert.Equal("0x44139110", Field("candidate_x_bits"));
+            Assert.Equal(candidateYBits is int y ? $"0x{y:X8}" : "", Field("candidate_y_bits"));
+            Assert.Equal(expectedY?.ToString("R", CultureInfo.InvariantCulture) ?? "", Field("candidate_y_float32"));
+            Assert.Equal(changesMap ? "" : "0.26660156", Field("candidate_minus_x"));
+            Assert.Empty(Field("camera_angle_degrees"));
+            Assert.Equal("0", Field("current_action"));
+            Assert.Empty(Field("animation1"));
+
+            using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(session.OutputDirectory!, "session.json")));
+            Assert.Equal(2, json.RootElement.GetProperty("schemaVersion").GetInt32());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PositionNeighborReportDecodesEachByteOffsetAndPreservesCompleteValuesFromPartialReads(bool partialYRead)
+        {
+            const ulong playerBase = 0x7959508;
+            var xWindow = new byte[44];
+            var yWindow = new byte[44];
+            BitConverter.GetBytes(unchecked((int)0xFFFFF001)).CopyTo(xWindow, 0);
+            BitConverter.GetBytes(0x44139110).CopyTo(xWindow, 4);
+            BitConverter.GetBytes((short)590).CopyTo(xWindow, 20);
+            BitConverter.GetBytes(-654321).CopyTo(xWindow, 40);
+            BitConverter.GetBytes((short)559).CopyTo(yWindow, 20);
+            BitConverter.GetBytes(559.25f).CopyTo(yWindow, 40);
+
+            const ulong yWindowStart = playerBase + 0xEE8 - 20;
+            var reads = new Dictionary<ulong, byte[]>
+            {
+                [0x489BC8] = BitConverter.GetBytes(playerBase),
+                [playerBase + 0x5F8] = BitConverter.GetBytes(17),
+                [playerBase + 0x144] = BitConverter.GetBytes((short)590),
+                [playerBase + 0xEE8] = BitConverter.GetBytes((short)559),
+                [playerBase + 0x13C] = BitConverter.GetBytes(0x4415306D),
+                [playerBase + 0x144 - 20] = xWindow,
+                [yWindowStart] = yWindow
+            };
+
+            bool Read(uint pid, ulong address, byte[] buffer, out uint bytesRead)
+            {
+                bytesRead = 0;
+                if (!reads.TryGetValue(address, out byte[]? value) || value.Length != buffer.Length)
+                    return false;
+
+                value.CopyTo(buffer, 0);
+                bytesRead = (uint)(partialYRead && address == yWindowStart ? value.Length - 1 : value.Length);
+                return true;
+            }
+
+            using var service = CreateService(memoryRead: Read);
+            const MovementDiagnosticScenario scenario = MovementDiagnosticScenario.ManualKeyboardBaseline;
+            var session = await StartAndWaitAsync(service, scenario, FastSettings(scenario));
+            Assert.Equal(0x44139110, session.Samples[0].CandidateXBits);
+            Assert.Equal(0x4415306D, session.Samples[0].CandidateYBits);
+            Assert.Equal(0, _writeCalls);
+
+            var csv = File.ReadAllLines(Path.Combine(session.OutputDirectory!, "position_neighbors.csv"));
+            string[] header = csv[0].Split(',');
+            var rows = csv.Skip(1).Select(line => line.Split(',')).ToArray();
+            string Field(string[] row, string name) => row[Array.IndexOf(header, name)];
+            Assert.Equal(82 * session.Samples.Count, rows.Length);
+
+            var firstSample = rows.Where(row => Field(row, "sequence") == "1").ToArray();
+            foreach (string axis in new[] { "X", "Y" })
+            {
+                Assert.Equal(Enumerable.Range(-20, 41), firstSample
+                    .Where(row => Field(row, "axis") == axis)
+                    .Select(row => int.Parse(Field(row, "relative_offset_bytes"), CultureInfo.InvariantCulture)));
+            }
+
+            Assert.Equal("0x7959638", Field(firstSample[0], "address_hex"));
+            Assert.Equal("-16", Field(firstSample[1], "short_int16"));
+            Assert.Equal("0x10FFFFF0", Field(firstSample[1], "clong_hex"));
+            Assert.Equal("590", Field(firstSample[20], "short_int16"));
+            Assert.Equal("-654321", Field(firstSample[40], "clong_int32"));
+            Assert.Equal("559", Field(firstSample[61], "short_int16"));
+            Assert.Equal("0xEFC", Field(firstSample[81], "player_offset_hex"));
+            Assert.Equal(partialYRead ? "43" : "44", Field(firstSample[81], "neighborhood_bytes_read"));
+            Assert.Equal("-12288", Field(firstSample[81], "short_int16"));
+            Assert.Equal(partialYRead ? "" : "559.25", Field(firstSample[81], "float32"));
         }
 
         [Fact]

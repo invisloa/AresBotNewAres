@@ -8,6 +8,7 @@
         mc:Ignorable="d"
         Title="Path &amp; Profile Editor" Height="900" Width="1200" MinWidth="1050" MinHeight="700">
     <Window.Resources>
+        <utils:WaypointCoordinateText x:Key="WaypointCoordinateText"/>
         <utils:RouteNumberConverter x:Key="RouteNumberConverter"/>
         <utils:TravelRouteCompletionModeTextConverter x:Key="TravelRouteCompletionModeTextConverter"/>
         <utils:SteeringModeTextConverter x:Key="SteeringModeTextConverter"/>
@@ -36,8 +37,11 @@
                                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
                                   ScrollViewer.VerticalScrollBarVisibility="Auto">
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="X" Binding="{Binding X}" Width="65" MinWidth="65"/>
-                                <DataGridTextColumn Header="Y" Binding="{Binding Y}" Width="65" MinWidth="65"/>
+                                <DataGridTextColumn Header="X" Binding="{Binding StoredX, Converter={StaticResource WaypointCoordinateText}}" Width="90"/>
+                                <DataGridTextColumn Header="Y" Binding="{Binding StoredY, Converter={StaticResource WaypointCoordinateText}}" Width="90"/>
+                                <DataGridComboBoxColumn Header="X/Y source" Width="115"
+                                    ItemsSource="{Binding Source={x:Static vm:EnumSources.WaypointCoordinateModes}}"
+                                    SelectedItemBinding="{Binding CoordinateMode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
                                 <DataGridComboBoxColumn Header="Precision" 
                                     ItemsSource="{Binding Source={x:Static vm:EnumSources.MovementPrecisions}}"
                                     SelectedItemBinding="{Binding Precision}" Width="85" MinWidth="85"/>
@@ -136,7 +140,7 @@
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
                                     <Button Grid.Row="0" Grid.ColumnSpan="2" Content="Capture Position" Command="{Binding CapturePositionCommand}"
-                                            Style="{StaticResource SecondaryActionButtonStyle}" ToolTip="Press Home in the game to capture a path point while the Path Editor is open."/>
+                                            Style="{StaticResource SecondaryActionButtonStyle}" ToolTip="Adds a point using X/Y source in Defaults for New Points. Press Home in the game to do the same."/>
                                     <Button Grid.Row="1" Grid.Column="0" Content="Add Point (0,0)" Command="{Binding AddPointCommand}"
                                             Style="{StaticResource SecondaryActionButtonStyle}"/>
                                     <Button Grid.Row="1" Grid.Column="1" Content="Add Method Step" Command="{Binding AddMethodStepCommand}"
@@ -155,6 +159,9 @@
 
                             <GroupBox Header="Selected Point" Margin="0,0,0,8" Padding="5">
                                 <StackPanel>
+                                    <Button Content="Capture Selected X/Y" Command="{Binding CaptureSelectedPositionCommand}"
+                                            Style="{StaticResource SecondaryActionButtonStyle}"
+                                            ToolTip="Update the selected waypoint using its X/Y source."/>
                                     <StackPanel Margin="0,0,0,4">
                                         <StackPanel.Style>
                                             <Style TargetType="StackPanel">
@@ -223,6 +230,13 @@
 
                             <GroupBox Header="Path File" Margin="0,0,0,8" Padding="5">
                                 <StackPanel>
+                                    <Button Content="New Path" Command="{Binding NewPathCommand}"
+                                            Style="{StaticResource SecondaryActionButtonStyle}"/>
+                                    <Label Content="Path X/Y source" Padding="2"/>
+                                    <ComboBox ItemsSource="{Binding Source={x:Static vm:EnumSources.PathCoordinateModes}}"
+                                              SelectedItem="{Binding SegmentCoordinateMode, Mode=TwoWay}"
+                                              Margin="2,2,2,6" Padding="3"
+                                              ToolTip="X/Y source for waypoints set to UsePathDefault. Legacy uses whole tiles. Precise uses fractional X/Y."/>
                                     <CheckBox Content="Loop Path" IsChecked="{Binding LoopRoute}" Margin="2,2,2,6"
                                               ToolTip="Start over from first point when finished"/>
                                     <CheckBox Content="Disable All Loot (including SOD/SOP)" IsChecked="{Binding DisableAllLoot}"
@@ -250,6 +264,7 @@
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>
@@ -287,6 +302,10 @@
                                     <TextBox Grid.Row="5" Grid.Column="1" Text="{Binding SegmentAttackDisengageDistanceText, UpdateSourceTrigger=PropertyChanged}"
                                              Margin="2,3" Padding="3"
                                              ToolTip="If the bot moves farther than this Manhattan distance from the current attack waypoint, it will stop attacking until the waypoint is reached again."/>
+                                    <Label Grid.Row="6" Grid.Column="0" Content="X/Y source"/>
+                                    <ComboBox Grid.Row="6" Grid.Column="1" ItemsSource="{Binding Source={x:Static vm:EnumSources.WaypointCoordinateModes}}"
+                                              SelectedItem="{Binding NewPointCoordinateMode, Mode=TwoWay}" Margin="2,3" Padding="3"
+                                              ToolTip="Choose the X/Y source for new waypoints. Legacy captures whole tiles. Precise captures fractional coordinates."/>
                                 </Grid>
                             </Expander>
 

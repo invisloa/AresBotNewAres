@@ -2008,14 +2008,14 @@ namespace DriverScanTester.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task RetargetReleasesFastLeftTurnBeforeTheFirstCameraWait(bool turnAfterSearchStarts)
+        public async Task StationaryRetargetReleasesFastLeftTurnBeforeTheFirstCameraWait(bool turnAfterSearchStarts)
         {
             using var scenario = CreateRetargetScenario();
             if (turnAfterSearchStarts)
                 scenario.Movement.StartCombatRetargetSearch();
 
             const float targetBearing = 330f;
-            InvokePrivate(scenario.Movement, "ApplyKeyboardSteeringBearing", targetBearing, true);
+            InvokePrivate(scenario.Movement, "ApplyKeyboardSteeringBearing", targetBearing, false);
             Assert.Equal((true, false), Assert.Single(scenario.Movement.TurnKeyEvents));
 
             var turnState = typeof(MovementSystem).GetNestedType("TurnKeyState", BindingFlags.NonPublic)!;
@@ -2036,16 +2036,16 @@ namespace DriverScanTester.Tests
                 "HandleCombatRetargetCameraStageAsync", BotMode.MoveAndAttackAndLoot, (short)17020, CancellationToken.None));
 
             Assert.Equal(1, scenario.Movement.TargetCyclePresses);
-            Assert.Equal(1, scenario.Movement.ForwardKeyDowns);
+            Assert.Equal(0, scenario.Movement.ForwardKeyDowns);
             Assert.Equal(targetBearing, (float)typeof(MovementSystem)
                 .GetField("_keyboardFrozenBearingDeg", PrivateInstance)!.GetValue(scenario.Movement)!);
         }
 
         [Fact]
-        public void RegularTabReleasesTheHeldRightTurnBeforeSendingTab()
+        public void StationaryTabReleasesTheHeldRightTurnBeforeSendingTab()
         {
             using var scenario = CreateRetargetScenario();
-            InvokePrivate(scenario.Movement, "ApplyKeyboardSteeringBearing", 12.5f, true);
+            InvokePrivate(scenario.Movement, "ApplyKeyboardSteeringBearing", 12.5f, false);
             Assert.Equal((false, false), Assert.Single(scenario.Movement.TurnKeyEvents));
             scenario.Movement.OnTargetCycle = () =>
                 Assert.Equal(new[] { (false, false), (false, true) }, scenario.Movement.TurnKeyEvents);

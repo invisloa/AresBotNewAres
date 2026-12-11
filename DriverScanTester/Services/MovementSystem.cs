@@ -75,6 +75,8 @@ namespace DriverScanTester.Services
 
         public float X { get; set; }
         public float Y { get; set; }
+        public WaypointCoordinateMode CoordinateMode { get; set; }
+        internal bool UsesPrecisePosition => CoordinateMode == WaypointCoordinateMode.Precise && !IsOperationStep;
         public MovementPrecision Precision { get; set; }
         public BotMode Mode { get; set; }
         public short CameraDistanceLock { get; set; }
@@ -152,7 +154,8 @@ namespace DriverScanTester.Services
             bool disableAllLoot = false,
             bool ignoreAlliancePlayers = false,
             bool ignoreEmpirePlayers = false,
-            int? startCameraAngleBits = null)
+            int? startCameraAngleBits = null,
+            WaypointCoordinateMode coordinateMode = WaypointCoordinateMode.Legacy)
         {
             X = x;
             Y = y;
@@ -172,6 +175,7 @@ namespace DriverScanTester.Services
             IgnoreAlliancePlayers = ignoreAlliancePlayers;
             IgnoreEmpirePlayers = ignoreEmpirePlayers;
             StartCameraAngleBits = startCameraAngleBits;
+            CoordinateMode = coordinateMode;
         }
     }
 
@@ -736,6 +740,7 @@ namespace DriverScanTester.Services
         private int _rejectedTargetId;
         private int _rejectedTargetTabCount;
         private DateTime _rejectedTargetFirstSeenAt = DateTime.MinValue;
+        private DateTime _rejectedTargetNextTabAtUtc;
         private bool _rejectedTargetTabLimitLogged;
         /// <summary>Rejected player target already reported to the other-player response (log throttle).</summary>
         private int _reportedPlayerTargetId = int.MinValue;
@@ -800,14 +805,13 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Loop cadence (ms) the host must use between <see cref="Update"/> calls.
-        /// OnlyMove is the position-critical mode — it is pure navigation and the only
-        /// mode that samples the player position on the faster tick
-        /// (<see cref="BotConstants.Delays.PathRunnerOnlyMoveTickMs"/>). Every
-        /// combat-capable mode keeps <see cref="BotConstants.Delays.PathRunnerTickMs"/>
-        /// outside the stationary DoT sweep. The sweep checks for client pursuit at the combat input cadence.
+        /// Route walking uses the navigation interval even when the waypoint allows combat.
+        /// Recovery, grouping, and stationary combat retain their own update cadence.
         /// </summary>
-        public int TickIntervalMs => IsMoveOnlyActive
-            ? BotConstants.Delays.PathRunnerOnlyMoveTickMs
+        public int TickIntervalMs => IsMoveOnlyActive ||
+            (_isMovingForward && !_isUnstuckRoutineActive && !_reverseDiagonalRecovery.IsActive &&
+             !IsMobGroupingSequenceActive && !_combatGateReturnActive)
+            ? BotConstants.Delays.PathRunnerMovementTickMs
             : _dotOpeningController.IsOpeningActive
                 ? BotConstants.Delays.CombatAttackWaitMs
                 : BotConstants.Delays.PathRunnerTickMs;
@@ -1434,6 +1438,8 @@ namespace DriverScanTester.Services
         private const float UnsetBearing = BotConstants.Movement.UnsetBearing;
         private float _lastSetBearingDeg = UnsetBearing;
         private float? _keyboardFrozenBearingDeg;
+        private (float X, float Y)? _nearHeadingWaypoint;
+        private float _nearHeadingBestDistance = float.PositiveInfinity;
 
         // ── First-step heading alignment ──
         // A newly started path must not move forward from a bad camera angle: the very
@@ -1902,6 +1908,7 @@ namespace DriverScanTester.Services
             if (customPath != null)
             {
                 _initialPath = customPath.ToList();
+                _routeHasPreciseWaypoints = _initialPath.Any(point => point.UsesPrecisePosition);
                 foreach (var p in _initialPath)
                 {
                     _waypoints.Enqueue(p);
@@ -1917,7 +1924,8 @@ namespace DriverScanTester.Services
                     string startCamTag = p.StartCameraAngleBits.HasValue
                         ? $" StartCam:{CameraAngleValue.Describe(p.StartCameraAngleBits)}"
                         : "";
-                    _log($"[Path] #{index}: ({p.X:F1}, {p.Y:F1}) Precision:{p.Precision} Mode:{p.Mode} CamLock:{p.CameraDistanceLock} AtkDis:{p.AttackDisengageDistance} Steer:{steeringTag}{startCamTag}{methodTag}");
+                    string coordinateTag = p.UsesPrecisePosition ? " X/Y:Precise" : "";
+                    _log($"[Path] #{index}: ({p.X:F1}, {p.Y:F1}) Precision:{p.Precision} Mode:{p.Mode} CamLock:{p.CameraDistanceLock} AtkDis:{p.AttackDisengageDistance} Steer:{steeringTag}{startCamTag}{methodTag}{coordinateTag}");
                     index++;
                 }
 
@@ -3916,7 +3924,13 @@ namespace DriverScanTester.Services
             }
 
             DateTime now = DateTime.UtcNow;
-            var (sampleX, sampleY, sampleRead) = _memoryService.GetPlayerPosition();
+            var (sampleX, sampleY, sampleRead) = ReadPositionForWaypoint(
+                _waypoints.TryPeek(out Waypoint activeWaypoint) ? activeWaypoint : default);
+            if (!sampleRead && activeWaypoint.UsesPrecisePosition)
+            {
+                CancelCombatGateWaypointReturn("Precise X/Y unavailable");
+                return true;
+            }
             if (!sampleRead)
             {
                 // An unreadable position is never proof of movement: keep the last known one so
@@ -4859,6 +4873,8 @@ namespace DriverScanTester.Services
                 return;
 
             var (currX, currY, success) = ReadMovementPosition();
+            var (legacyX, legacyY) = (currX, currY);
+            _resampleRoutePositionAfterOperation = false;
             TimeSpan? connectionTime = PauseController is { } pauseController
                 ? pauseController.GetActiveElapsedTime()
                 : TimeSpan.FromMilliseconds(Environment.TickCount64);
@@ -4871,6 +4887,8 @@ namespace DriverScanTester.Services
 
             if (!success)
             {
+                if (_routeHasPreciseWaypoints)
+                    StopMoving();
                 if (dotSweepActive)
                     PauseDotSweepInput();
                 _connectionWatchdog.Reset();
@@ -4917,15 +4935,27 @@ namespace DriverScanTester.Services
             // near the end of the path.
             if (!_initialResyncDone && _waypoints.Count > 0 && _initialPath.Count >= 2)
             {
-                _log($"[Tick {_tickCount}] Initial position=({currX:F1},{currY:F1}) — finding optimal starting waypoint...");
-                var result = RouteResyncFromCurrentPosition(currX, currY, isInitialResync: true);
-                _log($"[Tick {_tickCount}] Initial waypoint optimisation result={result} queue={_waypoints.Count}");
+                if (!_routeHasPreciseWaypoints || _preciseRoutePosition.HasValue)
+                {
+                    _log($"[Tick {_tickCount}] Initial position=({currX:F1},{currY:F1}) — finding optimal starting waypoint...");
+                    var result = RouteResyncFromCurrentPosition(currX, currY, isInitialResync: true);
+                    _log($"[Tick {_tickCount}] Initial waypoint optimisation result={result} queue={_waypoints.Count}");
+                }
                 _initialResyncDone = true;
             }
             else if (!_initialResyncDone)
             {
                 // No path to optimise — mark as done anyway
                 _initialResyncDone = true;
+            }
+
+            if (!ExpContextReturnActive &&
+                (_finalStandbyActive || _waypoints.Count > 0))
+            {
+                var coordinateTarget = _finalStandbyActive ? _finalStandbyWaypoint : _waypoints.Peek();
+                if (!CanNavigateToWaypoint(coordinateTarget))
+                    return;
+                (currX, currY) = PositionForWaypoint(coordinateTarget, legacyX, legacyY);
             }
 
             // Apply the optional per-waypoint start camera before any combat/movement
@@ -5196,6 +5226,9 @@ namespace DriverScanTester.Services
             if (currentMode != BotMode.MoveAndAttack)
                 _postPinkScanTargetCheckPending = false;
 
+            if (_postPinkScanTargetCheckPending && currentMode == BotMode.MoveAndAttack && _isMovingForward)
+                _postPinkScanTargetCheckPending = false;
+
             if (_postPinkScanTargetCheckPending && currentMode == BotMode.MoveAndAttack)
             {
                 ReleaseTurnKey("post-loot target check", preserveWaypointHeading: true);
@@ -5216,9 +5249,10 @@ namespace DriverScanTester.Services
                     _log($"[CombatRetarget] Pink scan finished — camera restored to {normalCameraDistance}; checking for mobs with TAB.");
                     ReleaseCombatKeys();
                     await Task.Delay(BotConstants.Delays.CombatRetargetTabMs, token);
-                    if (!TryPressTargetCycleKey())
+                    if (!TryPressTargetCycleAtCamera(normalCameraDistance, preserveSteering: false))
                     {
-                        _postPinkScanTargetCheckPending = true;
+                        // The normal waypoint probe can retry later. Do not trap a
+                        // completed post-kill scan in the camera settle wait.
                         _combatHandler.SuspendForExternalMovement();
                         return;
                     }
@@ -5293,8 +5327,8 @@ namespace DriverScanTester.Services
                 _log($"[Tick {_tickCount}] Combat: {combatAction}");
             }
 
-            // Combat tracking happens BEFORE the switch because Attack/CombatWait/
-            // TabTarget/PotionsUsed return early. A post-kill loot obligation is armed
+            // Combat tracking happens before actions that can own the rest of the tick.
+            // A post-kill loot obligation is armed
             // only by the explicit CombatAction.TabAfterKill kill signal below — a
             // normal TAB or waypoint transition must never create one. The barrier is
             // the authoritative completion contract (timestamps never release it).
@@ -5309,7 +5343,7 @@ namespace DriverScanTester.Services
             {
                 _lastCombatSeenAt = DateTime.UtcNow;
             }
-            else if (combatActionActive || combatAction == CombatAction.TabTarget)
+            else if (combatActionActive)
             {
                 _lastCombatSeenAt = DateTime.UtcNow;
             }
@@ -5324,7 +5358,9 @@ namespace DriverScanTester.Services
             if (ShouldSuppressPeriodicTargetCycle(combatAction))
                 combatAction = CombatAction.None;
 
-            if (combatAction == CombatAction.TabTarget && _combatRetargetFailed)
+            bool canProbeAtWaypointCamera = !_finalStandbyActive && _waypoints.Count > 0 &&
+                _combatRetargetCameraStage == CombatRetargetCameraStage.None;
+            if (combatAction == CombatAction.TabTarget && _combatRetargetFailed && !canProbeAtWaypointCamera)
                 combatAction = CombatAction.None;
 
             if (combatAction == CombatAction.TabTarget && IsCombatGateTargetSuppressionActive)
@@ -5346,16 +5382,6 @@ namespace DriverScanTester.Services
                 }
             }
 
-            // Periodic TAB while walking an EXP route is a target probe, not a combat interruption.
-            bool interruptsRoute = combatAction != CombatAction.None &&
-                (!ExpHuntLoopMode || combatAction != CombatAction.TabTarget ||
-                 _isSkillThreeHeld || _dotOpeningController.HasEncounter);
-            if (interruptsRoute && !_routeResyncPendingAfterCombat)
-            {
-                _routeResyncPendingAfterCombat = true;
-                _log($"[RouteResync] pending set: reason={combatAction}");
-            }
-
             if (!ExpContextReturnActive &&
                 combatAction != CombatAction.TabAfterKill &&
                 combatAction != CombatAction.Unstuck && combatAction != CombatAction.RepositionAndRetry &&
@@ -5369,6 +5395,7 @@ namespace DriverScanTester.Services
                     token))
                 return;
 
+            bool travelTabSent = false;
             switch (combatAction)
             {
                 case CombatAction.TabAfterKill:
@@ -5450,8 +5477,10 @@ namespace DriverScanTester.Services
 
                 case CombatAction.TabTarget:
                     _resumeCombatSkillAfterGrouping = false;
+                    if (!_isMovingForward && _combatRetargetCameraStage != CombatRetargetCameraStage.None)
+                        return;
                     if ((currentMode == BotMode.MoveAndAttack || currentMode == BotMode.MoveAndAttackAndLoot) &&
-                        (_isSkillThreeHeld || _dotOpeningController.HasEncounter) &&
+                        (_isSkillThreeHeld || (!_isMovingForward && HasUnresolvedDotCombat)) &&
                         _combatRetargetCameraStage == CombatRetargetCameraStage.None)
                     {
                         _log($"[CombatRetarget] Target lost after attack. Lowering camera to {CombatRetargetVeryLowCameraDistance}.");
@@ -5461,6 +5490,21 @@ namespace DriverScanTester.Services
                     }
 
                     ReleaseCombatKeys();
+                    if (combatAction == CombatAction.TabTarget && canProbeAtWaypointCamera)
+                    {
+                        // The ordinary travel probe uses the waypoint zoom. Its result is
+                        // sampled on the next update, after this tick has steered the route.
+                        travelTabSent = TryPressTargetCycleAtCamera(
+                            _waypoints.Peek().CameraDistanceLock, preserveSteering: true);
+                        if (travelTabSent)
+                        {
+                            if (ExpHuntLoopMode && targetRead && targetId <= 0 && _isMovingForward)
+                                _expCombatContext.RecordTabAttempt(_expContextNow);
+                            ArmManaRegenCastOpportunity("TAB target cycle");
+                        }
+                        break;
+                    }
+
                     if (!TryPressTargetCycleKey())
                     {
                         _postPinkScanTargetCheckPending =
@@ -5476,23 +5520,24 @@ namespace DriverScanTester.Services
 
                 case CombatAction.Attack:
                     _resumeCombatSkillAfterGrouping = false;
-                    ReleaseTurnKey("attack target check", preserveWaypointHeading: true);
+                    StopMoving();
 
                     // Extra safety check on every newly selected attack target: verify that
                     // no other-player marker (player pixels) is visible on screen with the
                     // camera zoomed out BEFORE the first attack swing is held.
                     await RunAttackStartPlayerMarkerCheck(token);
-                    if (token.IsCancellationRequested)
+                    if (token.IsCancellationRequested || (ExpectedMap > 0 && !EvaluateRouteMapGuard()))
                         return;
-                    HoldSkillThree();
-                    if (_isMovingForward)
-                    {
-                        StopMoving();
-                    }
+                    HoldSkillThreeForTarget(targetId);
+                    if (!_isSkillThreeHeld)
+                        _combatHandler.ResetState();
                     await Task.Delay(BotConstants.Delays.CombatAttackWaitMs, token);
                     return;
 
                 case CombatAction.CombatWait:
+                    if (_isMovingForward)
+                        StopMoving();
+
                     if (_dotOpeningController.IsDotted(targetId) && !_isSkillThreeHeld)
                         HoldSkillThreeForTarget(targetId);
 
@@ -5522,17 +5567,17 @@ namespace DriverScanTester.Services
                     // confirmed other player - run the project's existing player response.
                     CombatTargetValidation rejected = ValidateCurrentTarget();
                     HandleRejectedCombatTarget(rejected);
-                    if (ShouldCycleTargetAwayFromRejectedTarget(rejected.TargetId))
+                    if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
+                        return;
+                    bool cycledRejectedTarget = TryCycleAwayFromRejectedTarget(rejected.TargetId, canProbeAtWaypointCamera);
+                    if (canProbeAtWaypointCamera)
                     {
-                        _log($"[CombatSafety] Cycling target away from rejected TargetId={rejected.TargetId} " +
-                             $"(attempt {_rejectedTargetTabCount}/{BotConstants.CombatSafety.MaxTargetCycleAttemptsForRejectedTarget}).");
-                        if (TryPressTargetCycleKey())
-                            await Task.Delay(BotConstants.Delays.PreTabWaitMs, token);
+                        travelTabSent = cycledRejectedTarget;
+                        break;
                     }
-                    else
-                    {
-                        await Task.Delay(BotConstants.Delays.CombatAttackWaitMs, token);
-                    }
+                    await Task.Delay(cycledRejectedTarget
+                        ? BotConstants.Delays.PreTabWaitMs
+                        : BotConstants.Delays.CombatAttackWaitMs, token);
                     return;
 
                 case CombatAction.PotionsUsed:
@@ -5582,13 +5627,9 @@ namespace DriverScanTester.Services
             if (currentMode == BotMode.MoveAndAttack && !_isUnstuckRoutineActive &&
                 !IsAutomaticLootDisabled)
             {
-                bool isCombatStillActive = combatAction == CombatAction.Attack ||
-                                           combatAction == CombatAction.CombatWait ||
-                                           combatAction == CombatAction.TabTarget ||
-                                           combatAction == CombatAction.PotionsUsed;
-                bool mobSelectedNow = _memoryService.IsMobSelected();
+                bool mobSelectedNow = !travelTabSent && _memoryService.IsMobSelected();
 
-                if (isCombatStillActive || mobSelectedNow)
+                if (mobSelectedNow)
                 {
                     // Combat active — remember it so the loot wait can arm when it ends,
                     // and drop any wait session in progress (it re-arms after this combat).
@@ -5663,7 +5704,7 @@ namespace DriverScanTester.Services
                 _lootWaitDeadline = DateTime.MinValue;
             }
 
-            if (TickExpContextReturn(currX, currY))
+            if (TickExpContextReturn(legacyX, legacyY))
                 return;
 
             // ── Mana regen — automatic Sorcerer mana restoration (key 6) ──
@@ -5671,7 +5712,7 @@ namespace DriverScanTester.Services
             // monster, no retarget scan is pending, loot/grouping/recovery do not own the input
             // and the route context still matches the armed opportunity. Runs in the ordinary
             // combat flow AND in final-waypoint combat standby (both fall through here).
-            if (!_continueRouteWithoutCombat && await TryCastManaRegenAsync(token))
+            if (!travelTabSent && !_continueRouteWithoutCombat && await TryCastManaRegenAsync(token))
                 return;
 
             // Once regeneration starts, waypoint navigation stays parked until mana
@@ -5709,7 +5750,7 @@ namespace DriverScanTester.Services
                     !IsAutomaticLootDisabled && _lootBarrier.IsBlockingNavigation))
             {
                 _log($"[RouteResync] executing: pos=({currX:F1},{currY:F1}) waypoints={_waypoints.Count}");
-                var resyncResult = RouteResyncFromCurrentPosition(currX, currY);
+                var resyncResult = RouteResyncFromCurrentPosition(legacyX, legacyY);
 
                 if (ExpHuntLoopMode && resyncResult is RouteResyncResult.Applied or RouteResyncResult.SameTarget)
                 {
@@ -5754,6 +5795,9 @@ namespace DriverScanTester.Services
             if (_waypoints.Count > 0)
             {
                 var activeTarget = _waypoints.Peek();
+                if (!CanNavigateToWaypoint(activeTarget))
+                    return;
+                (currX, currY) = PositionForWaypoint(activeTarget, legacyX, legacyY);
                 float distToTarget = GeometryUtils.Distance(currX, currY, activeTarget.X, activeTarget.Y);
 
                 // ── Normal movement path ──
@@ -5761,14 +5805,14 @@ namespace DriverScanTester.Services
                 // Check final-waypoint soft completion
                 if (IsLastWaypoint() && distToTarget <= FINAL_GOAL_SOFT_RADIUS)
                 {
-                    if (await CheckFinalGoalSoftCompletion(currX, currY, activeTarget, distToTarget, token))
+                    if (await CheckFinalGoalSoftCompletion(legacyX, legacyY, activeTarget, distToTarget, token))
                     {
                         return;
                     }
                 }
 
                 bool wasBacktracking = _combatManaBacktrackWaypointsRemaining > 0;
-                await AdvanceReachedWaypoints(currX, currY, token);
+                await AdvanceReachedWaypoints(legacyX, legacyY, token);
                 if (wasBacktracking && _combatManaBacktrackWaypointsRemaining == 0)
                     return;
 
@@ -5786,6 +5830,9 @@ namespace DriverScanTester.Services
                 }
 
                 var target = _waypoints.Peek();
+                if (_resampleRoutePositionAfterOperation || !CanNavigateToWaypoint(target))
+                    return;
+                (currX, currY) = PositionForWaypoint(target, legacyX, legacyY);
                 // A waypoint reached in this tick may have just exposed the next leg;
                 // apply its start camera before this same tick's W-down.
                 await EnsureWaypointStartCameraAngleAsync(target, token);
@@ -6079,7 +6126,10 @@ namespace DriverScanTester.Services
                 // Positional waypoints must actually be reached first.
                 if (!target.IsOperationStep)
                 {
-                    float dist = GeometryUtils.Distance(currX, currY, target.X, target.Y);
+                    if (!CanNavigateToWaypoint(target))
+                        break;
+                    var (x, y) = PositionForWaypoint(target, currX, currY);
+                    float dist = GeometryUtils.Distance(x, y, target.X, target.Y);
                     float threshold = GetEffectiveWaypointReachThreshold(target);
 
                     if (dist > threshold)
@@ -6087,7 +6137,7 @@ namespace DriverScanTester.Services
                         break;
                     }
 
-                    ConfirmCotRouteMovement(currX, currY);
+                    ConfirmCotRouteMovement(x, y);
                     if (!cotApproachPoint && _initialPath.Contains(target))
                     {
                         _lastReachedWaypoint = target;
@@ -6128,6 +6178,7 @@ namespace DriverScanTester.Services
                 if (!isGhost && !string.IsNullOrWhiteSpace(target.OnArrivalOperation))
                 {
                     await RunArrivalOperationAsync(target, token);
+                    _resampleRoutePositionAfterOperation = _routeHasPreciseWaypoints;
                 }
                 else if (target.IsOperationStep && !isGhost)
                 {
@@ -6176,6 +6227,9 @@ namespace DriverScanTester.Services
                     if (_goalReached)
                         return true;
                 }
+
+                if (_resampleRoutePositionAfterOperation)
+                    break;
             }
 
             // The next waypoint is now authoritative for the path-level policy. Release
@@ -7856,27 +7910,62 @@ namespace DriverScanTester.Services
             float dist = GeometryUtils.Distance(currX, currY, targetX, targetY);
             float reachBase = GeometryUtils.GetWaypointReachThreshold(MovementPrecision.Medium);
             float freezeThreshold = Math.Max(reachBase * 2.0f, HeadingFreezeDistanceBase);
-            bool nearWaypointHeadingFrozen = dist <= freezeThreshold;
-
-            if (steeringMode == MovementSteeringMode.KeyboardTurn)
+            bool nearWaypoint = dist <= freezeThreshold;
+            bool sameWaypoint = _nearHeadingWaypoint == (targetX, targetY);
+            bool keyboardSteering = steeringMode == MovementSteeringMode.KeyboardTurn;
+            float? previousHeading = sameWaypoint && keyboardSteering ? _keyboardFrozenBearingDeg : null;
+            if (!keyboardSteering && (nearWaypoint || sameWaypoint) && _hasLastGameAngle &&
+                _memoryService.TryGetCameraAngleBits(out int angleBits))
             {
-                // Keep the existing freeze distance calculation; freeze the desired
-                // waypoint bearing instead of the last directly-written camera angle.
-                if (nearWaypointHeadingFrozen)
+                float liveAngle = BitConverter.Int32BitsToSingle(angleBits);
+                if (float.IsFinite(liveAngle))
+                    previousHeading = GeometryUtils.ConvertRadiansToBearingDeg(GameMemoryService.NormalizeRadians(liveAngle));
+            }
+
+            // Compare against the previous approach before dropping the freeze. A sample
+            // can land outside the radius after a late tick even though it crossed the point.
+            bool discardFrozenHeading = false;
+            bool waypointBehindHeading = false;
+            if (previousHeading is float reference)
+            {
+                float bestDistance = sameWaypoint ? _nearHeadingBestDistance : float.PositiveInfinity;
+                discardFrozenHeading = ShouldRefreshNearWaypointHeading(
+                    reference, targetBearingDeg, dist, bestDistance, out waypointBehindHeading);
+            }
+
+            if (!nearWaypoint || !sameWaypoint)
+            {
+                _nearHeadingWaypoint = nearWaypoint ? (targetX, targetY) : null;
+                _nearHeadingBestDistance = float.PositiveInfinity;
+                _keyboardFrozenBearingDeg = null;
+            }
+
+            if (nearWaypoint)
+            {
+                _nearHeadingBestDistance = keyboardSteering && discardFrozenHeading
+                    ? dist
+                    : Math.Min(_nearHeadingBestDistance, dist);
+                if (keyboardSteering)
                 {
-                    if (!_keyboardFrozenBearingDeg.HasValue)
+                    if (discardFrozenHeading)
+                    {
+                        _log($"[Steering] Near-waypoint heading corrected from {previousHeading:F1}° to {targetBearingDeg:F1}°.");
+                        _keyboardFrozenBearingDeg = targetBearingDeg;
+                    }
+                    else if (!_keyboardFrozenBearingDeg.HasValue)
                     {
                         _keyboardFrozenBearingDeg = targetBearingDeg;
-                        _log($"[Steering] Near-waypoint heading frozen at {_keyboardFrozenBearingDeg.Value:F1}°");
+                        _log($"[Steering] Near-waypoint heading frozen at {targetBearingDeg:F1}°");
                     }
-
                     targetBearingDeg = _keyboardFrozenBearingDeg.Value;
                 }
-                else
-                {
-                    _keyboardFrozenBearingDeg = null;
-                }
             }
+
+            if (waypointBehindHeading && _isMovingForward && !_startCameraLockActive)
+                RearmInitialHeadingAlignment("waypoint passed outside reach");
+
+            if (!keyboardSteering && discardFrozenHeading && !_startCameraLockActive)
+                _hasLastGameAngle = false;
 
             // First step of a new path: finish the turn in place before W is pressed.
             // Later waypoints keep the normal move-and-turn steering.
@@ -7886,7 +7975,7 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            if (steeringMode == MovementSteeringMode.KeyboardTurn)
+            if (keyboardSteering)
             {
                 // Continue feedback steering against the frozen target so an unfinished
                 // turn is never left held indefinitely when entering the freeze region.
@@ -7894,10 +7983,7 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            // Preserve the legacy direct-camera near-waypoint behavior: once a camera
-            // heading exists, keep W held and stop changing that heading inside the
-            // original freeze distance.
-            if (_hasLastGameAngle && nearWaypointHeadingFrozen)
+            if (_hasLastGameAngle && nearWaypoint && !discardFrozenHeading)
             {
                 // A locked start angle still owns this update even inside the freeze
                 // radius, otherwise a short leg would skip the lock entirely.
@@ -7909,6 +7995,18 @@ namespace DriverScanTester.Services
             }
 
             ApplySteeringBearing(targetBearingDeg, steeringMode);
+        }
+
+        private static bool ShouldRefreshNearWaypointHeading(
+            float frozenBearing, float currentBearing, float distance, float bestDistance,
+            out bool waypointBehindHeading)
+        {
+            float deviation = Math.Abs(GeometryUtils.GetShortestBearingDiffDeg(frozenBearing, currentBearing));
+            const float distanceNoiseMargin = 0.5f;
+            waypointBehindHeading = deviation >= 90f;
+            return waypointBehindHeading ||
+                (deviation > BotConstants.Movement.KeyboardTurnToleranceDegrees &&
+                 distance > bestDistance + distanceNoiseMargin);
         }
 
         /// <summary>
@@ -8090,6 +8188,8 @@ namespace DriverScanTester.Services
             _lastSetGameAngle = 0f;
             _hasCameraHysteresisCandidate = false;
             _keyboardFrozenBearingDeg = null;
+            _nearHeadingWaypoint = null;
+            _nearHeadingBestDistance = float.PositiveInfinity;
             _cotHeadingVerificationFailures = 0;
         }
 
@@ -8856,7 +8956,12 @@ namespace DriverScanTester.Services
                     return false;
                 if (state.HasCoherentState)
                 {
-                    float distance = GeometryUtils.Distance(state.X, state.Y, waypoint.X, waypoint.Y);
+                    (float X, float Y)? position = waypoint.UsesPrecisePosition
+                        ? _memoryService.ReadPrecisePlayerPosition(state, map)
+                        : (state.X, state.Y);
+                    if (position is not { } current)
+                        return false;
+                    float distance = GeometryUtils.Distance(current.X, current.Y, waypoint.X, waypoint.Y);
                     if (distance <= threshold)
                         return true;
                     if (distance < bestDistance - 0.5f)
@@ -8865,7 +8970,7 @@ namespace DriverScanTester.Services
                         lastProgressMs = timer.ElapsedMilliseconds;
                     }
 
-                    float bearing = GeometryUtils.GetBearingToTargetDeg(state.X, state.Y, waypoint.X, waypoint.Y);
+                    float bearing = GeometryUtils.GetBearingToTargetDeg(current.X, current.Y, waypoint.X, waypoint.Y);
                     int angleBits = BitConverter.SingleToInt32Bits(GeometryUtils.ConvertBearingToRadians(bearing));
                     if (appliedAngleBits != angleBits)
                     {
@@ -9303,7 +9408,7 @@ namespace DriverScanTester.Services
                 bool inputAccepted = TryStartMoving();
                 observation = inputAccepted
                     ? await WaitForCombatRepositionAsync(
-                        currX, currY, target.X, target.Y, reachThreshold, initialDistance, walkMs, authorizedRecovery, token)
+                        currX, currY, target, reachThreshold, initialDistance, walkMs, authorizedRecovery, token)
                     : CombatRepositionObservation.InputDenied(currX, currY, initialDistance);
             }
             finally
@@ -9630,14 +9735,15 @@ namespace DriverScanTester.Services
         private async Task<CombatRepositionObservation> WaitForCombatRepositionAsync(
             float startX,
             float startY,
-            float targetX,
-            float targetY,
+            Waypoint waypoint,
             float reachThreshold,
             float initialDistance,
             int budgetMs,
             bool authorizedRecovery,
             CancellationToken token)
         {
+            float targetX = waypoint.X;
+            float targetY = waypoint.Y;
             CombatRepositionObservation Observe(
                 CombatRepositionResult result,
                 CombatRepositionTermination termination,
@@ -9669,7 +9775,10 @@ namespace DriverScanTester.Services
 
                 // A failed position read is not proof of motion: it leaves the last known
                 // position untouched.
-                var (sampleX, sampleY, sampleRead) = _memoryService.GetPlayerPosition();
+                var (sampleX, sampleY, sampleRead) = ReadPositionForWaypoint(waypoint);
+                if (!sampleRead && waypoint.UsesPrecisePosition)
+                    return Observe(CombatRepositionResult.InsufficientDisplacement,
+                        CombatRepositionTermination.PositionUnreadable, false, lastX, lastY);
                 if (sampleRead)
                 {
                     anyPositionRead = true;
@@ -9704,7 +9813,7 @@ namespace DriverScanTester.Services
 
             // Final position sample: the decision is made on where the character ended the walk.
             // A failed final read can never be reported as a successful reposition.
-            var (endX, endY, endRead) = _memoryService.GetPlayerPosition();
+            var (endX, endY, endRead) = ReadPositionForWaypoint(waypoint);
             if (!endRead)
                 return Observe(CombatRepositionResult.InsufficientDisplacement, CombatRepositionTermination.PositionUnreadable, anyPositionRead, lastX, lastY);
 
@@ -10200,6 +10309,14 @@ namespace DriverScanTester.Services
 
         private void HoldSkillThree() => HoldSkillThreeForTarget(0);
 
+        private void MarkRouteResumeAfterCombat(string reason)
+        {
+            if (_routeResyncPendingAfterCombat)
+                return;
+            _routeResyncPendingAfterCombat = true;
+            _log($"[RouteResync] pending set: reason={reason}");
+        }
+
         private void HoldSkillThreeForTarget(int expectedTargetId)
         {
             lock (_inputLock)
@@ -10225,6 +10342,7 @@ namespace DriverScanTester.Services
                 _log("[Key] 3 hold (attack skill)");
                 SendSkillThreeKeyEvent(keyUp: false);
                 _isSkillThreeHeld = true;
+                MarkRouteResumeAfterCombat("Attack");
                 _dotOpeningController.NotifyNormalAttackStarted();
                 _attackRetryStartedAt = DateTime.UtcNow;
                 _combatHandler.NotifyAttackInputPressed(_attackRetryHasManaBaseline ? mana : null);
@@ -10408,7 +10526,7 @@ namespace DriverScanTester.Services
         /// bot waits for the selection to change, and only restores the budget after
         /// <see cref="BotConstants.CombatSafety.RejectedTargetTabCooldownMs"/>.
         /// </summary>
-        private bool ShouldCycleTargetAwayFromRejectedTarget(int targetId)
+        private bool TryCycleAwayFromRejectedTarget(int targetId, bool useWaypointCamera)
         {
             DateTime now = DateTime.UtcNow;
             if (_rejectedTargetId != targetId ||
@@ -10418,13 +10536,26 @@ namespace DriverScanTester.Services
             {
                 _rejectedTargetId = targetId;
                 _rejectedTargetFirstSeenAt = now;
+                _rejectedTargetNextTabAtUtc = DateTime.MinValue;
                 _rejectedTargetTabCount = 0;
                 _rejectedTargetTabLimitLogged = false;
             }
 
             if (_rejectedTargetTabCount < BotConstants.CombatSafety.MaxTargetCycleAttemptsForRejectedTarget)
             {
+                if (useWaypointCamera && now < _rejectedTargetNextTabAtUtc)
+                    return false;
+                // Keep the old TAB settle cadence while letting route updates run freely.
+                _rejectedTargetNextTabAtUtc = now.AddMilliseconds(
+                    BotConstants.Delays.PreTabWaitMs + BotConstants.Delays.PathRunnerTickMs);
+                bool pressed = useWaypointCamera
+                    ? TryPressTargetCycleAtCamera(_waypoints.Peek().CameraDistanceLock, preserveSteering: true)
+                    : TryPressTargetCycleKey();
+                if (!pressed)
+                    return false;
                 _rejectedTargetTabCount++;
+                _log($"[CombatSafety] Cycled away from rejected TargetId={targetId} " +
+                     $"(attempt {_rejectedTargetTabCount}/{BotConstants.CombatSafety.MaxTargetCycleAttemptsForRejectedTarget}).");
                 return true;
             }
 
@@ -10445,11 +10576,9 @@ namespace DriverScanTester.Services
         /// Internal so regression tests can reproduce an in-flight search.</summary>
         internal void StartCombatRetargetSearch()
         {
-            // The search can own several ticks with no bearing sample. End steering
-            // before that gap so a held key or edge cursor cannot turn unchecked.
-            if (ExpHuntLoopMode && _isMovingForward)
-                StopMoving();
-            else
+            // Park the retarget ladder behind the existing combat stop. A search
+            // requested after travel has resumed yields to waypoint-camera TAB.
+            if (!_isMovingForward)
                 ReleaseTurnKey("combat retarget search", preserveWaypointHeading: true);
             // A new enhanced search starts: any previously armed no-enemy cast opportunity
             // belongs to an older, already-superseded target check.
@@ -10810,6 +10939,13 @@ namespace DriverScanTester.Services
             if (stage == CombatRetargetCameraStage.None)
                 return false;
 
+            if (_isMovingForward)
+            {
+                ClearCombatRetargetSearch();
+                TryApplyMovementCameraDistance(restoreCameraDistance);
+                return false;
+            }
+
             if ((currentMode != BotMode.MoveAndAttack && currentMode != BotMode.MoveAndAttackAndLoot) ||
                 !MobGroupingController.IsSupportedCombatMode(CurrentMode))
             {
@@ -10828,7 +10964,10 @@ namespace DriverScanTester.Services
                 : default;
             bool sameKilledTarget = _postKillCloseTargetCheckPending &&
                                     selectedTargetId == _postKillTargetIdBeforeTab;
-            if (validation.IsConfirmedMonster && !sameKilledTarget)
+            // A combined post-kill scan needs the live selection to clear before
+            // it can run. Its close-mob gate retains the existing selected-target policy.
+            bool avoidedTarget = ShouldSkipAvoidedRetargetCandidate(selectedTargetId);
+            if (validation.IsConfirmedMonster && !sameKilledTarget && !avoidedTarget)
             {
                 _log($"[CombatRetarget] Monster selected targetId={selectedTargetId} stage={GetCombatRetargetStageName(stage)}");
                 ClearCombatRetargetSearch();
@@ -10845,7 +10984,8 @@ namespace DriverScanTester.Services
             if (_combatRetargetAwaitingSelection)
             {
                 if (_dotOpeningController.HasEncounter &&
-                    !ObserveDotSelection(Math.Max(0, selectedTargetId), DotOpeningNowProvider(), DotTargetSampleInterval))
+                    !ObserveDotSelection(avoidedTarget ? 0 : Math.Max(0, selectedTargetId),
+                        DotOpeningNowProvider(), DotTargetSampleInterval))
                     return true;
 
                 bool shouldRunPinkCheck = _postKillCloseTargetCheckPending &&
@@ -10969,8 +11109,12 @@ namespace DriverScanTester.Services
                 return false;
             CombatTargetValidation validation = ValidateCurrentTarget();
             return validation.IsConfirmedMonster &&
+                   !ShouldSkipAvoidedRetargetCandidate(targetId) &&
                    (!_postKillCloseTargetCheckPending || targetId != _postKillTargetIdBeforeTab);
         }
+
+        private bool ShouldSkipAvoidedRetargetCandidate(int targetId)
+            => !IsPostKillCloseMobCheckPending && _combatHandler.IsAvoidingTarget(targetId);
 
         private short GetRetargetRestoreCameraDistance()
             => _finalStandbyActive
@@ -10980,12 +11124,16 @@ namespace DriverScanTester.Services
                     : Waypoint.DefaultCameraDistanceLock;
 
         private bool TryPressTargetCycleKey()
+            => TryPressTargetCycleAtCamera(expectedCameraDistance: null, preserveSteering: false);
+
+        private bool TryPressTargetCycleAtCamera(short? expectedCameraDistance, bool preserveSteering)
         {
             bool pressed = TryPressTargetCycleKey(
-                expectedCameraDistance: null,
-                out _, out _, out _);
+                expectedCameraDistance, out bool cameraCheckAttempted, out bool cameraRead, out short actualDistance, preserveSteering);
             if (pressed)
                 _log("[Key] TAB (target cycle)");
+            else if (cameraCheckAttempted)
+                _log($"[Combat] TAB deferred: waypoint camera expected={expectedCameraDistance}, actual={(cameraRead ? actualDistance.ToString() : "unreadable")}.");
             return pressed;
         }
 
@@ -10993,9 +11141,11 @@ namespace DriverScanTester.Services
             short? expectedCameraDistance,
             out bool cameraCheckAttempted,
             out bool cameraReadSucceeded,
-            out short actualCameraDistance)
+            out short actualCameraDistance,
+            bool preserveSteering = false)
         {
-            ReleaseTurnKey("TAB target cycle", preserveWaypointHeading: true);
+            if (!preserveSteering)
+                ReleaseTurnKey("TAB target cycle", preserveWaypointHeading: true);
             bool pressed = false;
             bool localCameraCheckAttempted = false;
             bool localCameraReadSucceeded = false;
@@ -11003,6 +11153,9 @@ namespace DriverScanTester.Services
 
             void Press()
             {
+                if (Volatile.Read(ref _stopRequested) != 0)
+                    return;
+
                 if (expectedCameraDistance.HasValue)
                 {
                     localCameraCheckAttempted = true;
@@ -11197,10 +11350,12 @@ namespace DriverScanTester.Services
             float bestDist = float.MaxValue;
             for (int i = 0; i <= lastIndex; i++)
             {
-                if (_initialPath[i].IsOperationStep ||
-                    (avoidCotWall && CrossesCotWall(currX, currY, _initialPath[i])))
+                Waypoint waypoint = _initialPath[i];
+                var (x, y) = PositionForWaypoint(waypoint, currX, currY);
+                if (waypoint.IsOperationStep ||
+                    (avoidCotWall && CrossesCotWall(x, y, waypoint)))
                     continue;
-                float d = GeometryUtils.Distance(currX, currY, _initialPath[i].X, _initialPath[i].Y);
+                float d = GeometryUtils.Distance(x, y, waypoint.X, waypoint.Y);
                 if (d < bestDist ||
                     (d == bestDist && currentTargetIndex >= 0 &&
                      Math.Abs(i - currentTargetIndex) < Math.Abs(bestIdx - currentTargetIndex)))
@@ -11240,7 +11395,8 @@ namespace DriverScanTester.Services
                 var newTarget = _initialPath[startIndex];
                 bool sameTarget = LoopPath
                     ? startIndex == GetCurrentWaypointIndex(goBackward)
-                    : GeometryUtils.Distance(currentTarget.X, currentTarget.Y, newTarget.X, newTarget.Y) < 0.5f;
+                    : currentTarget.UsesPrecisePosition == newTarget.UsesPrecisePosition &&
+                      GeometryUtils.Distance(currentTarget.X, currentTarget.Y, newTarget.X, newTarget.Y) < 0.5f;
                 if (sameTarget)
                 {
                     _log($"[RouteResync] Rebuild skipped: same target (index={startIndex})");
@@ -11331,6 +11487,8 @@ namespace DriverScanTester.Services
                 _log("[RouteResync] skipped terminal: path-too-short (count < 2)");
                 return RouteResyncResult.TerminalSkip;
             }
+            if (_routeHasPreciseWaypoints && !_preciseRoutePosition.HasValue)
+                return RouteResyncResult.TemporarySkip;
             if (_isUnstuckRoutineActive)
             {
                 _log("[RouteResync] skipped temporary: unstuck-active");
@@ -11369,7 +11527,8 @@ namespace DriverScanTester.Services
                     return RouteResyncResult.TerminalSkip;
 
                 Waypoint nearest = _initialPath[nearestIndex];
-                float distance = GeometryUtils.Distance(currX, currY, nearest.X, nearest.Y);
+                var (x, y) = PositionForWaypoint(nearest, currX, currY);
+                float distance = GeometryUtils.Distance(x, y, nearest.X, nearest.Y);
                 float mediumReach = GeometryUtils.GetWaypointReachThreshold(MovementPrecision.Medium);
                 _log($"[RouteResync] Post-combat nearest waypoint #{nearestIndex + 1} ({nearest.X:F1},{nearest.Y:F1}), distance={distance:F2}, Medium reach={mediumReach:F2}.");
                 var result = RebuildWaypointQueueFromIndex(nearestIndex, oldTarget);
@@ -11417,15 +11576,17 @@ namespace DriverScanTester.Services
 
                 var a = _initialPath[idxA];
                 var b = _initialPath[idxB];
+                var approach = openLoopBackward ? a : b;
+                var (x, y) = PositionForWaypoint(approach, currX, currY);
 
                 // Method steps have no meaningful position — resync geometry is
                 // purely positional, so segments touching one are skipped.
                 if (a.IsOperationStep || b.IsOperationStep ||
-                    (cotRoute && CrossesCotWall(currX, currY, openLoopBackward ? a : b)))
+                    (cotRoute && CrossesCotWall(x, y, approach)))
                     continue;
 
                 var (_, _, t, dist) = GeometryUtils.ProjectPointOnSegment(
-                    currX, currY, a.X, a.Y, b.X, b.Y);
+                    x, y, a.X, a.Y, b.X, b.Y);
 
                 // Primary criterion: smallest distance to segment
                 const float tieEpsilon = BotConstants.Movement.RouteResyncTieDistanceEpsilon;
@@ -11549,9 +11710,12 @@ namespace DriverScanTester.Services
             {
                 int approachIndex = openLoopBackward ? bestSegmentStart : bestSegmentEnd;
                 Waypoint approach = _initialPath[approachIndex];
-                if (CrossesCotWall(currX, currY, _initialPath[nextWpIndex]) ||
+                Waypoint next = _initialPath[nextWpIndex];
+                var (nextX, nextY) = PositionForWaypoint(next, currX, currY);
+                var (approachX, approachY) = PositionForWaypoint(approach, currX, currY);
+                if (CrossesCotWall(nextX, nextY, next) ||
                     (bestDist <= maxSegDist && RequiresVerifiedCotHeading(approach) &&
-                     GeometryUtils.Distance(currX, currY, approach.X, approach.Y) >
+                     GeometryUtils.Distance(approachX, approachY, approach.X, approach.Y) >
                          GetEffectiveWaypointReachThreshold(approach)))
                 {
                     nextWpIndex = approachIndex;
@@ -11561,7 +11725,9 @@ namespace DriverScanTester.Services
             // ── Non-loop guard: if already near the last waypoint, let natural completion handle it ──
             if (!LoopPath && nextWpIndex >= _initialPath.Count - 1)
             {
-                float distToLast = GeometryUtils.Distance(currX, currY, _initialPath[^1].X, _initialPath[^1].Y);
+                Waypoint terminal = _initialPath[^1];
+                var (x, y) = PositionForWaypoint(terminal, currX, currY);
+                float distToLast = GeometryUtils.Distance(x, y, terminal.X, terminal.Y);
                 if (distToLast <= BotConstants.Movement.RouteResyncNearWaypointDistance)
                 {
                     _log($"[RouteResync] skipped terminal: already-near-last-waypoint d={distToLast:F2}");
@@ -11575,11 +11741,11 @@ namespace DriverScanTester.Services
                     // character stands instead of walking away from the destination.
                     if (isInitialResync &&
                         (_waypoints.Count == 0 ||
+                         _waypoints.Peek().UsesPrecisePosition != terminal.UsesPrecisePosition ||
                          GeometryUtils.Distance(
                              _waypoints.Peek().X, _waypoints.Peek().Y,
                              _initialPath[^1].X, _initialPath[^1].Y) > 0.5f))
                     {
-                        var terminal = _initialPath[^1];
                         _log($"[RouteResync] initial resync at the route end — targeting terminal waypoint #{_initialPath.Count} ({terminal.X:F1},{terminal.Y:F1}) so the route completes here instead of walking back to waypoint #1.");
                         return RebuildWaypointQueueFromIndex(_initialPath.Count - 1, oldTarget);
                     }
@@ -11608,7 +11774,8 @@ namespace DriverScanTester.Services
                 if (startCameraIndex >= 0)
                 {
                     var kept = _initialPath[startCameraIndex];
-                    float keptDistance = GeometryUtils.Distance(currX, currY, kept.X, kept.Y);
+                    var (x, y) = PositionForWaypoint(kept, currX, currY);
+                    float keptDistance = GeometryUtils.Distance(x, y, kept.X, kept.Y);
                     _log($"[RouteResync] start-camera guard: waypoint {startCameraIndex + 1} ({kept.X:F1},{kept.Y:F1}) has StartCam:{CameraAngleValue.Describe(kept.StartCameraAngleBits)} and would be skipped (d={keptDistance:F2}, reach={GetEffectiveWaypointReachThreshold(kept):F2}) — targeting it first so the camera is written before W.");
                     nextWpIndex = startCameraIndex;
                     reason += "+startcam-guard";
@@ -11657,7 +11824,8 @@ namespace DriverScanTester.Services
                 return -1;
 
             var target = _initialPath[nextWpIndex];
-            float bestDistance = GeometryUtils.Distance(currX, currY, target.X, target.Y);
+            var (targetX, targetY) = PositionForWaypoint(target, currX, currY);
+            float bestDistance = GeometryUtils.Distance(targetX, targetY, target.X, target.Y);
             int bestIndex = -1;
 
             for (int i = 0; i < nextWpIndex; i++)
@@ -11666,7 +11834,8 @@ namespace DriverScanTester.Services
                 if (candidate.IsOperationStep || !candidate.StartCameraAngleBits.HasValue)
                     continue;
 
-                float distance = GeometryUtils.Distance(currX, currY, candidate.X, candidate.Y);
+                var (x, y) = PositionForWaypoint(candidate, currX, currY);
+                float distance = GeometryUtils.Distance(x, y, candidate.X, candidate.Y);
                 if (distance >= bestDistance)
                     continue;
 

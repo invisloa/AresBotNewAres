@@ -152,8 +152,13 @@ namespace DriverScanTester.Services
                     // selection gap. Only its settled retarget search confirms exhaustion.
                     if (!readable || targetId <= 0)
                     {
-                        if (!_dotOpeningController.HasEncounter)
+                        if (!HasUnresolvedDotCombat && !_isSkillThreeHeld)
                             return false;
+                        if (_isMovingForward && !_isSkillThreeHeld)
+                        {
+                            _dotSelectionSample = null;
+                            return false;
+                        }
                         ReleaseSkillThree();
                         if (!readable)
                         {
@@ -162,9 +167,13 @@ namespace DriverScanTester.Services
                         }
                         if (!ObserveDotSelection(0, now, DotTabSettle))
                             return true;
-                        if (_dotLastNormalTarget == 0 && _combatRetargetCameraStage == CombatRetargetCameraStage.None &&
+                        if (!_isMovingForward && _dotLastNormalTarget == 0 &&
+                            _combatRetargetCameraStage == CombatRetargetCameraStage.None &&
                             !_combatRetargetFailed && !_lootBarrier.IsBlockingNavigation)
+                        {
                             StartCombatRetargetSearch();
+                            return true;
+                        }
                         _dotLastNormalTarget = 0;
                         return false;
                     }
@@ -189,7 +198,6 @@ namespace DriverScanTester.Services
                     _resumeCombatSkillAfterGrouping = false;
                     _manaRegenActive = false;
                     ClearManaRegenCastOpportunity("DoT sweep started", log: false);
-                    _routeResyncPendingAfterCombat = true;
                     StopMoving();
                     SendSyntheticBackwardKeyEvent(keyUp: true);
                     ReleaseCombatKeys();
@@ -229,6 +237,8 @@ namespace DriverScanTester.Services
                 return true;
             }
         }
+
+        private bool HasUnresolvedDotCombat => _dotOpeningController.HasEncounter && _routeResyncPendingAfterCombat;
 
         private void TickDotSweepSelection(int targetId, int durationMs, BotMode mode, float x, float y,
             bool positionChanged, DateTime now, CancellationToken token, out int stalledTargetId)
@@ -380,6 +390,7 @@ namespace DriverScanTester.Services
                 encounter.StartHold(_dotLastAttackProgressAt, mana);
                 try { SendSkillFourKeyEvent(keyUp: false); }
                 catch { ReleaseSkillFour(); throw; }
+                MarkRouteResumeAfterCombat("DoT attack");
                 if (!_memoryService.TryGetSelectedTargetId(out verifiedTarget) || verifiedTarget != targetId)
                     ReleaseSkillFour();
                 return;

@@ -55,6 +55,20 @@ namespace DriverScanTester.ViewModels
             set => SetProperty(ref _segmentPrecision, value);
         }
 
+        private WaypointCoordinateMode _segmentCoordinateMode = WaypointCoordinateMode.Precise;
+        public WaypointCoordinateMode SegmentCoordinateMode
+        {
+            get => _segmentCoordinateMode;
+            set => SetProperty(ref _segmentCoordinateMode, value);
+        }
+
+        private WaypointCoordinateMode _newPointCoordinateMode;
+        public WaypointCoordinateMode NewPointCoordinateMode
+        {
+            get => _newPointCoordinateMode;
+            set => SetProperty(ref _newPointCoordinateMode, value);
+        }
+
         private BotMode _segmentBotMode = BotMode.OnlyMove;
         public BotMode SegmentBotMode
         {
@@ -196,8 +210,10 @@ namespace DriverScanTester.ViewModels
         public ICommand MovePointUpCommand { get; }
         public ICommand MovePointDownCommand { get; }
         public ICommand CapturePositionCommand { get; }
+        public ICommand CaptureSelectedPositionCommand { get; }
         public ICommand CaptureCameraAngleCommand { get; }
         public ICommand ClearPathCommand { get; }
+        public ICommand NewPathCommand { get; }
         public ICommand ClearArrivalOperationCommand { get; }
         public ICommand SaveSegmentCommand { get; }
         public ICommand LoadSegmentCommand { get; } // Load into editor
@@ -233,8 +249,11 @@ namespace DriverScanTester.ViewModels
             MovePointUpCommand = new RelayCommand(_ => MovePoint(-1), _ => SelectedPoint != null);
             MovePointDownCommand = new RelayCommand(_ => MovePoint(1), _ => SelectedPoint != null);
             CapturePositionCommand = new RelayCommand(_ => CapturePosition());
+            CaptureSelectedPositionCommand = new RelayCommand(_ => CapturePosition(SelectedPoint),
+                _ => SelectedPoint is { IsOperationStep: false });
             CaptureCameraAngleCommand = new RelayCommand(_ => CaptureCameraAngle(), _ => SelectedPoint != null);
             ClearPathCommand = new RelayCommand(_ => Points.Clear());
+            NewPathCommand = new RelayCommand(_ => NewPath());
             ClearArrivalOperationCommand = new RelayCommand(_ => ClearArrivalOperation(), _ => SelectedPoint != null);
             SaveSegmentCommand = new RelayCommand(_ => SaveSegment());
             LoadSegmentCommand = new RelayCommand(_ => LoadSegmentIntoEditor(), _ => !string.IsNullOrEmpty(SelectedAvailableSegment));
@@ -262,37 +281,55 @@ namespace DriverScanTester.ViewModels
         /// to fill the start position / protection values.
         /// </summary>
         private (float X, float Y, int Map, bool Success) CaptureGameState()
+            => ReadGamePosition(includePrecise: false, readMap: true) is { } position
+                ? (position.X, position.Y, position.Map, true)
+                : (0, 0, 0, false);
+
+        private (float X, float Y, int Map)? ReadGamePosition(
+            bool includePrecise, bool readMap = false)
         {
             if (!_gameAccess.IsAttached())
-                return (0, 0, 0, false);
+                return null;
 
             ulong moduleBase = _gameAccess.GetModuleBase();
             int ptrSize = _gameAccess.GetPointerSize();
             uint pid = _gameAccess.GetPid();
-            if (moduleBase == 0 || ptrSize == 0 || pid == 0) return (0, 0, 0, false);
+            if (moduleBase == 0 || ptrSize == 0 || pid == 0) return null;
 
             // 1. Read Player Ptr
             ulong ptrAddr = moduleBase + PlayerPtrOffset;
             byte[] buf = new byte[ptrSize];
-            if (!_gameAccess.ReadMemory(pid, ptrAddr, buf, 0)) return (0, 0, 0, false);
+            if (!_gameAccess.ReadMemory(pid, ptrAddr, buf, 0)) return null;
 
             ulong playerBase = (ptrSize == 4) ? BitConverter.ToUInt32(buf, 0) : BitConverter.ToUInt64(buf, 0);
-            if (playerBase == 0) return (0, 0, 0, false);
+            if (playerBase == 0) return null;
 
-            // 2. Read X (short), Y (short), map number (int)
             byte[] xBuf = new byte[2];
             byte[] yBuf = new byte[2];
             byte[] mapBuf = new byte[4];
-
-            if (!_gameAccess.ReadMemory(pid, playerBase + XOffset, xBuf, 0)) return (0, 0, 0, false);
-            if (!_gameAccess.ReadMemory(pid, playerBase + YOffset, yBuf, 0)) return (0, 0, 0, false);
-            if (!_gameAccess.ReadMemory(pid, playerBase + MapOffset, mapBuf, 0)) return (0, 0, 0, false);
-
-            float x = (float)BitConverter.ToInt16(xBuf, 0);
-            float y = (float)BitConverter.ToInt16(yBuf, 0);
+            if ((readMap || includePrecise) && !_gameAccess.ReadMemory(pid, playerBase + MapOffset, mapBuf, 0))
+                return null;
             int map = BitConverter.ToInt32(mapBuf, 0);
 
-            return (x, y, map, true);
+            if (!_gameAccess.ReadMemory(pid, playerBase + XOffset, xBuf, 0)) return null;
+            if (!_gameAccess.ReadMemory(pid, playerBase + YOffset, yBuf, 0)) return null;
+
+            float x = BitConverter.ToInt16(xBuf, 0);
+            float y = BitConverter.ToInt16(yBuf, 0);
+            if (!includePrecise)
+                return (x, y, map);
+
+            var position = new byte[PrecisePlayerPosition.ReadLength];
+            if (map <= 0 ||
+                !_gameAccess.ReadMemory(pid, playerBase + PrecisePlayerPosition.XOffset, position, 0) ||
+                !_gameAccess.ReadMemory(pid, playerBase + MapOffset, mapBuf, 0) ||
+                BitConverter.ToInt32(mapBuf, 0) != map ||
+                !_gameAccess.ReadMemory(pid, ptrAddr, buf, 0) ||
+                (ptrSize == 4 ? BitConverter.ToUInt32(buf, 0) : BitConverter.ToUInt64(buf, 0)) != playerBase ||
+                PrecisePlayerPosition.Decode(position, x, y) is not { } exact)
+                return null;
+
+            return (exact.X, exact.Y, map);
         }
 
         // ========================== EDITOR LOGIC ==========================
@@ -301,7 +338,11 @@ namespace DriverScanTester.ViewModels
         {
             short cameraDistanceLock = GetSegmentCameraDistanceLock();
             short attackDisengageDistance = GetSegmentAttackDisengageDistance();
-            Points.Add(new PathPoint(0, 0, SegmentPrecision, SegmentBotMode, cameraDistanceLock, attackDisengageDistance, SegmentZoneRestriction, steeringMode: SegmentSteeringMode));
+            Points.Add(new PathPoint(0, 0, SegmentPrecision, SegmentBotMode, cameraDistanceLock,
+                attackDisengageDistance, SegmentZoneRestriction, steeringMode: SegmentSteeringMode)
+            {
+                CoordinateMode = NewPointCoordinateMode
+            });
             StatusText = $"Added new point (0,0) with cam lock {cameraDistanceLock}, attack disengage {attackDisengageDistance} and {DescribeSteering(SegmentSteeringMode)} steering.";
         }
 
@@ -414,63 +455,76 @@ namespace DriverScanTester.ViewModels
             }
 
             SelectedPoint.StartCameraAngleBits = angleBits;
-            StatusText = $"Captured current camera angle {CameraAngleValue.Describe(angleBits)} into point ({SelectedPoint.X}, {SelectedPoint.Y}).";
+            StatusText = $"Captured current camera angle {CameraAngleValue.Describe(angleBits)} into the selected point.";
         }
 
-        private void CapturePosition()
-        {            if (!_gameAccess.IsAttached())
+        private void CapturePosition(PathPoint? point = null)
+        {
+            if (!_gameAccess.IsAttached())
             {
                 StatusText = "Not attached — attach to the game to capture the player position.";
                 return;
             }
 
-            ulong moduleBase = _gameAccess.GetModuleBase();
-            int ptrSize = _gameAccess.GetPointerSize();
-            uint pid = _gameAccess.GetPid();
-
-            if (moduleBase == 0 || ptrSize == 0 || pid == 0)
+            var pointMode = point?.CoordinateMode ?? NewPointCoordinateMode;
+            var source = ResolveCoordinateMode(pointMode);
+            if (ReadGamePosition(includePrecise: source == WaypointCoordinateMode.Precise) is not { } position)
             {
-                StatusText = "Error: Invalid module base or pointer size.";
+                StatusText = $"Could not read {source} X/Y. Try again once the map and position have loaded.";
                 return;
             }
 
-            // 1. Read Player Ptr
-            ulong ptrAddr = moduleBase + PlayerPtrOffset;
-            byte[] buf = new byte[ptrSize];
-            if (!_gameAccess.ReadMemory(pid, ptrAddr, buf, 0)) 
+            if (point == null)
             {
-                StatusText = "Error: Failed to read player pointer address.";
-                return;
-            }
-
-            ulong playerBase = (ptrSize == 4) ? BitConverter.ToUInt32(buf, 0) : BitConverter.ToUInt64(buf, 0);
-            if (playerBase == 0)
-            {
-                StatusText = "Error: Player base is 0.";
-                return;
-            }
-
-            // 2. Read X, Y
-            byte[] xBuf = new byte[2];
-            byte[] yBuf = new byte[2];
-
-            // Helper wrapper for read
-            bool Read(ulong addr, byte[] b) => _gameAccess.ReadMemory(pid, addr, b, 0);
-
-            if (Read(playerBase + XOffset, xBuf) && Read(playerBase + YOffset, yBuf))
-            {
-                float x = (float)BitConverter.ToInt16(xBuf, 0);
-                float y = (float)BitConverter.ToInt16(yBuf, 0);
-                short cameraDistanceLock = GetSegmentCameraDistanceLock();
-                short attackDisengageDistance = GetSegmentAttackDisengageDistance();
-                Points.Add(new PathPoint(x, y, SegmentPrecision, SegmentBotMode, cameraDistanceLock, attackDisengageDistance, SegmentZoneRestriction, steeringMode: SegmentSteeringMode));
-                StatusText = $"Captured ({x}, {y}) with {SegmentPrecision} precision, {SegmentBotMode}, {DescribeSteering(SegmentSteeringMode)} steering, cam lock {cameraDistanceLock}, attack disengage {attackDisengageDistance}.";
+                Points.Add(new PathPoint(position.X, position.Y, SegmentPrecision, SegmentBotMode,
+                    GetSegmentCameraDistanceLock(), GetSegmentAttackDisengageDistance(),
+                    SegmentZoneRestriction, steeringMode: SegmentSteeringMode) { CoordinateMode = pointMode });
             }
             else
             {
-                StatusText = "Error: Failed to read position.";
+                point.X = position.X;
+                point.Y = position.Y;
             }
+            StatusText = $"Captured {source} X/Y ({WaypointCoordinateText.Format(position.X)}, {WaypointCoordinateText.Format(position.Y)}).";
         }
+
+        private WaypointCoordinateMode ResolveCoordinateMode(WaypointCoordinateMode mode)
+            => mode == WaypointCoordinateMode.UsePathDefault ? SegmentCoordinateMode : mode;
+
+        private void NewPath()
+        {
+            Points.Clear();
+            SelectedPoint = null;
+            SegmentName = "NewSegment";
+            SegmentCoordinateMode = WaypointCoordinateMode.Precise;
+            NewPointCoordinateMode = WaypointCoordinateMode.UsePathDefault;
+            SegmentPrecision = MovementPrecision.Medium;
+            SegmentBotMode = BotMode.OnlyMove;
+            SegmentSteeringMode = MovementSteeringMode.KeyboardTurn;
+            SegmentCameraDistanceLockText = PathPoint.DefaultCameraDistanceLock.ToString();
+            SegmentAttackDisengageDistanceText = PathPoint.DefaultAttackDisengageDistance.ToString();
+            SegmentZoneRestriction = ZoneRestriction.OutsideOnly;
+            LoopRoute = false;
+            DisableAllLoot = false;
+            IgnoreAlliancePlayers = false;
+            IgnoreEmpirePlayers = false;
+            StatusText = "New path uses Precise coordinates.";
+        }
+
+        private PathSegment CreateSegment() => new()
+        {
+            Name = SegmentName,
+            Precision = SegmentPrecision,
+            Mode = SegmentBotMode,
+            CoordinateMode = SegmentCoordinateMode,
+            NewPointCoordinateMode = NewPointCoordinateMode,
+            LoopRoute = LoopRoute,
+            DisableAllLoot = DisableAllLoot,
+            IgnoreAlliancePlayers = IgnoreAlliancePlayers,
+            IgnoreEmpirePlayers = IgnoreEmpirePlayers,
+            ZoneRestriction = SegmentZoneRestriction,
+            Points = Points.ToList()
+        };
 
         private void SaveSegment()
         {
@@ -493,20 +547,7 @@ namespace DriverScanTester.ViewModels
 
             try
             {
-                var segment = new PathSegment
-                {
-                    Name = SegmentName,
-                    Precision = SegmentPrecision,
-                    Mode = SegmentBotMode,
-                    LoopRoute = LoopRoute,
-                    DisableAllLoot = DisableAllLoot,
-                    IgnoreAlliancePlayers = IgnoreAlliancePlayers,
-                    IgnoreEmpirePlayers = IgnoreEmpirePlayers,
-                    ZoneRestriction = SegmentZoneRestriction,
-                    Points = Points.ToList()
-                };
-
-                string json = JsonSerializer.Serialize(segment);
+                string json = JsonSerializer.Serialize(CreateSegment());
                 File.WriteAllText(path, json);
                 StatusText = $"Saved '{cleanName}' ({Points.Count} points with per-point precision/mode/cam lock/attack disengage, loop={LoopRoute}).";
                 int emptyMethodSteps = Points.Count(p => p.IsOperationStep && string.IsNullOrWhiteSpace(p.OnArrivalOperation));
@@ -579,6 +620,10 @@ namespace DriverScanTester.ViewModels
                     SegmentName = loaded.Name;
                     SegmentPrecision = loaded.Precision;
                     SegmentBotMode = loaded.Mode;
+                    SegmentCoordinateMode = loaded.CoordinateMode == WaypointCoordinateMode.Precise
+                        ? WaypointCoordinateMode.Precise
+                        : WaypointCoordinateMode.Legacy;
+                    NewPointCoordinateMode = loaded.NewPointCoordinateMode;
                     LoopRoute = loaded.LoopRoute;
                     DisableAllLoot = loaded.DisableAllLoot;
                     IgnoreAlliancePlayers = loaded.IgnoreAlliancePlayers;
@@ -612,25 +657,16 @@ namespace DriverScanTester.ViewModels
                 return;
             }
 
-            var list = Points.Select(p => new DriverScanTester.Services.Waypoint(
-                p.X,
-                p.Y,
-                p.Precision,
-                p.Mode,
-                p.CameraDistanceLock,
-                p.AttackDisengageDistance,
-                p.ZoneRestriction,
-                p.StuckRecoveryType,
-                p.StuckRecoveryOperation,
-                p.StuckRecoveryPath,
-                p.StuckRecoveryMobCameraDistance,
-                p.OnArrivalOperation ?? "",
-                p.IsOperationStep,
-                p.SteeringMode,
-                DisableAllLoot,
-                ignoreAlliancePlayers: IgnoreAlliancePlayers || p.IgnoreAlliancePlayers,
-                ignoreEmpirePlayers: IgnoreEmpirePlayers || p.IgnoreEmpirePlayers,
-                startCameraAngleBits: p.StartCameraAngleBits)).ToList();
+            List<Waypoint> list;
+            try
+            {
+                list = CreateSegment().CreateWaypoints();
+            }
+            catch (InvalidDataException ex)
+            {
+                StatusText = ex.Message;
+                return;
+            }
             OnRunPath?.Invoke(list, LoopRoute);
             StatusText = "Running current editor path...";
         }

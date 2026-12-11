@@ -201,6 +201,15 @@ namespace DriverScanTester.Services
             lock (_sync)
             {
                 MovementDiagnosticSession? session = _currentSession;
+                bool isTestActive = IsTestActiveLocked();
+                bool isObservationActive = IsObservationActiveLocked();
+                TimeSpan elapsed = session == null
+                    ? TimeSpan.Zero
+                    : isTestActive || isObservationActive
+                        ? session.Stopwatch.Elapsed
+                        : TimeSpan.FromMilliseconds(Math.Max(
+                            session.InputInjectionStoppedElapsedMs ?? 0,
+                            session.Samples.LastOrDefault()?.ElapsedMs ?? 0));
                 return new MovementDiagnosticStatus
                 {
                     Phase = _phase,
@@ -213,7 +222,7 @@ namespace DriverScanTester.Services
                         ? session?.InputMethodDescription ?? ""
                         : _activeInputMethod,
                     SessionId = session?.SessionId ?? "",
-                    Elapsed = session?.Stopwatch.Elapsed ?? TimeSpan.Zero,
+                    Elapsed = elapsed,
                     CountdownRemaining = _countdownRemaining,
                     HoldElapsed = _holdElapsed,
                     HoldTarget = _holdTarget,
@@ -223,8 +232,8 @@ namespace DriverScanTester.Services
                     OutputDirectory = session?.OutputDirectory,
                     InputInjectionStoppedUtc = session?.InputInjectionStoppedUtc,
                     RecoveryDurationMs = session?.RecoveryDurationMs,
-                    IsTestActive = IsTestActiveLocked(),
-                    IsObservationActive = IsObservationActiveLocked(),
+                    IsTestActive = isTestActive,
+                    IsObservationActive = isObservationActive,
                     HasCurrentSession = session != null,
                     HasUnreleasedKeys = _keys?.HasOwnedKeys == true
                 };
@@ -263,6 +272,8 @@ namespace DriverScanTester.Services
                     return MovementDiagnosticStartResult.Reject($"Diagnostic refused: {conflict}");
 
                 settings = NormalizeSettings(requestedSettings);
+                if (scenario == MovementDiagnosticScenario.ManualKeyboardBaseline)
+                    settings.AutoStartRecoveryObservation = false;
                 memoryService = _createMemoryService()!;
                 if (memoryService == null)
                     return MovementDiagnosticStartResult.Reject("Could not create a GameMemoryService (attach and resolve Ares.exe first).");
@@ -313,6 +324,7 @@ namespace DriverScanTester.Services
                 cts = _testCts;
                 if (task == null || task.IsCompleted)
                     return MovementDiagnosticStartResult.Reject("No diagnostic experiment is currently running.");
+                _suppressAutoObservation = true;
                 _message = $"Diagnostic test — stopping ({reason}) and releasing diagnostic input.";
                 _phase = MovementDiagnosticPhase.CleaningUp;
             }
@@ -485,7 +497,7 @@ namespace DriverScanTester.Services
         {
             string? path = await Task.Run(() => WriteReport("manual export")).ConfigureAwait(false);
             EnqueueLog(path == null
-                ? "[MovementDiag] Export failed — no session is available."
+                ? "[MovementDiag] Export failed. See the diagnostic log for details."
                 : $"[MovementDiag] Export completed: {path}");
             return path;
         }
@@ -696,7 +708,7 @@ namespace DriverScanTester.Services
                     AddEvent(
                         session,
                         "MANUAL_BASELINE_INSTRUCTION",
-                        "Move manually with W, A and D. Observe the same movement on the second client. No synthetic input will be sent.");
+                        "Stand still briefly, then walk a few tiles by hand and turn. The test records the attached client's position.");
                     await CountdownAsync(session, MovementDiagnosticScenarioCatalog.GetDisplayText(session.Scenario), token)
                         .ConfigureAwait(false);
                 }
@@ -776,7 +788,7 @@ namespace DriverScanTester.Services
                     session,
                     "INPUT_INJECTION_STOPPED",
                     session.Scenario == MovementDiagnosticScenario.ManualKeyboardBaseline
-                        ? "No synthetic input was ever injected in this manual baseline. Recording continues during manual observation."
+                        ? "Manual position recording finished."
                         : $"Confirmed synthetic input cleanup: {(cleanupComplete ? "complete" : "INCOMPLETE")}. No further input will be sent by this diagnostic.",
                     details: session.CleanupDetail);
 
@@ -796,7 +808,6 @@ namespace DriverScanTester.Services
                 }
 
                 _lastResult = BuildLastResult(session);
-                WriteReport("test finished");
 
                 bool autoObserve;
                 lock (_sync)
@@ -808,6 +819,7 @@ namespace DriverScanTester.Services
 
                 if (autoObserve)
                 {
+                    WriteReport("test finished");
                     lock (_sync)
                     {
                         _message = "Test finished and input stopped. Observe the second client, then move manually and report what you see.";
@@ -817,12 +829,18 @@ namespace DriverScanTester.Services
                 else
                 {
                     await StopSamplerAsync().ConfigureAwait(false);
+                    string? reportPath = WriteReport("test finished");
                     lock (_sync)
                     {
                         _phase = OutcomePhase(session.Outcome);
-                        _message = cleanupComplete
-                            ? "Test finished. No synthetic input is active. Start Post-Test Observation when ready."
-                            : "Test finished with INCOMPLETE input cleanup. Restart the application/game before further tests.";
+                        if (!cleanupComplete)
+                            _message = "Test finished with INCOMPLETE input cleanup. Restart the application/game before further tests.";
+                        else if (session.Scenario == MovementDiagnosticScenario.ManualKeyboardBaseline)
+                            _message = reportPath != null
+                                ? "Position recording finished. Use Export & Open Report to view the files."
+                                : "Position recording finished. Report export failed. See the log for details.";
+                        else
+                            _message = "Test finished. No synthetic input is active. Start Post-Test Observation when ready.";
                         _activeInputMethod = session.InputMethodDescription;
                     }
                 }
@@ -843,8 +861,8 @@ namespace DriverScanTester.Services
                 {
                     await WaitWithProgressAsync(
                         duration,
-                        "Manual baseline — move manually with W, A and D. Observe the second client.",
-                        "Manual observation",
+                        "Position recording — stand still briefly, then move and turn by hand.",
+                        "Recording position",
                         token).ConfigureAwait(false);
                     AddEvent(session, "MANUAL_BASELINE_COMPLETED", "Manual baseline observation period completed.");
                     break;
@@ -1543,9 +1561,9 @@ namespace DriverScanTester.Services
 
         private async Task SampleLoopAsync(MovementDiagnosticSession session, CancellationToken token)
         {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(session.Settings.SampleIntervalMs));
             while (!token.IsCancellationRequested)
             {
-                var clock = Stopwatch.StartNew();
                 MovementDiagnosticSample? sample = ReadSample(session);
                 if (sample != null)
                 {
@@ -1570,12 +1588,9 @@ namespace DriverScanTester.Services
                     }
                 }
 
-                int remaining = Math.Max(
-                    MinSampleIntervalMs,
-                    session.Settings.SampleIntervalMs - (int)clock.Elapsed.TotalMilliseconds);
                 try
                 {
-                    await Task.Delay(remaining, token).ConfigureAwait(false);
+                    await timer.WaitForNextTickAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1590,32 +1605,43 @@ namespace DriverScanTester.Services
             if (memory == null)
                 return null;
 
+            string phase;
+            lock (_sync)
+                phase = _phase.ToString();
+
+            DateTime timestamp = DateTime.UtcNow;
+            double elapsedMs = session.Stopwatch.Elapsed.TotalMilliseconds;
             var clock = Stopwatch.StartNew();
             try
             {
                 PlayerStateSnapshot snapshot = memory.GetPlayerStateSnapshot();
-                float camera = memory.GetCameraAngle();
-                byte action = memory.GetCurrentAction();
-                int animation = memory.GetAnimation1();
-                clock.Stop();
-
-                string phase;
-                lock (_sync)
-                    phase = _phase.ToString();
+                var (xBits, yBits, action, animation, samePlayerAndMap, xNeighborhood, yNeighborhood) =
+                    memory.ReadMovementDiagnosticFields(snapshot);
+                int? cameraBits = memory.TryGetCameraAngleBits(out int rawCameraBits) ? rawCameraBits : null;
+                float? camera = MovementDiagnosticSample.DecodeFiniteFloat32(cameraBits) is float angle
+                    ? GameMemoryService.NormalizeRadians(angle)
+                    : null;
 
                 return new MovementDiagnosticSample
                 {
-                    UtcTimestamp = DateTime.UtcNow,
-                    ElapsedMs = session.Stopwatch.Elapsed.TotalMilliseconds,
+                    UtcTimestamp = timestamp,
+                    ElapsedMs = elapsedMs,
                     Phase = phase,
                     PlayerPointerReadSucceeded = snapshot.PlayerPointerReadSucceeded,
+                    PlayerBase = snapshot.PlayerBase,
                     PositionReadSucceeded = snapshot.PositionReadSucceeded,
                     PlayerX = snapshot.X,
                     PlayerY = snapshot.Y,
                     MapReadSucceeded = snapshot.MapReadSucceeded,
                     Map = snapshot.Map,
+                    CandidateXBits = xBits,
+                    CandidateYBits = yBits,
+                    XNeighborhood = xNeighborhood,
+                    YNeighborhood = yNeighborhood,
+                    SamePlayerAndMap = samePlayerAndMap,
+                    CameraAngleBits = cameraBits,
                     CameraAngleRadians = camera,
-                    CameraAngleDegrees = GameMemoryService.RadiansToDegrees(camera),
+                    CameraAngleDegrees = camera is float radians ? GameMemoryService.RadiansToDegrees(radians) : null,
                     CurrentAction = action,
                     Animation1 = animation,
                     ReadDurationMs = clock.Elapsed.TotalMilliseconds
@@ -1625,9 +1651,9 @@ namespace DriverScanTester.Services
             {
                 return new MovementDiagnosticSample
                 {
-                    UtcTimestamp = DateTime.UtcNow,
-                    ElapsedMs = session.Stopwatch.Elapsed.TotalMilliseconds,
-                    Phase = _phase.ToString(),
+                    UtcTimestamp = timestamp,
+                    ElapsedMs = elapsedMs,
+                    Phase = phase,
                     ReadDurationMs = clock.Elapsed.TotalMilliseconds
                 };
             }
@@ -1882,7 +1908,9 @@ namespace DriverScanTester.Services
                     .ToList();
             }
 
-            string directory = _reportWriter.WriteReport(snapshot!, history);
+            string? directory = _reportWriter.WriteReport(snapshot!, history);
+            if (directory == null)
+                return null;
             lock (_sync)
             {
                 if (_currentSession != null && _currentSession.SessionId == snapshot!.SessionId)

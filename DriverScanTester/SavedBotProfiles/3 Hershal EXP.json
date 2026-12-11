@@ -141,6 +141,29 @@
           "VirtualKey": 53
         }
       ]
+    },
+    "Mage": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "44765f0f-4543-4079-97ad-60963549eac7",
+          "Name": "4",
+          "Enabled": true,
+          "VirtualKey": 52
+        },
+        {
+          "Id": "221ac7a3-7068-4b30-ae3f-c4807894f741",
+          "Name": "5",
+          "Enabled": true,
+          "VirtualKey": 53
+        },
+        {
+          "Id": "230fb84f-1018-4ec1-bf41-bdcd1e29a331",
+          "Name": "6",
+          "Enabled": true,
+          "VirtualKey": 54
+        }
+      ]
     }
   },
   "DryRunRepot": false,

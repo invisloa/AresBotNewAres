@@ -151,6 +151,7 @@ namespace DriverScanTester.Tests
         [Fact]
         public async Task AfterRebuffCombatCyclesPastTheRecipientAndAttacksTheNextMonster()
         {
+            const uint camera = 0x21020000;
             var buff = Add('5');
             Learn(buff, 12);
             SetPlayerShort(BotConstants.MemoryOffsets.X, 100);
@@ -163,6 +164,8 @@ namespace DriverScanTester.Tests
             {
                 SteeringMode = MovementSteeringMode.DirectCamera
             };
+            _memory.Set(ModuleBase + BotConstants.MemoryOffsets.CameraPtr, BitConverter.GetBytes(camera));
+            _memory.SetShort(camera + BotConstants.MemoryOffsets.CameraDistance, waypoint.CameraDistanceLock);
             var rig = new Rig(memory, CreateController(), _log.Add, targetSafety: safety, mode: mode,
                 path: [waypoint]);
             rig.AllowSpeedPotionBuff = false;

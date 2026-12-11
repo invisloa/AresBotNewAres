@@ -33,7 +33,7 @@ namespace DriverScanTester.Services
         public string GetSessionDirectory(string sessionId)
             => Path.Combine(_rootDirectory, sessionId);
 
-        public string WriteReport(
+        public string? WriteReport(
             MovementDiagnosticSession session,
             IReadOnlyList<MovementDiagnosticSessionSummary> history)
         {
@@ -45,6 +45,7 @@ namespace DriverScanTester.Services
                     Directory.CreateDirectory(directory);
                     WriteEventsCsv(Path.Combine(directory, "events.csv"), session);
                     WriteSamplesCsv(Path.Combine(directory, "samples.csv"), session);
+                    WritePositionNeighborsCsv(Path.Combine(directory, "position_neighbors.csv"), session);
                     WriteSessionJson(Path.Combine(directory, "session.json"), session, history);
                     WriteTextReport(Path.Combine(directory, "report.txt"), session, history);
                     return directory;
@@ -52,7 +53,7 @@ namespace DriverScanTester.Services
                 catch (Exception ex)
                 {
                     _log($"[MovementDiag] Report write failed for {session.SessionId}: {ex.Message}");
-                    return session.OutputDirectory ?? directory;
+                    return null;
                 }
             }
         }
@@ -106,7 +107,8 @@ namespace DriverScanTester.Services
         private static void WriteSamplesCsv(string path, MovementDiagnosticSession session)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("sequence,utc_timestamp,elapsed_ms,phase,player_pointer_read,position_read,x,y,map_read,map,camera_angle_degrees,camera_angle_radians,current_action,animation1,read_duration_ms");
+            sb.AppendLine("sequence,utc_timestamp,elapsed_ms,phase,player_pointer_read,position_read,x,y,map_read,map,camera_angle_degrees,camera_angle_radians,current_action,animation1,read_duration_ms," +
+                          "player_base,same_player_and_map,candidate_x_bits,candidate_y_bits,candidate_x_float32,candidate_y_float32,candidate_minus_x,candidate_minus_y,camera_angle_bits");
             foreach (MovementDiagnosticSample sample in session.Samples.OrderBy(s => s.Sequence))
             {
                 sb.Append(sample.Sequence).Append(',')
@@ -119,11 +121,20 @@ namespace DriverScanTester.Services
                   .Append(sample.PositionReadSucceeded ? F(sample.PlayerY) : "").Append(',')
                   .Append(B(sample.MapReadSucceeded)).Append(',')
                   .Append(sample.MapReadSucceeded ? sample.Map.ToString(CultureInfo.InvariantCulture) : "").Append(',')
-                  .Append(F(sample.CameraAngleDegrees)).Append(',')
-                  .Append(F(sample.CameraAngleRadians)).Append(',')
-                  .Append(sample.CurrentAction.ToString(CultureInfo.InvariantCulture)).Append(',')
-                  .Append(sample.Animation1.ToString(CultureInfo.InvariantCulture)).Append(',')
-                  .Append(F(sample.ReadDurationMs)).AppendLine();
+                  .Append(sample.CameraAngleDegrees is float degrees ? F(degrees) : "").Append(',')
+                  .Append(sample.CameraAngleRadians is float radians ? F(radians) : "").Append(',')
+                  .Append(sample.CurrentAction?.ToString(CultureInfo.InvariantCulture)).Append(',')
+                  .Append(sample.Animation1?.ToString(CultureInfo.InvariantCulture)).Append(',')
+                  .Append(F(sample.ReadDurationMs)).Append(',')
+                  .Append(sample.PlayerPointerReadSucceeded ? $"0x{sample.PlayerBase:X}" : "").Append(',')
+                  .Append(sample.SamePlayerAndMap is bool same ? B(same) : "").Append(',')
+                  .Append(HexWord(sample.CandidateXBits)).Append(',')
+                  .Append(HexWord(sample.CandidateYBits)).Append(',')
+                  .Append(ExactFloat(sample.CandidateX)).Append(',')
+                  .Append(ExactFloat(sample.CandidateY)).Append(',')
+                  .Append(ExactFloat(sample.CandidateDeltaX)).Append(',')
+                  .Append(ExactFloat(sample.CandidateDeltaY)).Append(',')
+                  .AppendLine(HexWord(sample.CameraAngleBits));
             }
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
@@ -140,12 +151,49 @@ namespace DriverScanTester.Services
             };
             var document = new
             {
-                schemaVersion = 1,
+                schemaVersion = 2,
                 generatedUtc = DateTime.UtcNow,
                 session,
                 comparisonHistory = history
             };
             File.WriteAllText(path, JsonSerializer.Serialize(document, options), new UTF8Encoding(false));
+        }
+
+        private static void WritePositionNeighborsCsv(string path, MovementDiagnosticSession session)
+        {
+            using var writer = new StreamWriter(path, append: false, new UTF8Encoding(false));
+            writer.WriteLine("sequence,elapsed_ms,map,same_player_and_map,axis,relative_offset_bytes,player_offset_hex,address_hex," +
+                             "tile_coordinate,neighborhood_bytes_read,short_int16,clong_int32,clong_hex,float32");
+            foreach (var sample in session.Samples.OrderBy(s => s.Sequence))
+            {
+                if (!sample.PlayerPointerReadSucceeded || sample.PlayerBase == 0)
+                    continue;
+
+                WritePositionNeighborhood(writer, sample, "X", BotConstants.MemoryOffsets.X, sample.PlayerX, sample.XNeighborhood);
+                WritePositionNeighborhood(writer, sample, "Y", BotConstants.MemoryOffsets.Y, sample.PlayerY, sample.YNeighborhood);
+            }
+        }
+
+        private static void WritePositionNeighborhood(
+            StreamWriter writer, MovementDiagnosticSample sample, string axis, ulong centerOffset, float coordinate, byte[]? bytes)
+        {
+            const int radius = GameMemoryService.MovementDiagnosticPositionScanRadius;
+            string map = sample.MapReadSucceeded ? sample.Map.ToString(CultureInfo.InvariantCulture) : "";
+            string sameContext = sample.SamePlayerAndMap is bool same ? B(same) : "";
+            string tileCoordinate = sample.PositionReadSucceeded ? F(coordinate) : "";
+            string elapsed = F(sample.ElapsedMs);
+            int bytesRead = bytes?.Length ?? 0;
+            for (int relativeOffset = -radius; relativeOffset <= radius; relativeOffset++)
+            {
+                int index = relativeOffset + radius;
+                ulong offset = centerOffset - radius + (ulong)index;
+                ulong address = sample.PlayerBase + offset;
+                short? shortValue = index + sizeof(short) <= bytesRead ? BitConverter.ToInt16(bytes!, index) : null;
+                int? longValue = index + sizeof(int) <= bytesRead ? BitConverter.ToInt32(bytes!, index) : null;
+                float? floatValue = MovementDiagnosticSample.DecodeFiniteFloat32(longValue);
+                writer.WriteLine(FormattableString.Invariant(
+                    $"{sample.Sequence},{elapsed},{map},{sameContext},{axis},{relativeOffset},0x{offset:X},0x{address:X},{tileCoordinate},{bytesRead},{shortValue},{longValue},{HexWord(longValue)},{ExactFloat(floatValue)}"));
+            }
         }
 
         private static void WriteTextReport(
@@ -183,6 +231,11 @@ namespace DriverScanTester.Services
             AppendPositionSummary(sb, "Initial", session.InitialPositionReadSucceeded, session.InitialMap, session.InitialX, session.InitialY);
             AppendPositionSummary(sb, "Final", session.FinalPositionReadSucceeded, null, session.FinalX, session.FinalY);
             sb.AppendLine("X/Y are read from local game memory via the existing GameMemoryService.GetPlayerStateSnapshot().");
+            sb.AppendLine($"Position candidates in samples.csv use player offsets +0x{GameMemoryService.MovementDiagnosticCandidateXOffset:X} (X) and +0x{GameMemoryService.MovementDiagnosticCandidateYOffset:X} (Y).");
+            sb.AppendLine($"position_neighbors.csv covers every byte offset within ±{GameMemoryService.MovementDiagnosticPositionScanRadius} bytes of tile X (+0x{BotConstants.MemoryOffsets.X:X}) and Y (+0x{BotConstants.MemoryOffsets.Y:X}), including both endpoints.");
+            sb.AppendLine("Each address is interpreted as signed Int16 and signed Int32 (Windows C long), with the Int32 bits also shown as Float32. Incomplete values are blank. Join the rows to samples.csv using sequence.");
+            sb.AppendLine("The raw bits and their finite Float32 interpretations are recorded separately. Candidate-minus-tile values require matching player and map reads before and after the sample.");
+            sb.AppendLine("A matching player and map does not prove that the coordinates have finished updating after a transition.");
             sb.AppendLine("They are not authoritative server positions. Current action and animation1 are local memory values,");
             sb.AppendLine("not proof of what another client renders.");
             sb.AppendLine();
@@ -377,6 +430,10 @@ namespace DriverScanTester.Services
         }
 
         private static string F(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
+
+        private static string ExactFloat(float? value) => value?.ToString("R", CultureInfo.InvariantCulture) ?? "";
+
+        private static string HexWord(int? value) => value is int word ? $"0x{word:X8}" : "";
 
         private static string B(bool value) => value ? "true" : "false";
 

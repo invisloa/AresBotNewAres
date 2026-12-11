@@ -6,10 +6,10 @@ namespace DriverScanTester.Models
     {
         public static (int X, int Y)[] mousePositionsForHershalBuying =
         {
-            (995, 380),  //mana pot (L)
-            (995, 535),  //red pot
-            (995, 500),  //white pot
-            (995, 225)   //hp yarrow pot
+            (990, 380),  //mana pot (L)
+            (990, 455),  //red pot
+            (990, 415),  //white pot
+            (990, 225)   //hp yarrow pot
         };
 
         public static (int X, int Y)[] mousePositionsForHershalBuyingEOA =

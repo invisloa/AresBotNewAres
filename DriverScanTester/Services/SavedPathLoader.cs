@@ -80,29 +80,7 @@ namespace DriverScanTester.Services
                     return null;
                 }
 
-                var waypoints = new List<Waypoint>();
-                foreach (var pt in segment.Points)
-                {
-                    waypoints.Add(new Waypoint(
-                        pt.X,
-                        pt.Y,
-                        pt.Precision,
-                        pt.Mode,
-                        pt.CameraDistanceLock,
-                        pt.AttackDisengageDistance,
-                        pt.ZoneRestriction,
-                        pt.StuckRecoveryType,
-                        pt.StuckRecoveryOperation,
-                        pt.StuckRecoveryPath,
-                        pt.StuckRecoveryMobCameraDistance,
-                        pt.OnArrivalOperation ?? "",
-                        pt.IsOperationStep,
-                        pt.SteeringMode,
-                        segment.DisableAllLoot,
-                        ignoreAlliancePlayers: segment.IgnoreAlliancePlayers || pt.IgnoreAlliancePlayers,
-                        ignoreEmpirePlayers: segment.IgnoreEmpirePlayers || pt.IgnoreEmpirePlayers,
-                        startCameraAngleBits: pt.StartCameraAngleBits));
-                }
+                var waypoints = segment.CreateWaypoints();
 
                 _log($"[SavedPathLoader] Loaded '{segmentFileName}': {waypoints.Count} points.");
                 return waypoints;

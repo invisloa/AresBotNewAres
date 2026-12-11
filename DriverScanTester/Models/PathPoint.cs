@@ -25,11 +25,51 @@ namespace DriverScanTester.Models
             return true;
         }
 
-        private float _x;
-        public float X { get => _x; set => SetField(ref _x, value); }
+        [JsonIgnore]
+        public float X { get => StoredX.GetValueOrDefault(); set => StoredX = value; }
 
-        private float _y;
-        public float Y { get => _y; set => SetField(ref _y, value); }
+        [JsonIgnore]
+        public float Y { get => StoredY.GetValueOrDefault(); set => StoredY = value; }
+
+        private float? _x = 0f;
+        [JsonPropertyName("X")]
+        [JsonConverter(typeof(WaypointCoordinateJsonConverter))]
+        public float? StoredX
+        {
+            get => _x;
+            set
+            {
+                if (SetField(ref _x, value))
+                    OnPropertyChanged(nameof(X));
+            }
+        }
+
+        private float? _y = 0f;
+        [JsonPropertyName("Y")]
+        [JsonConverter(typeof(WaypointCoordinateJsonConverter))]
+        public float? StoredY
+        {
+            get => _y;
+            set
+            {
+                if (SetField(ref _y, value))
+                    OnPropertyChanged(nameof(Y));
+            }
+        }
+
+        // Read support for files from the editor version that stored two pairs.
+        public float? PreciseX { private get; set; }
+        public float? PreciseY { private get; set; }
+
+        internal void UseSavedPreciseCoordinates()
+        {
+            StoredX = PreciseX;
+            StoredY = PreciseY;
+        }
+
+        private WaypointCoordinateMode _coordinateMode;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public WaypointCoordinateMode CoordinateMode { get => _coordinateMode; set => SetField(ref _coordinateMode, value); }
 
         private MovementPrecision _precision = MovementPrecision.Medium;
         public MovementPrecision Precision { get => _precision; set => SetField(ref _precision, value); }

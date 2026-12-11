@@ -246,11 +246,12 @@ namespace DriverScanTester.Tests
 
             var results = new List<bool>();
             for (int i = 0; i < 4; i++)
-                results.Add((bool)Invoke(rig, "ShouldCycleTargetAwayFromRejectedTarget", 718)!);
+                results.Add((bool)Invoke(rig, "TryCycleAwayFromRejectedTarget", 718, false)!);
 
             Assert.Equal(
                 new[] { true, true, false, false },
                 results);
+            Assert.Equal(new[] { "TAB", "TAB" }, rig.Events);
         }
 
         [Fact]
