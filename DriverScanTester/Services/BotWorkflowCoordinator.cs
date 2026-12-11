@@ -125,6 +125,7 @@ namespace DriverScanTester.Services
         public string StartupSelectionText { get; private set; } = "";
 
         internal StartupEntryOutcome? StartupEntryFailure { get; private set; }
+        internal bool RepotStartUnconfirmed { get; private set; }
 
         /// <summary>
         /// The one flow step / route selected by the map-based startup detection.
@@ -530,6 +531,7 @@ namespace DriverScanTester.Services
                 ResetWorkflowExecution();
                 StartupSelectionText = "";
                 StartupEntryFailure = null;
+                RepotStartUnconfirmed = false;
                 _positionSync.Reset();
                 ResetDeathRecoveryState(createNewCancellationSource: true);
 
@@ -1204,14 +1206,18 @@ namespace DriverScanTester.Services
                 bool retryingSelectedRoute = false;
                 if (step.SelectRepotRouteByStartPosition)
                 {
+                    // A route retry can resume from partway to the shop. New trips must
+                    // confirm one of the configured starts before walking.
+                    var destination = _repotRouteRetry?.Step == step ? null : CreateRepotStartDestination(step);
                     PositionSyncResult position = await _positionSync.EnsurePositionReadyAsync(
-                        "repot route selection", expectedMap: 0, token);
+                        "repot route selection", expectedMap: 0, destination, token);
                     if (token.IsCancellationRequested || IsDeathRecoveryRequested)
                         return false;
 
                     if (!position.IsReady)
                     {
-                        _log($"[Repot] Route selection failed: position is unconfirmed ({position.Kind}: {position.Message}).");
+                        _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Position validation: {position.Kind} ({position.Message}).");
+                        RepotStartUnconfirmed = true;
                         CurrentPhase = BotPhase.Failed;
                         return false;
                     }
@@ -1229,6 +1235,7 @@ namespace DriverScanTester.Services
                     if (routeIndex < 0)
                     {
                         _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Check Start map, Start X, Start Y and Tolerance.");
+                        RepotStartUnconfirmed = true;
                         CurrentPhase = BotPhase.Failed;
                         return false;
                     }
@@ -3256,13 +3263,20 @@ namespace DriverScanTester.Services
             // ── 3. Post-transition freshness through the existing PositionSync lifecycle ──
             PositionSyncResult sync;
 
-            if (_positionSync.HasPendingTransition)
+            bool repotByPosition = SelectsRepotRouteByPosition(selection.Step);
+            if (repotByPosition)
+            {
+                // A town snapshot may still contain one coordinate from the previous map
+                // even when reads succeed. Use the configured starts to validate it.
+                sync = await _positionSync.EnsurePositionReadyAsync(
+                    "repot startup location", snapshot.Map, CreateRepotStartDestination(selection.Step!), token);
+            }
+            else if (_positionSync.HasPendingTransition)
             {
                 _log("[Startup] A position transition is still pending — validating it before any startup decision.");
                 sync = await _positionSync.SynchronizeAsync(snapshot.Map, token);
             }
-            else if (IsStartupLocationAtDeclaredBaseline(snapshot) ||
-                     (SelectsRepotRouteByPosition(selection.Step) && routeIndex >= 0))
+            else if (IsStartupLocationAtDeclaredBaseline(snapshot))
             {
                 _log("[Startup] The player stands at a configured start location — no post-transition freshness proof is needed.");
                 sync = await _positionSync.EnsurePositionReadyAsync(
@@ -3301,6 +3315,12 @@ namespace DriverScanTester.Services
 
             if (token.IsCancellationRequested || _stopRequested)
                 return null;
+
+            if (repotByPosition && !sync.IsReady)
+            {
+                RepotStartUnconfirmed = true;
+                _log($"[Repot] Could not confirm a configured start. {sync.State.Describe()}. Check Start map, Start X, Start Y and Tolerance.");
+            }
 
             if (!sync.IsReady)
             {
@@ -3653,13 +3673,8 @@ namespace DriverScanTester.Services
         /// </summary>
         private DestinationValidationContext? CreateTownDestinationValidationContext()
         {
-            if (GetNextRepotStep() is { SelectRepotRouteByStartPosition: true, RepotPaths: { } paths } step)
-            {
-                var starts = paths.Select(route => CreateRepotRouteStartContext(step, route))
-                    .OfType<DestinationValidationContext>()
-                    .ToArray();
-                return DestinationValidationContext.ForAnyOf(starts, "configured repot starts");
-            }
+            if (GetNextRepotStep() is { SelectRepotRouteByStartPosition: true } step)
+                return CreateRepotStartDestination(step);
 
             if (!_profile.EnableStartPositionCheck)
                 return null;
@@ -3696,6 +3711,15 @@ namespace DriverScanTester.Services
 
         private static bool SelectsRepotRouteByPosition(BotFlowStep? step)
             => step is { Type: BotFlowStepType.Repot, SelectRepotRouteByStartPosition: true };
+
+        private static DestinationValidationContext CreateRepotStartDestination(BotFlowStep step)
+        {
+            var starts = (step.RepotPaths ?? new List<BotRouteStep>())
+                .Select(route => CreateRepotRouteStartContext(step, route))
+                .OfType<DestinationValidationContext>()
+                .ToArray();
+            return DestinationValidationContext.ForAnyOf(starts, "configured repot starts");
+        }
 
         private static DestinationValidationContext? CreateRepotRouteStartContext(BotFlowStep step, BotRouteStep? route)
         {

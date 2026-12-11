@@ -1227,8 +1227,42 @@ namespace DriverScanTester.Tests
             var task = (Task<bool>)ExecuteFlowStepMethod.Invoke(rig.Coordinator, [step, CancellationToken.None])!;
             Assert.False(await task);
             Assert.Equal(BotPhase.Failed, rig.Coordinator.CurrentPhase);
+            Assert.True(rig.Coordinator.RepotStartUnconfirmed);
+            Assert.True(rig.Nudges > 0);
             Assert.Contains(rig.Log, line => line.Contains("No route start matches"));
             Assert.DoesNotContain(rig.Log, line => line.Contains("Walking to repot point"));
+            Assert.Equal(0, rig.TownTeleports);
+
+            var vm = MainViewModelTestHarness.CreateAttached();
+            var client = new AresProcessIdentity(123, DateTime.UnixEpoch, AresProcessDetector.CurrentSessionId);
+            MainViewModelTestHarness.SetField(vm, "_workflowCoordinator", rig.Coordinator);
+            MainViewModelTestHarness.SetField(vm, "_workflowTask", task);
+            MainViewModelTestHarness.SetField(vm, "_attachedGameClient", client);
+            await (Task)MainViewModelTestHarness.InvokePrivate(vm, "ObserveWorkflowFailureAsync", rig.Coordinator, task, client)!;
+            Assert.Equal(0, MainViewModelTestHarness.GetField<int>(vm, "_gameFailureStopHandled"));
+        }
+
+        [Theory]
+        [InlineData(46)]
+        [InlineData(-1)]
+        public async Task PositionBasedRepotRefreshesStaleTownXBeforeStartupSelection(short staleX)
+        {
+            var profile = CotProfile("startup-unused-exp.json");
+            var step = profile.FlowSteps[0];
+            step.StartMapNumber = 17;
+            step.SelectRepotRouteByStartPosition = true;
+            step.RepotPaths =
+            [
+                new() { PathFile = "hershal-1.json", StartPositionX = 464, StartPositionY = 511 },
+                new() { PathFile = "hershal-2.json", StartPositionX = 592, StartPositionY = 558 }
+            ];
+            var memory = new FakeMemory { Map = 17, X = staleX, Y = 511, InCity = true };
+            var rig = CreateRig(profile, memory, (m, _) => m.X = 464);
+
+            Assert.Equal("Selected", await ApplyStartupSelectionAsync(rig.Coordinator));
+            Assert.Contains("route 1", rig.Coordinator.StartupSelectionText);
+            Assert.Equal(1, rig.Nudges);
+            Assert.False(rig.Coordinator.RepotStartUnconfirmed);
             Assert.Equal(0, rig.TownTeleports);
         }
 

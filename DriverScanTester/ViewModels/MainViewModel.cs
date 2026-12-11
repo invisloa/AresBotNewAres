@@ -4434,7 +4434,7 @@ namespace DriverScanTester.ViewModels
                 reason += $" {ex.Message}";
             }
 
-            if (coordinator.StartupEntryFailure.HasValue)
+            if (coordinator.StartupEntryFailure.HasValue || coordinator.RepotStartUnconfirmed)
                 return;
 
             try
@@ -4791,6 +4791,11 @@ namespace DriverScanTester.ViewModels
             await Task.WhenAny(started.Task, workflow).WaitAsync(token);
             if (workflow.IsCompleted)
             {
+                if (coordinator.RepotStartUnconfirmed)
+                {
+                    AppendBotLog("[GameRecovery] The workflow stopped at repot position validation. Check the configured repot starts before restarting the workflow.");
+                    return ProfileStartupOutcome.Rejected;
+                }
                 if (coordinator.StartupEntryFailure == BotWorkflowCoordinator.StartupEntryOutcome.LocationUnconfirmed)
                 {
                     AppendBotLog("[GameRecovery] The player location could not be validated during workflow startup. Retrying with a restarted client.");

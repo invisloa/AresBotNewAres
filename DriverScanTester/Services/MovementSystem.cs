@@ -445,6 +445,7 @@ namespace DriverScanTester.Services
 
         // Route resync after combat
         private bool _routeResyncPendingAfterCombat = false;
+        private Waypoint? _postCombatResumeWaypoint;
 
         // ── Post-combat loot wait ──
         // After a kill in MoveAndAttackAndLoot mode the bot holds movement until the
@@ -5345,8 +5346,11 @@ namespace DriverScanTester.Services
                 }
             }
 
-            // If any combat action interrupts movement, mark route resync as pending
-            if (combatAction != CombatAction.None && !_routeResyncPendingAfterCombat)
+            // Periodic TAB while walking an EXP route is a target probe, not a combat interruption.
+            bool interruptsRoute = combatAction != CombatAction.None &&
+                (!ExpHuntLoopMode || combatAction != CombatAction.TabTarget ||
+                 _isSkillThreeHeld || _dotOpeningController.HasEncounter);
+            if (interruptsRoute && !_routeResyncPendingAfterCombat)
             {
                 _routeResyncPendingAfterCombat = true;
                 _log($"[RouteResync] pending set: reason={combatAction}");
@@ -5706,6 +5710,15 @@ namespace DriverScanTester.Services
             {
                 _log($"[RouteResync] executing: pos=({currX:F1},{currY:F1}) waypoints={_waypoints.Count}");
                 var resyncResult = RouteResyncFromCurrentPosition(currX, currY);
+
+                if (ExpHuntLoopMode && resyncResult is RouteResyncResult.Applied or RouteResyncResult.SameTarget)
+                {
+                    // Combat or loot may have rotated the camera even if the waypoint stayed the same.
+                    if (_isMovingForward)
+                        StopMoving();
+                    ResetBearingState();
+                    RearmInitialHeadingAlignment("post-combat route resume");
+                }
 
                 if (resyncResult != RouteResyncResult.TemporarySkip)
                 {
@@ -6329,6 +6342,9 @@ namespace DriverScanTester.Services
 
         private float GetEffectiveWaypointReachThreshold(Waypoint waypoint)
         {
+            if (_postCombatResumeWaypoint is { } resumeWaypoint && resumeWaypoint.Equals(waypoint))
+                return GeometryUtils.GetWaypointReachThreshold(MovementPrecision.Medium);
+
             float threshold = GeometryUtils.GetWaypointReachThreshold(waypoint.Precision);
 
             // Exact (enum=0) must have a non-zero effective threshold, at least 1.5f
@@ -8316,6 +8332,7 @@ namespace DriverScanTester.Services
             _combatGateReturnDeadlockDetail = string.Empty;
             _combatGateReturnDeadlockEscalated = false;
             _routeResyncPendingAfterCombat = false;
+            _postCombatResumeWaypoint = null;
             _attackSuppressedForCurrentWaypoint = false;
             ClearCombatGateTargetSuppression();
             if (!preserveDotEncounter)
@@ -8333,6 +8350,7 @@ namespace DriverScanTester.Services
 
         private void ResetCombatStateForWaypointChange()
         {
+            _postCombatResumeWaypoint = null;
             CancelCombatGateWaypointReturn("waypoint replaced");
             _combatGateReturnFailedAttempts = 0;
             _attackSuppressedForCurrentWaypoint = false;
@@ -10429,7 +10447,10 @@ namespace DriverScanTester.Services
         {
             // The search can own several ticks with no bearing sample. End steering
             // before that gap so a held key or edge cursor cannot turn unchecked.
-            ReleaseTurnKey("combat retarget search", preserveWaypointHeading: true);
+            if (ExpHuntLoopMode && _isMovingForward)
+                StopMoving();
+            else
+                ReleaseTurnKey("combat retarget search", preserveWaypointHeading: true);
             // A new enhanced search starts: any previously armed no-enemy cast opportunity
             // belongs to an older, already-superseded target check.
             ClearManaRegenCastOpportunity("new retarget scan started", log: false);
@@ -11339,6 +11360,25 @@ namespace DriverScanTester.Services
             bool useWrapSegment = LoopPath && IsClosedLoop();
             bool openLoopBackward = LoopPath && !useWrapSegment && !_loopForward;
             int currentTargetIdx = GetCurrentWaypointIndex(openLoopBackward);
+
+            if (ExpHuntLoopMode && LoopPath && !isInitialResync && !_expContextRouteResyncPending)
+            {
+                int nearestIndex = FindNearestWaypointIndex(
+                    currX, currY, _initialPath.Count - 1, currentTargetIdx, cotRoute);
+                if (nearestIndex < 0)
+                    return RouteResyncResult.TerminalSkip;
+
+                Waypoint nearest = _initialPath[nearestIndex];
+                float distance = GeometryUtils.Distance(currX, currY, nearest.X, nearest.Y);
+                float mediumReach = GeometryUtils.GetWaypointReachThreshold(MovementPrecision.Medium);
+                _log($"[RouteResync] Post-combat nearest waypoint #{nearestIndex + 1} ({nearest.X:F1},{nearest.Y:F1}), distance={distance:F2}, Medium reach={mediumReach:F2}.");
+                var result = RebuildWaypointQueueFromIndex(nearestIndex, oldTarget);
+                // Use Medium only to regain the route. Normal waypoint advancement
+                // clears the override and keeps the recorded precision for the next leg.
+                _postCombatResumeWaypoint = nearest;
+                return result;
+            }
+
             // On a normal backward leg, points already passed are excluded. After
             // retracing the player trail they can be physically ahead of the player again.
             int lastCandidateIndex = openLoopBackward && currentTargetIdx >= 0 && !_expContextRouteResyncPending

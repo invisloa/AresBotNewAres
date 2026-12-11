@@ -478,6 +478,58 @@ namespace DriverScanTester.Tests
             Assert.DoesNotContain(events, e => e.StartsWith("CAM:", StringComparison.Ordinal));
         }
 
+        [Theory]
+        [InlineData(75f, 187f, MovementPrecision.Exact)] // Near enough under Medium, even with an Exact waypoint.
+        [InlineData(78f, 187f, MovementPrecision.Exact)] // Exactly five tiles is within Medium reach.
+        [InlineData(79f, 180f, MovementPrecision.High)]  // Beyond Medium, even with a High waypoint.
+        public async Task ExpCombatResumeUsesMediumReachAndAlignsBeforePressingW(
+            float x, float expectedTargetY, MovementPrecision nearestPrecision)
+        {
+            var events = new List<string>();
+            var simulation = new StartCameraSimulatedGameMemory(events)
+            {
+                Map = 67,
+                X = x,
+                Y = 180,
+                CameraAngle = BitConverter.Int32BitsToSingle(BotConstants.CameraAngleBits.East_90Deg)
+            };
+            var path = new List<Waypoint>
+            {
+                new(73, 173, MovementPrecision.Exact, BotMode.OnlyMove),
+                new(73, 180, nearestPrecision, BotMode.OnlyMove),
+                new(73, 187, MovementPrecision.Exact, BotMode.OnlyMove),
+                new(73, 205, MovementPrecision.Exact, BotMode.OnlyMove)
+            };
+            var movement = new RecordingStartCameraMovementSystem(
+                simulation.CreateMemory(_ => { }), _ => { }, path, events, loopPath: true)
+            {
+                ExpHuntLoopMode = true
+            };
+            var queue = (Queue<Waypoint>)WaypointsField.GetValue(movement)!;
+            queue.Dequeue();
+            typeof(MovementSystem).GetField("_initialResyncDone", PrivateInstance)!.SetValue(movement, true);
+            typeof(MovementSystem).GetField("_routeResyncPendingAfterCombat", PrivateInstance)!.SetValue(movement, true);
+            InitialHeadingAlignmentField.SetValue(movement, false);
+
+            await movement.Update(CancellationToken.None);
+
+            Assert.Equal(expectedTargetY, queue.Peek().Y);
+            Assert.DoesNotContain("W:DOWN", events);
+            Assert.Contains(events, e => e == "A:DOWN" || e == "D:DOWN");
+
+            simulation.CameraAngle = GeometryUtils.GetBearingToTargetDeg(x, 180, 73, expectedTargetY) * MathF.PI / 180f;
+            await movement.Update(CancellationToken.None);
+            Assert.Contains("W:DOWN", events);
+            Assert.Equal(expectedTargetY, queue.Peek().Y);
+
+            events.Clear();
+            movement.StartCombatRetargetSearch();
+            Assert.Contains("W:UP", events);
+
+            var threshold = typeof(MovementSystem).GetMethod("GetEffectiveWaypointReachThreshold", PrivateInstance)!;
+            Assert.Equal(expectedTargetY == 187f ? 1.5f : 5f, (float)threshold.Invoke(movement, [queue.Peek()])!);
+        }
+
         private sealed class RecordingStartCameraMovementSystem : MovementSystem
         {
             private readonly List<string> _events;
@@ -486,14 +538,15 @@ namespace DriverScanTester.Tests
                 GameMemoryService memory,
                 Action<string> log,
                 List<Waypoint> path,
-                List<string> events)
+                List<string> events,
+                bool loopPath = false)
                 : base(
                     memory,
                     log,
                     path[^1].X,
                     path[^1].Y,
                     customPath: path,
-                    loopPath: false,
+                    loopPath: loopPath,
                     enableWaypointSpecialRecoveries: false)
             {
                 InternalRepotEnabled = false;

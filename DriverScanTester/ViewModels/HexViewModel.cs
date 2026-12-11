@@ -1,5 +1,6 @@
 ﻿using DriverScanTester.Utils;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -33,6 +34,12 @@ namespace DriverScanTester.ViewModels
         private string _statusText = "";
         private HexRow? _selectedRow;
         private int _selectedByteOffset = -1;
+        private ulong _windowStart;
+        private byte?[] _windowBytes = Array.Empty<byte?>();
+        private byte? _selectedByte;
+        private short? _selectedShort;
+        private int? _selectedCLong;
+        private long? _selectedLong;
 
         // Keep previous snapshot per row address for highlighting
         private readonly Dictionary<ulong, byte?[]> _lastRowBytes = new();
@@ -55,6 +62,7 @@ namespace DriverScanTester.ViewModels
                     OnPropertyChanged(nameof(SelectedRowHex));
                     OnPropertyChanged(nameof(SelectedByteValue));
                     OnPropertyChanged(nameof(CanCopy));
+                    UpdateSelectedValues();
                 }
             }
         }
@@ -68,6 +76,7 @@ namespace DriverScanTester.ViewModels
                 {
                     OnPropertyChanged(nameof(SelectedAddressHex));
                     OnPropertyChanged(nameof(SelectedByteValue));
+                    UpdateSelectedValues();
                 }
             }
         }
@@ -77,14 +86,16 @@ namespace DriverScanTester.ViewModels
             get
             {
                 if (SelectedRow == null) return "";
-                if (_selectedByteOffset >= 0 && _selectedByteOffset < 16)
-                    return $"0x{SelectedRow.Address + (uint)_selectedByteOffset:X16}";
-                return SelectedRow.AddressHex;
+                return $"0x{GetSelectedAddress(SelectedRow):X16}";
             }
         }
 
         public string SelectedRowHex => SelectedRow != null ? FormatRowHex(SelectedRow) : "";
         public string SelectedByteValue => SelectedRow != null && _selectedByteOffset >= 0 && _selectedByteOffset < 16 ? GetByteDisplay(SelectedRow, _selectedByteOffset) : "";
+        public byte? SelectedByte => _selectedByte;
+        public short? SelectedShort => _selectedShort;
+        public int? SelectedCLong => _selectedCLong;
+        public long? SelectedLong => _selectedLong;
         public bool CanCopy => SelectedRow != null;
 
         public bool IsAttached
@@ -261,6 +272,52 @@ namespace DriverScanTester.ViewModels
             OnPropertyChanged(nameof(SelectedRowHex));
             OnPropertyChanged(nameof(SelectedByteValue));
             OnPropertyChanged(nameof(CanCopy));
+            UpdateSelectedValues();
+        }
+
+        private ulong GetSelectedAddress(HexRow row) =>
+            _selectedByteOffset >= 0 && _selectedByteOffset < BYTES_PER_ROW
+                ? row.Address + (uint)_selectedByteOffset
+                : row.Address;
+
+        private void UpdateSelectedValues()
+        {
+            Span<byte> bytes = stackalloc byte[sizeof(long)];
+            int count = CanRead && SelectedRow != null
+                ? CopySelectedBytes(GetSelectedAddress(SelectedRow), bytes)
+                : 0;
+
+            Set(ref _selectedByte, count >= sizeof(byte) ? bytes[0] : null, nameof(SelectedByte));
+            Set(ref _selectedShort, count >= sizeof(short) ? BinaryPrimitives.ReadInt16LittleEndian(bytes) : null, nameof(SelectedShort));
+            Set(ref _selectedCLong, count >= sizeof(int) ? BinaryPrimitives.ReadInt32LittleEndian(bytes) : null, nameof(SelectedCLong));
+            Set(ref _selectedLong, count >= sizeof(long) ? BinaryPrimitives.ReadInt64LittleEndian(bytes) : null, nameof(SelectedLong));
+        }
+
+        private int CopySelectedBytes(ulong address, Span<byte> bytes)
+        {
+            if (address < _windowStart || address - _windowStart >= (ulong)_windowBytes.Length)
+                return 0;
+
+            int offset = (int)(address - _windowStart);
+            int visibleCount = Math.Min(bytes.Length, _windowBytes.Length - offset);
+            for (int i = 0; i < visibleCount; i++)
+            {
+                if (_windowBytes[offset + i] is not byte value)
+                    return i;
+                bytes[i] = value;
+            }
+
+            // Read the tail of values that extend past the last displayed row.
+            if (visibleCount == bytes.Length || address > ulong.MaxValue - (ulong)(bytes.Length - 1))
+                return visibleCount;
+
+            var tail = new byte[bytes.Length - visibleCount];
+            if (!_driverRead(AttachedPid, address + (ulong)visibleCount, tail, out uint got))
+                return visibleCount;
+
+            int tailCount = (int)Math.Min(got, (uint)tail.Length);
+            tail.AsSpan(0, tailCount).CopyTo(bytes[visibleCount..]);
+            return visibleCount + tailCount;
         }
 
         private static bool[] GetRowEverChanged(HexRow row)
@@ -305,7 +362,12 @@ namespace DriverScanTester.ViewModels
 
         public void Refresh()
         {
-            if (!CanRead) { StatusText = "Attach first."; return; }
+            if (!CanRead)
+            {
+                StatusText = "Attach first.";
+                UpdateSelectedValues();
+                return;
+            }
 
             // Compute window and align to 16 bytes
             int len = RangeBytes;
@@ -337,18 +399,24 @@ namespace DriverScanTester.ViewModels
                 }
             }
 
-            // Preserve selected row address and ever-changed state across refresh
+            _windowStart = start;
+            _windowBytes = buffer;
+
+            // Keep the grid's current cell when refreshing the same window.
+            bool reuseRows = Rows.Count == len / BYTES_PER_ROW && Rows[0].Address == start;
             ulong? prevSelectedAddr = _selectedRow?.Address;
+            int prevSelectedOffset = _selectedByteOffset;
             foreach (var row in Rows)
                 _everChangedState[row.Address] = GetRowEverChanged(row);
 
             // Build rows with change highlighting using _lastRowBytes
-            Rows.Clear();
+            if (!reuseRows)
+                Rows.Clear();
             HexRow? restoredRow = null;
             for (int i = 0; i < len; i += BYTES_PER_ROW)
             {
                 ulong rowAddr = start + (ulong)i;
-                var row = new HexRow(rowAddr);
+                var row = reuseRows ? Rows[i / BYTES_PER_ROW] : new HexRow(rowAddr);
 
                 // get previous row bytes for comparison (if any)
                 _lastRowBytes.TryGetValue(rowAddr, out var prev);
@@ -365,7 +433,8 @@ namespace DriverScanTester.ViewModels
                     row.RestoreEverChanged(savedEver);
 
                 row.FinalizeAscii();
-                Rows.Add(row);
+                if (!reuseRows)
+                    Rows.Add(row);
 
                 if (prevSelectedAddr.HasValue && row.Address == prevSelectedAddr.Value)
                     restoredRow = row;
@@ -376,7 +445,20 @@ namespace DriverScanTester.ViewModels
                 _lastRowBytes[rowAddr] = snap;
             }
 
-            SelectedRow = restoredRow;
+            if (reuseRows)
+            {
+                OnPropertyChanged(nameof(SelectedRowHex));
+                OnPropertyChanged(nameof(SelectedByteValue));
+                UpdateSelectedValues();
+            }
+            else if (restoredRow != null)
+            {
+                SetSelectedCell(restoredRow, prevSelectedOffset);
+            }
+            else
+            {
+                SelectedRow = null;
+            }
 
             StatusText = $"Showing {len} bytes @ 0x{start:X} … 0x{start + (ulong)len - 1:X} | filled ~{filled} bytes, {unreadable} unreadable.";
         }
@@ -423,6 +505,8 @@ namespace DriverScanTester.ViewModels
             }
 
             _everChangedState.Clear();
+            _windowStart = start;
+            _windowBytes = buffer;
             Rows.Clear();
 
             for (int i = 0; i < len; i += BYTES_PER_ROW)

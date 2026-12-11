@@ -55,6 +55,35 @@
             <Button Content="Copy Row" Command="{Binding CopyRowCommand}" ToolTip="Copy address + hex + ASCII to clipboard"/>
         </StackPanel>
 
+        <Border DockPanel.Dock="Bottom" Margin="6,0,6,6" Padding="8,6"
+                BorderThickness="0,1,0,0"
+                BorderBrush="{DynamicResource {x:Static SystemColors.ControlDarkBrushKey}}">
+            <UniformGrid Columns="4">
+                <UniformGrid.Resources>
+                    <Style x:Key="SelectedValue" TargetType="TextBlock">
+                        <Setter Property="FontFamily" Value="Consolas"/>
+                        <Setter Property="Margin" Value="0,2,0,0"/>
+                    </Style>
+                </UniformGrid.Resources>
+                <StackPanel>
+                    <TextBlock Text="Byte (1 byte)"/>
+                    <TextBlock Style="{StaticResource SelectedValue}" Text="{Binding SelectedByte, TargetNullValue=—}"/>
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock Text="Short (2 bytes)"/>
+                    <TextBlock Style="{StaticResource SelectedValue}" Text="{Binding SelectedShort, TargetNullValue=—}"/>
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock Text="CLong (4 bytes)"/>
+                    <TextBlock Style="{StaticResource SelectedValue}" Text="{Binding SelectedCLong, TargetNullValue=—}"/>
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock Text="Long (8 bytes)"/>
+                    <TextBlock Style="{StaticResource SelectedValue}" Text="{Binding SelectedLong, TargetNullValue=—}"/>
+                </StackPanel>
+            </UniformGrid>
+        </Border>
+
         <!-- Grid -->
         <DataGrid x:Name="HexGrid" ItemsSource="{Binding Rows}" SelectedItem="{Binding SelectedRow, Mode=TwoWay}" CurrentCellChanged="HexGrid_CurrentCellChanged" Margin="6" HeadersVisibility="Column" GridLinesVisibility="Vertical">
             <DataGrid.Columns>

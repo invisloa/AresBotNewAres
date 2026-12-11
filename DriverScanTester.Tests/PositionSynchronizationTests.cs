@@ -373,6 +373,43 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task HershalExpStartRefreshesTheOldXEvenAfterThePortalReportsReady()
+        {
+            var memory = new SyncMemory { Map = 17, X = 865, Y = 747, InCity = false };
+            int nudges = 0;
+            var service = CreateService(memory, FastOptions(), _ =>
+            {
+                nudges++;
+                memory.X = 32;
+                return Task.CompletedTask;
+            }, out List<string> log);
+            var coordinator = CreateCoordinator(memory, service, log);
+            var route = new BotRouteStep
+            {
+                PathFile = "3 EXP Castle Hershal 1.json",
+                StartCheckEnabled = true,
+                StartPositionX = 34,
+                StartPositionY = 136,
+                ProtectionMapNumber = 67,
+                StartPositionTolerance = 5
+            };
+
+            service.MarkTransitionImminent("Hershal castle portal");
+            memory.Map = 67;
+            memory.Y = 136;
+            var portal = await service.SynchronizeAsync(67, CancellationToken.None);
+            Assert.True(portal.IsReady);
+            Assert.Equal(865, portal.State.X);
+            Assert.Equal(0, nudges);
+
+            Assert.True(await RunStartProtectionAsync(coordinator, route: route));
+            Assert.True(await RunExpRouteEntryGateAsync(coordinator, route));
+            Assert.Equal(1, nudges);
+            Assert.Equal(32, service.LastValidatedState!.Value.X);
+            Assert.Contains(log, line => line.Contains("PositionBefore=(865,136)"));
+        }
+
+        [Fact]
         public async Task CorrectDestinationCoordinatesAreValidatedBeforeExpRouteEntry()
         {
             var memory = new SyncMemory { Map = 36, X = 128, Y = 145, InCity = false };
