@@ -527,8 +527,12 @@
 
                         <GroupBox Header="Movement Synchronization Diagnostic" Margin="0,0,0,10" Padding="7">
                             <StackPanel>
-                                <TextBlock Text="Independent experiment runner. It never changes the production movement system. Run one experiment at a time and observe the character on the second client."
-                                           FontSize="10" Foreground="Gray" TextWrapping="Wrap" Margin="3,0,3,6"/>
+                                <WrapPanel Margin="0,0,0,5">
+                                    <Button Content="Record Position (20 s)" Command="{Binding RecordMovementPositionCommand}"
+                                            Style="{StaticResource StartActionButtonStyle}"/>
+                                    <TextBlock Text="Move by hand. The report saves when recording stops."
+                                               VerticalAlignment="Center" Margin="3,0"/>
+                                </WrapPanel>
 
                                 <Grid Margin="0,0,0,5">
                                     <Grid.ColumnDefinitions>
@@ -559,7 +563,7 @@
                                     <Button Content="Stop Observation" Command="{Binding StopMovementDiagnosticObservationCommand}" Style="{StaticResource ScopedDangerActionButtonStyle}"/>
                                     <Button Content="Mark Movement Recovered" Command="{Binding MarkMovementRecoveryCommand}" Style="{StaticResource WarningActionButtonStyle}"
                                             ToolTip="Record the exact moment the other client finally shows normal movement. Recovery duration is computed from the confirmed input-stop timestamp."/>
-                                    <Button Content="Export Report" Command="{Binding ExportMovementDiagnosticReportCommand}" Style="{StaticResource SecondaryActionButtonStyle}"/>
+                                    <Button Content="Export &amp; Open Report" Command="{Binding ExportMovementDiagnosticReportCommand}" Style="{StaticResource SecondaryActionButtonStyle}"/>
                                 </WrapPanel>
 
                                 <CheckBox Content="Enable advanced mode (DirectCamera memory steering — TEST 8)"

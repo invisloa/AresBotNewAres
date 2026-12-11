@@ -123,9 +123,11 @@ namespace DriverScanTester.ViewModels
                 _movementDiagnosticDurationText = "15";
             StartMovementDiagnosticCommand = new RelayCommand(
                 _ => _ = StartMovementDiagnosticAsync(),
-                _ => _main.IsAttached &&
-                     !_main.MovementDiagnostic.BlocksOtherRuntimes &&
-                     !_isOperationTestRunning && !_isLootScanTestRunning);
+                _ => CanStartMovementDiagnostic());
+            RecordMovementPositionCommand = new RelayCommand(
+                _ => _ = StartMovementDiagnosticAsync(MovementDiagnosticScenario.ManualKeyboardBaseline,
+                    new MovementDiagnosticSettings { DurationMs = 20_000, CountdownMs = 3_000 }),
+                _ => CanStartMovementDiagnostic());
             StopMovementDiagnosticCommand = new RelayCommand(
                 _ => _ = StopMovementDiagnosticAsync(),
                 _ => _main.MovementDiagnostic.IsTestActive);
@@ -471,6 +473,7 @@ namespace DriverScanTester.ViewModels
 
         // Movement Synchronization Diagnostic (Tools tab)
         public ICommand StartMovementDiagnosticCommand { get; }
+        public ICommand RecordMovementPositionCommand { get; }
         public ICommand StopMovementDiagnosticCommand { get; }
         public ICommand StartMovementDiagnosticObservationCommand { get; }
         public ICommand StopMovementDiagnosticObservationCommand { get; }
@@ -727,8 +730,15 @@ namespace DriverScanTester.ViewModels
                 return;
             }
 
-            MovementDiagnosticStartResult result =
-                await _main.MovementDiagnostic.StartTestAsync(info.Scenario, settings);
+            await StartMovementDiagnosticAsync(info.Scenario, settings);
+        }
+
+        private bool CanStartMovementDiagnostic() => _main.IsAttached &&
+            !_main.MovementDiagnostic.BlocksOtherRuntimes && !_isOperationTestRunning && !_isLootScanTestRunning;
+
+        private async Task StartMovementDiagnosticAsync(MovementDiagnosticScenario scenario, MovementDiagnosticSettings settings)
+        {
+            MovementDiagnosticStartResult result = await _main.MovementDiagnostic.StartTestAsync(scenario, settings);
             AppendBotLog($"[MovementDiag] {result.Message}");
             MovementDiagnosticMessageText = result.Message;
             if (!result.Accepted)
@@ -788,10 +798,21 @@ namespace DriverScanTester.ViewModels
         private async Task ExportMovementDiagnosticReportAsync()
         {
             string? path = await _main.MovementDiagnostic.ExportReportAsync();
-            MovementDiagnosticMessageText = path == null
-                ? "Export failed — no diagnostic session exists."
-                : $"Report exported to {path}";
             RefreshMovementDiagnosticUi();
+            if (path == null)
+            {
+                MovementDiagnosticMessageText = "Report export failed. See the diagnostic log for details.";
+                return;
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true })?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                AppendBotLog($"[MovementDiag] Report saved to {path}. Could not open the folder: {ex.Message}");
+            }
         }
 
         private bool TryBuildMovementDiagnosticSettings(
@@ -890,7 +911,11 @@ namespace DriverScanTester.ViewModels
                 : $"Last checkpoint: {status.LastCheckpoint}";
             MovementDiagnosticReportDirectoryText = status.OutputDirectory ?? "—";
 
-            if (status.RecoveryDurationMs.HasValue)
+            if (status.Scenario == MovementDiagnosticScenario.ManualKeyboardBaseline && !status.IsObservationActive)
+            {
+                MovementDiagnosticRecoveryText = "—";
+            }
+            else if (status.RecoveryDurationMs.HasValue)
             {
                 MovementDiagnosticRecoveryText = $"Marked: {status.RecoveryDurationMs.Value:F0} ms after confirmed input stop.";
             }

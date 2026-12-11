@@ -33,7 +33,7 @@ namespace DriverScanTester.Services
         public string GetSessionDirectory(string sessionId)
             => Path.Combine(_rootDirectory, sessionId);
 
-        public string WriteReport(
+        public string? WriteReport(
             MovementDiagnosticSession session,
             IReadOnlyList<MovementDiagnosticSessionSummary> history)
         {
@@ -53,7 +53,7 @@ namespace DriverScanTester.Services
                 catch (Exception ex)
                 {
                     _log($"[MovementDiag] Report write failed for {session.SessionId}: {ex.Message}");
-                    return session.OutputDirectory ?? directory;
+                    return null;
                 }
             }
         }

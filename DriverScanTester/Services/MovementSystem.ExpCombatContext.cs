@@ -35,10 +35,16 @@ namespace DriverScanTester.Services
 
         private (float X, float Y, bool Success) ReadMovementPosition()
         {
-            if (!ExpHuntLoopMode)
+            if (!ExpHuntLoopMode && !_routeHasPreciseWaypoints)
                 return _memoryService.GetPlayerPosition();
 
             var player = _memoryService.GetPlayerStateSnapshot();
+            if (_routeHasPreciseWaypoints)
+                _preciseRoutePosition = _memoryService.ReadPrecisePlayerPosition(player, _currentMapId);
+
+            if (!ExpHuntLoopMode)
+                return (player.X, player.Y, player.PositionReadSucceeded);
+
             if (player.HasCoherentState && !ExpCombatContextTracker.SamePlayer(_expContextPlayer, player))
             {
                 ResetExpCombatContext();

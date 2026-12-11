@@ -461,6 +461,28 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task AFinishedEncounterDoesNotTakeOverASubsequentStationaryRouteTick()
+        {
+            var client = new FakeClient();
+            using var rig = new DotOpeningRig(client);
+            await rig.FinishDoT(MonsterA);
+            await rig.SettleTab();
+            Assert.False(rig.IsSweeping);
+            Assert.NotEmpty(rig.SkillThreeTargets);
+
+            rig.ReleaseCombatKeys();
+            typeof(MovementSystem).GetField("_routeResyncPendingAfterCombat", PrivateInstance)!
+                .SetValue(rig, false);
+            client.Target = 0;
+
+            var dotTick = typeof(MovementSystem).GetMethod("TryTickDotOpening", PrivateInstance)!;
+            object?[] args = [BotMode.MoveAndAttack, 5000f, 5000f, CancellationToken.None, 0];
+            Assert.False((bool)dotTick.Invoke(rig, args)!);
+            Assert.Equal("None", typeof(MovementSystem).GetField("_combatRetargetCameraStage", PrivateInstance)!
+                .GetValue(rig)!.ToString());
+        }
+
+        [Fact]
         public async Task PlayerSelectionsAreSkippedWithoutRouteMovement()
         {
             var client = new FakeClient();

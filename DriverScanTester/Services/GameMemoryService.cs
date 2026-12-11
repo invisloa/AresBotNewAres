@@ -558,10 +558,23 @@ namespace DriverScanTester.Services
                 DateTime.UtcNow);
         }
 
-        // Diagnostic candidates inferred from the supplied addresses relative to the
-        // same player object as X (+0x144) and Y (+0xEE8).
-        internal const ulong MovementDiagnosticCandidateXOffset = 0x134;
-        internal const ulong MovementDiagnosticCandidateYOffset = 0xE8C;
+        internal (float X, float Y)? ReadPrecisePlayerPosition(PlayerStateSnapshot player, int expectedMap)
+        {
+            if (!player.HasCoherentState || player.Map != expectedMap)
+                return null;
+
+            var bytes = new byte[PrecisePlayerPosition.ReadLength];
+            if (!_read(_pid, player.PlayerBase + PrecisePlayerPosition.XOffset, bytes, out uint bytesRead) ||
+                bytesRead != bytes.Length ||
+                !TryReadInt(player.PlayerBase + CurrentMapOffset, out int map) || map != player.Map ||
+                !TryReadPointer(_moduleBase + PlayerPtrOffset, out ulong playerBase) || playerBase != player.PlayerBase)
+                return null;
+
+            return PrecisePlayerPosition.Decode(bytes, player.X, player.Y);
+        }
+
+        internal const ulong MovementDiagnosticCandidateXOffset = PrecisePlayerPosition.XOffset;
+        internal const ulong MovementDiagnosticCandidateYOffset = PrecisePlayerPosition.YOffset;
         internal const int MovementDiagnosticPositionScanRadius = 20;
 
         internal (int? XBits, int? YBits, byte? Action, int? Animation1, bool? SamePlayerAndMap,

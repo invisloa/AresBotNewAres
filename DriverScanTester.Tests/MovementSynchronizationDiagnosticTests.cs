@@ -131,7 +131,7 @@ namespace DriverScanTester.Tests
             MovementDiagnosticSession session = await StartAndWaitAsync(
                 service,
                 MovementDiagnosticScenario.ManualKeyboardBaseline,
-                FastSettings(MovementDiagnosticScenario.ManualKeyboardBaseline));
+                FastSettings(MovementDiagnosticScenario.ManualKeyboardBaseline, autoObservation: true));
 
             Assert.Empty(_backends);
             Assert.Equal(0, session.TotalKeyDownEvents);
@@ -140,6 +140,27 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, _writeCalls);
             Assert.Contains(session.Events, e => e.EventType == "INPUT_INJECTION_STOPPED");
             Assert.True(session.Samples.Count > 0, "The baseline must record samples without injecting input.");
+            Assert.False(service.IsObservationActive);
+            Assert.False(service.BlocksOtherRuntimes);
+            Assert.DoesNotContain(session.Events, e => e.EventType == "POST_TEST_OBSERVATION_STARTED");
+            Assert.True(File.Exists(Path.Combine(session.OutputDirectory!, "position_neighbors.csv")));
+
+            TimeSpan finishedElapsed = service.GetStatus().Elapsed;
+            await Task.Delay(50);
+            Assert.Equal(finishedElapsed, service.GetStatus().Elapsed);
+        }
+
+        [Fact]
+        public void ReportWriterReturnsNoPathWhenExportFails()
+        {
+            string blockedDirectory = Path.Combine(_reportRoot, "not-a-folder");
+            File.WriteAllText(blockedDirectory, "report directory conflict");
+            var log = new List<string>();
+            var writer = new MovementDiagnosticReportWriter(log.Add, blockedDirectory);
+            var session = new MovementDiagnosticSession { SessionId = "failed-export" };
+
+            Assert.Null(writer.WriteReport(session, Array.Empty<MovementDiagnosticSessionSummary>()));
+            Assert.Contains(log, line => line.Contains("Report write failed"));
         }
 
         [Fact]
@@ -614,7 +635,7 @@ namespace DriverScanTester.Tests
             bool changesMap, int? candidateYBits)
         {
             const ulong playerBase = 0x7959508;
-            bool checkingContext = false;
+            using var checkingContext = new ThreadLocal<bool>();
             bool Read(uint pid, ulong address, byte[] buffer, out uint bytesRead)
             {
                 byte[]? value;
@@ -624,8 +645,8 @@ namespace DriverScanTester.Tests
                         value = BitConverter.GetBytes(playerBase);
                         break;
                     case playerBase + 0x5F8:
-                        value = BitConverter.GetBytes(checkingContext && changesMap ? 67 : 17);
-                        checkingContext = false;
+                        value = BitConverter.GetBytes(checkingContext.Value && changesMap ? 67 : 17);
+                        checkingContext.Value = false;
                         break;
                     case playerBase + 0x144:
                         value = BitConverter.GetBytes((short)590);
@@ -634,10 +655,10 @@ namespace DriverScanTester.Tests
                         value = BitConverter.GetBytes((short)559);
                         break;
                     case playerBase + 0x134:
-                        checkingContext = true;
+                        checkingContext.Value = true;
                         value = BitConverter.GetBytes(0x44139110);
                         break;
-                    case playerBase + 0xE8C:
+                    case playerBase + 0x13C:
                         value = candidateYBits is int word ? BitConverter.GetBytes(word) : null;
                         break;
                     case playerBase + 0x3B0:
@@ -716,7 +737,7 @@ namespace DriverScanTester.Tests
                 [playerBase + 0x5F8] = BitConverter.GetBytes(17),
                 [playerBase + 0x144] = BitConverter.GetBytes((short)590),
                 [playerBase + 0xEE8] = BitConverter.GetBytes((short)559),
-                [playerBase + 0xE8C] = BitConverter.GetBytes(0x4415306D),
+                [playerBase + 0x13C] = BitConverter.GetBytes(0x4415306D),
                 [playerBase + 0x144 - 20] = xWindow,
                 [yWindowStart] = yWindow
             };

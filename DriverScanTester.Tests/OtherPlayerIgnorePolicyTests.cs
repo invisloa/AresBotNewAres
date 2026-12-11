@@ -431,7 +431,11 @@ namespace DriverScanTester.Tests
         {
             string fileName = $"IgnoreWaypointPlayers_{Guid.NewGuid():N}.json";
             var game = new BotGameAccess(() => true, () => 0, () => 8, () => 0, (_, _, _, _) => false);
-            var editor = new PathEditorViewModel(game) { SegmentName = fileName };
+            var editor = new PathEditorViewModel(game)
+            {
+                SegmentName = fileName,
+                SegmentCoordinateMode = WaypointCoordinateMode.Legacy
+            };
             editor.Points.Add(new PathPoint(100, 100) { IgnoreAlliancePlayers = true });
             editor.Points.Add(new PathPoint(101, 100) { IgnoreEmpirePlayers = true });
             editor.Points.Add(new PathPoint(102, 100));

@@ -11,6 +11,12 @@ namespace DriverScanTester.ViewModels
         public static System.Array MovementPrecisions { get; } =
             System.Enum.GetValues(typeof(MovementPrecision));
 
+        public static WaypointCoordinateMode[] PathCoordinateModes { get; } =
+            [WaypointCoordinateMode.Legacy, WaypointCoordinateMode.Precise];
+
+        public static System.Array WaypointCoordinateModes { get; } =
+            System.Enum.GetValues(typeof(WaypointCoordinateMode));
+
         public static System.Array BotModes { get; } =
             System.Enum.GetValues(typeof(BotMode));
 

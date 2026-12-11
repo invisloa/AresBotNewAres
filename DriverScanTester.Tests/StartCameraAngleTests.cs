@@ -36,6 +36,362 @@ namespace DriverScanTester.Tests
             PrivateInstance) ?? throw new InvalidOperationException("_startCameraLockActive not found.");
 
         [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TravelTabKeepsSteeringAndAdvancesWaypointInTheSameTick(bool waypointCameraAvailable)
+        {
+            var events = new List<string>();
+            var simulation = new StartCameraSimulatedGameMemory(events)
+            {
+                Map = 67,
+                X = 70,
+                Y = 189,
+                Action = 127,
+                CameraAngle = GeometryUtils.DegToRad(350)
+            };
+            const short firstCamera = 16960;
+            const short nextCamera = 17020;
+            var path = new List<Waypoint>
+            {
+                new(71, 193, MovementPrecision.Accurate, BotMode.MoveAndAttack, cameraDistanceLock: firstCamera),
+                new(77, 194, MovementPrecision.Accurate, BotMode.MoveAndAttack, cameraDistanceLock: nextCamera),
+                new(89, 194, MovementPrecision.Accurate, BotMode.MoveAndAttack)
+            };
+            var movement = new RecordingStartCameraMovementSystem(
+                simulation.CreateMemory(_ => { }), _ => { }, path, events, loopPath: true);
+            movement.ExpHuntLoopMode = true;
+            movement.OnTargetCycle = () => events.Add($"TAB:zoom={simulation.CameraDistance}");
+            PrepareActiveRoute(movement);
+
+            await movement.Update(CancellationToken.None);
+            Assert.Contains("W:DOWN", events);
+            Assert.Contains("D:DOWN", events);
+            Assert.Equal(BotConstants.Delays.PathRunnerMovementTickMs, movement.TickIntervalMs);
+
+            events.Clear();
+            simulation.X = 71;
+            simulation.Y = 194;
+            if (!waypointCameraAvailable)
+            {
+                simulation.CameraDistance = BotConstants.Camera.CombatRetargetVeryLowDistance;
+                simulation.IgnoreCameraDistanceWrites = true;
+            }
+            AllowImmediateTravelTab(movement);
+            await movement.Update(CancellationToken.None);
+
+            Assert.Equal(waypointCameraAvailable, events.Contains($"TAB:zoom={firstCamera}"));
+            Assert.DoesNotContain($"TAB:zoom={BotConstants.Camera.CombatRetargetVeryLowDistance}", events);
+            Assert.DoesNotContain("W:UP", events);
+            Assert.DoesNotContain("D:UP", events);
+            Assert.Equal(77f, ((Queue<Waypoint>)WaypointsField.GetValue(movement)!).Peek().X);
+            if (waypointCameraAvailable)
+                Assert.Equal(nextCamera, simulation.CameraDistance);
+            Assert.False(ReadCombatResyncPending(movement));
+        }
+
+        [Theory]
+        [InlineData(200)]
+        [InlineData(207)]
+        public async Task OvershootingWaypointRefreshesTheFrozenHeadingFromLivePosition(int positionY)
+        {
+            var events = new List<string>();
+            var log = new List<string>();
+            var simulation = new StartCameraSimulatedGameMemory(events)
+            {
+                Map = 67,
+                X = 70,
+                Y = 189,
+                Action = 127,
+                CameraAngle = GeometryUtils.DegToRad(16)
+            };
+            var path = new List<Waypoint>
+            {
+                new(71, 193, MovementPrecision.Accurate, BotMode.MoveAndAttack),
+                new(71, 205, MovementPrecision.Accurate, BotMode.MoveAndAttack)
+            };
+            var movement = new RecordingStartCameraMovementSystem(
+                simulation.CreateMemory(_ => { }), log.Add, path, events, loopPath: true);
+            PrepareActiveRoute(movement);
+            await movement.Update(CancellationToken.None);
+            Assert.Contains("W:DOWN", events);
+
+            events.Clear();
+            simulation.X = 73;
+            simulation.Y = positionY;
+            AllowImmediateTravelTab(movement);
+            await movement.Update(CancellationToken.None);
+
+            Assert.Contains(log, line => line.Contains("waypoint passed outside reach"));
+            Assert.Contains(events, e => e is "A:DOWN" or "D:DOWN");
+            Assert.Contains("W:UP", events);
+            Assert.Equal(193f, ((Queue<Waypoint>)WaypointsField.GetValue(movement)!).Peek().Y);
+        }
+
+        [Fact]
+        public async Task RejectedTravelTargetCannotStarveSteeringAfterTheTabBudgetIsUsed()
+        {
+            var events = new List<string>();
+            var scanner = new StubCombatPlayerPresenceScanner { Status = CombatPlayerPresenceStatus.Unavailable };
+            var simulation = new StartCameraSimulatedGameMemory(events)
+            {
+                Map = 67,
+                X = 70,
+                Y = 189,
+                Action = 127,
+                CameraAngle = GeometryUtils.DegToRad(350)
+            };
+            var path = new List<Waypoint>
+            {
+                new(71, 193, MovementPrecision.Accurate, BotMode.MoveAndAttack, cameraDistanceLock: 16960),
+                new(77, 194, MovementPrecision.Accurate, BotMode.MoveAndAttack),
+                new(89, 194, MovementPrecision.Accurate, BotMode.MoveAndAttack)
+            };
+            var movement = new RecordingStartCameraMovementSystem(
+                simulation.CreateMemory(_ => { }), _ => { }, path, events, loopPath: true,
+                targetSafety: CombatSafetyFixtures.WithPresence(() => simulation.TargetId, scanner));
+            movement.OnTargetCycle = () => events.Add($"TAB:zoom={simulation.CameraDistance}");
+            PrepareActiveRoute(movement);
+            await movement.Update(CancellationToken.None);
+            Assert.Contains("W:DOWN", events);
+            Assert.Contains("D:DOWN", events);
+
+            events.Clear();
+            simulation.TargetId = 718;
+            simulation.CameraDistance = 16880;
+            simulation.IgnoreCameraDistanceWrites = true;
+            await movement.Update(CancellationToken.None);
+            Assert.Empty(events);
+
+            simulation.IgnoreCameraDistanceWrites = false;
+            var nextTab = typeof(MovementSystem).GetField("_rejectedTargetNextTabAtUtc", PrivateInstance)!;
+            for (int attempt = 0; attempt < BotConstants.CombatSafety.MaxTargetCycleAttemptsForRejectedTarget; attempt++)
+            {
+                nextTab.SetValue(movement, DateTime.MinValue);
+                await movement.Update(CancellationToken.None);
+            }
+            Assert.Equal(new[] { "TAB:zoom=16960", "TAB:zoom=16960" }, events);
+
+            events.Clear();
+            simulation.X = 71;
+            simulation.Y = 194;
+            await movement.Update(CancellationToken.None);
+
+            Assert.DoesNotContain("W:UP", events);
+            Assert.DoesNotContain("D:UP", events);
+            Assert.DoesNotContain(events, e => e.StartsWith("TAB:", StringComparison.Ordinal));
+            Assert.Equal(77f, ((Queue<Waypoint>)WaypointsField.GetValue(movement)!).Peek().X);
+            Assert.False(ReadCombatResyncPending(movement));
+        }
+
+        [Fact]
+        public async Task FailedStationarySearchDoesNotDisableVerifiedWaypointTab()
+        {
+            var events = new List<string>();
+            var simulation = new StartCameraSimulatedGameMemory(events)
+            {
+                Map = 67,
+                X = 71,
+                Y = 185,
+                Action = 127,
+                CameraDistance = 17050,
+                IgnoreCameraDistanceWrites = true
+            };
+            var path = new List<Waypoint>
+            {
+                new(71, 193, MovementPrecision.Accurate, BotMode.MoveAndAttack, cameraDistanceLock: 16960),
+                new(71, 201, MovementPrecision.Accurate, BotMode.MoveAndAttack)
+            };
+            var movement = new RecordingStartCameraMovementSystem(
+                simulation.CreateMemory(_ => { }), _ => { }, path, events, loopPath: true);
+            movement.OnTargetCycle = () => events.Add($"TAB:zoom={simulation.CameraDistance}");
+            PrepareActiveRoute(movement);
+            movement.StartCombatRetargetSearch();
+            for (int attempt = 0; attempt < 3; attempt++)
+                await movement.Update(CancellationToken.None);
+            Assert.DoesNotContain(events, e => e.StartsWith("TAB:", StringComparison.Ordinal));
+            Assert.True((bool)typeof(MovementSystem).GetField("_combatRetargetFailed", PrivateInstance)!.GetValue(movement)!);
+
+            simulation.IgnoreCameraDistanceWrites = false;
+            AllowImmediateTravelTab(movement);
+            await movement.Update(CancellationToken.None);
+
+            Assert.Contains("TAB:zoom=16960", events);
+            Assert.Contains("W:DOWN", events);
+        }
+
+        [Fact]
+        public async Task StationaryRetargetSkipsTemporarilyAvoidedMonster()
+        {
+            var events = new List<string>();
+            var log = new List<string>();
+            var simulation = new StartCameraSimulatedGameMemory(events)
+            {
+                Map = 67,
+                X = 71,
+                Y = 189,
+                Action = 127,
+                TargetId = 12781
+            };
+            var path = new List<Waypoint>
+            {
+                new(71, 193, MovementPrecision.Accurate, BotMode.MoveAndAttack),
+                new(71, 201, MovementPrecision.Accurate, BotMode.MoveAndAttack)
+            };
+            var movement = new RecordingStartCameraMovementSystem(
+                simulation.CreateMemory(_ => { }), log.Add, path, events, loopPath: true,
+                targetSafety: CombatSafetyFixtures.WithPresence(() => simulation.TargetId, new StubCombatPlayerPresenceScanner()));
+            movement.OnTargetCycle = () => events.Add($"TAB:zoom={simulation.CameraDistance}");
+            PrepareActiveRoute(movement);
+            var handler = (CombatHandler)typeof(MovementSystem).GetField("_combatHandler", PrivateInstance)!.GetValue(movement)!;
+            handler.AvoidTarget(12781);
+            movement.StartCombatRetargetSearch();
+
+            await movement.Update(CancellationToken.None);
+
+            Assert.Contains("TAB:zoom=16880", events);
+            Assert.DoesNotContain("3:DOWN", events);
+            Assert.DoesNotContain(log, line => line.Contains("[CombatRetarget] Monster selected targetId=12781"));
+
+            simulation.TargetId = 12767;
+            await movement.Update(CancellationToken.None);
+
+            Assert.Contains("3:DOWN", events);
+            Assert.Contains(log, line => line.Contains("[CombatRetarget] Monster selected targetId=12767"));
+        }
+
+        [Fact]
+        public async Task DirectCameraRetriesAnUnappliedBearingWhilePositionMovesAway()
+        {
+            var events = new List<string>();
+            var simulation = new StartCameraSimulatedGameMemory(events)
+            {
+                X = 98,
+                Y = 94,
+                Action = 127,
+                CameraAngle = GeometryUtils.ConvertBearingToRadians(0),
+                IgnoreCameraAngleWrites = true
+            };
+            var path = new List<Waypoint>
+            {
+                new(100, 100, MovementPrecision.Accurate, BotMode.OnlyMove,
+                    steeringMode: MovementSteeringMode.DirectCamera)
+            };
+            var movement = new RecordingStartCameraMovementSystem(
+                simulation.CreateMemory(_ => { }), _ => { }, path, events);
+            PrepareActiveRoute(movement);
+            await movement.Update(CancellationToken.None);
+            Assert.Equal(0f, GeometryUtils.ConvertRadiansToBearingDeg(simulation.CameraAngle));
+
+            simulation.Y = 93;
+            simulation.IgnoreCameraAngleWrites = false;
+            await movement.Update(CancellationToken.None);
+
+            Assert.InRange(GeometryUtils.ConvertRadiansToBearingDeg(simulation.CameraAngle), 15f, 17f);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AttackStopsBeforeCameraCheckAndOnlyActualInputSchedulesRouteResume(bool targetSurvivesCheck)
+        {
+            var events = new List<string>();
+            var simulation = new StartCameraSimulatedGameMemory(events)
+            {
+                Map = 67,
+                X = 71,
+                Y = 189,
+                Action = 127
+            };
+            var path = new List<Waypoint>
+            {
+                new(71, 193, MovementPrecision.Accurate, BotMode.MoveAndAttack),
+                new(71, 201, MovementPrecision.Accurate, BotMode.MoveAndAttack, cameraDistanceLock: 17025)
+            };
+            var movement = new RecordingStartCameraMovementSystem(
+                simulation.CreateMemory(_ => { }), _ => { }, path, events, loopPath: true,
+                targetSafety: CombatSafetyFixtures.WithPresence(() => simulation.TargetId, new StubCombatPlayerPresenceScanner()));
+            movement.ExpHuntLoopMode = true;
+            PrepareActiveRoute(movement);
+            await movement.Update(CancellationToken.None);
+            Assert.Contains("W:DOWN", events);
+
+            events.Clear();
+            simulation.TargetId = 12781;
+            var checkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            movement.OnAttackStartCheck = async () =>
+            {
+                events.Add("CHECK");
+                checkEntered.SetResult();
+                await finishCheck.Task;
+            };
+
+            Task attackTick = movement.Update(CancellationToken.None);
+            try
+            {
+                await checkEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.True(events.IndexOf("W:UP") >= 0);
+                Assert.True(events.IndexOf("W:UP") < events.IndexOf("CHECK"));
+                Assert.DoesNotContain("3:DOWN", events);
+                Assert.False(ReadCombatResyncPending(movement));
+                if (!targetSurvivesCheck)
+                    simulation.TargetId = 0;
+            }
+            finally
+            {
+                finishCheck.SetResult();
+                await attackTick;
+            }
+
+            Assert.Equal(targetSurvivesCheck, events.Contains("3:DOWN"));
+            Assert.Equal(targetSurvivesCheck, ReadCombatResyncPending(movement));
+            if (!targetSurvivesCheck)
+            {
+                events.Clear();
+                await movement.Update(CancellationToken.None);
+                Assert.Contains("W:DOWN", events);
+                Assert.False(ReadCombatResyncPending(movement));
+                return;
+            }
+
+            events.Clear();
+            simulation.TargetId = 0;
+            simulation.Y = 193;
+            movement.OnTargetCycle = () => events.Add($"TAB:zoom={simulation.CameraDistance}");
+            await movement.Update(CancellationToken.None);
+            Assert.Contains("3:UP", events);
+            for (int stage = 0; stage < 4; stage++)
+                await movement.Update(CancellationToken.None);
+
+            Assert.Equal(new[] { "TAB:zoom=16880", "TAB:zoom=16910", "TAB:zoom=16950" },
+                events.Where(e => e.StartsWith("TAB:", StringComparison.Ordinal)));
+            Assert.DoesNotContain("W:DOWN", events);
+
+            await movement.Update(CancellationToken.None);
+            Assert.Contains("W:DOWN", events);
+            Assert.Equal(201f, ((Queue<Waypoint>)WaypointsField.GetValue(movement)!).Peek().Y);
+            Assert.Equal(17025, simulation.CameraDistance);
+            Assert.False(ReadCombatResyncPending(movement));
+        }
+
+        private static void PrepareActiveRoute(MovementSystem movement)
+        {
+            typeof(MovementSystem).GetField("_initialResyncDone", PrivateInstance)!.SetValue(movement, true);
+            InitialHeadingAlignmentField.SetValue(movement, false);
+            typeof(MovementSystem).GetField("_keyboardFastTurnMouseSuppressedUntilUtc", PrivateInstance)!
+                .SetValue(movement, DateTime.MaxValue);
+        }
+
+        private static bool ReadCombatResyncPending(MovementSystem movement)
+            => (bool)typeof(MovementSystem).GetField("_routeResyncPendingAfterCombat", PrivateInstance)!.GetValue(movement)!;
+
+        private static void AllowImmediateTravelTab(MovementSystem movement)
+        {
+            var handler = typeof(MovementSystem).GetField("_combatHandler", PrivateInstance)!.GetValue(movement);
+            typeof(CombatHandler).GetField("_lastMoveModeTabTime", PrivateInstance)!.SetValue(handler, DateTime.MinValue);
+        }
+
+        [Theory]
         [InlineData("", null)]
         [InlineData("   ", null)]
         [InlineData("0x3FC96E22", 1070165538)]
@@ -524,7 +880,10 @@ namespace DriverScanTester.Tests
 
             events.Clear();
             movement.StartCombatRetargetSearch();
-            Assert.Contains("W:UP", events);
+            Assert.DoesNotContain("W:UP", events);
+            await movement.Update(CancellationToken.None);
+            Assert.DoesNotContain("W:UP", events);
+            Assert.Equal(path[0].CameraDistanceLock, simulation.CameraDistance);
 
             var threshold = typeof(MovementSystem).GetMethod("GetEffectiveWaypointReachThreshold", PrivateInstance)!;
             Assert.Equal(expectedTargetY == 187f ? 1.5f : 5f, (float)threshold.Invoke(movement, [queue.Peek()])!);
@@ -533,13 +892,16 @@ namespace DriverScanTester.Tests
         private sealed class RecordingStartCameraMovementSystem : MovementSystem
         {
             private readonly List<string> _events;
+            public Action? OnTargetCycle { get; set; }
+            public Func<Task>? OnAttackStartCheck { get; set; }
 
             public RecordingStartCameraMovementSystem(
                 GameMemoryService memory,
                 Action<string> log,
                 List<Waypoint> path,
                 List<string> events,
-                bool loopPath = false)
+                bool loopPath = false,
+                CombatTargetSafety? targetSafety = null)
                 : base(
                     memory,
                     log,
@@ -547,7 +909,8 @@ namespace DriverScanTester.Tests
                     path[^1].Y,
                     customPath: path,
                     loopPath: loopPath,
-                    enableWaypointSpecialRecoveries: false)
+                    enableWaypointSpecialRecoveries: false,
+                    targetSafety: targetSafety)
             {
                 InternalRepotEnabled = false;
                 AllowSpeedPotionBuff = false;
@@ -559,6 +922,14 @@ namespace DriverScanTester.Tests
 
             protected override void SendSyntheticBackwardKeyEvent(bool keyUp)
                 => _events.Add(keyUp ? "S:UP" : "S:DOWN");
+
+            protected override void SendTargetCycleKey() => OnTargetCycle?.Invoke();
+
+            protected override void SendSkillThreeKeyEvent(bool keyUp)
+                => _events.Add(keyUp ? "3:UP" : "3:DOWN");
+
+            protected override Task RunAttackStartPlayerMarkerCheck(CancellationToken token)
+                => OnAttackStartCheck?.Invoke() ?? Task.CompletedTask;
 
             protected override void SendTurnKeyEvent(bool leftA, bool keyUp)
                 => _events.Add($"{(leftA ? "A" : "D")}:{(keyUp ? "UP" : "DOWN")}");
@@ -588,9 +959,12 @@ namespace DriverScanTester.Tests
             public int Map = 1;
             public bool InCity = false;
             public byte Action = 25;
+            public int TargetId;
             public float CameraAngle;
             public short CameraDistance = BotConstants.Camera.DefaultDistanceLock;
             public int LastWrittenCameraAngleBits;
+            public bool IgnoreCameraAngleWrites;
+            public bool IgnoreCameraDistanceWrites;
 
             public StartCameraSimulatedGameMemory(List<string> events)
             {
@@ -622,7 +996,7 @@ namespace DriverScanTester.Tests
                         BotConstants.MemoryOffsets.IsInCity => BitConverter.GetBytes(InCity ? 1 : 0),
                         BotConstants.MemoryOffsets.CurrentMap => BitConverter.GetBytes(Map),
                         BotConstants.MemoryOffsets.CurrentAction => new[] { Action },
-                        BotConstants.MemoryOffsets.TargetSelected => BitConverter.GetBytes(0),
+                        BotConstants.MemoryOffsets.TargetSelected => BitConverter.GetBytes(TargetId),
                         BotConstants.MemoryOffsets.Animation1 => BitConverter.GetBytes(0),
                         BotConstants.MemoryOffsets.Animation2 => BitConverter.GetBytes(0),
                         BotConstants.MemoryOffsets.Hp => BitConverter.GetBytes((short)1000),
@@ -657,13 +1031,13 @@ namespace DriverScanTester.Tests
                 if (address >= CameraBase && address < CameraBase + CameraRange)
                 {
                     ulong offset = address - CameraBase;
-                    if (offset == BotConstants.MemoryOffsets.CameraAngle && buffer.Length == 4)
+                    if (offset == BotConstants.MemoryOffsets.CameraAngle && buffer.Length == 4 && !IgnoreCameraAngleWrites)
                     {
                         LastWrittenCameraAngleBits = BitConverter.ToInt32(buffer, 0);
                         _events.Add($"CAM:0x{LastWrittenCameraAngleBits:X8}");
                         CameraAngle = BitConverter.ToSingle(buffer, 0);
                     }
-                    else if (offset == BotConstants.MemoryOffsets.CameraDistance && buffer.Length == 2)
+                    else if (offset == BotConstants.MemoryOffsets.CameraDistance && buffer.Length == 2 && !IgnoreCameraDistanceWrites)
                     {
                         CameraDistance = BitConverter.ToInt16(buffer, 0);
                     }

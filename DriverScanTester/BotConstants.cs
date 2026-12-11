@@ -1481,13 +1481,8 @@ namespace DriverScanTester
             /// <summary>Main loop delay between ticks in PathRunnerService.</summary>
             public const int PathRunnerTickMs = 100;
 
-            /// <summary>
-            /// PathRunner tick used while the effective mode is OnlyMove. OnlyMove is pure
-            /// navigation (no combat, no loot), so the player position is re-read every
-            /// 50 ms (20 Hz) instead of every 100 ms. Combat-capable modes keep
-            /// <see cref="PathRunnerTickMs"/>.
-            /// </summary>
-            public const int PathRunnerOnlyMoveTickMs = 50;
+            /// <summary>PathRunner delay during normal waypoint movement.</summary>
+            public const int PathRunnerMovementTickMs = 50;
 
             /// <summary>Delay before the second consecutive other-player marker check.</summary>
             public const int OtherPlayerMarkerConfirmMs = 5000;
