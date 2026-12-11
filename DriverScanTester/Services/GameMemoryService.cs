@@ -558,6 +558,52 @@ namespace DriverScanTester.Services
                 DateTime.UtcNow);
         }
 
+        // Diagnostic candidates inferred from the supplied addresses relative to the
+        // same player object as X (+0x144) and Y (+0xEE8).
+        internal const ulong MovementDiagnosticCandidateXOffset = 0x134;
+        internal const ulong MovementDiagnosticCandidateYOffset = 0xE8C;
+        internal const int MovementDiagnosticPositionScanRadius = 20;
+
+        internal (int? XBits, int? YBits, byte? Action, int? Animation1, bool? SamePlayerAndMap,
+            byte[]? XNeighborhood, byte[]? YNeighborhood)
+            ReadMovementDiagnosticFields(PlayerStateSnapshot snapshot)
+        {
+            if (!snapshot.PlayerPointerReadSucceeded || snapshot.PlayerBase == 0)
+                return default;
+
+            ulong playerBase = snapshot.PlayerBase;
+            byte[]? xNeighborhood = ReadMovementDiagnosticPositionNeighborhood(playerBase + XOffset);
+            byte[]? yNeighborhood = ReadMovementDiagnosticPositionNeighborhood(playerBase + YOffset);
+            const int candidateXIndex = MovementDiagnosticPositionScanRadius + (int)MovementDiagnosticCandidateXOffset - (int)XOffset;
+            int? x = xNeighborhood != null && xNeighborhood.Length >= candidateXIndex + sizeof(int)
+                ? BitConverter.ToInt32(xNeighborhood, candidateXIndex)
+                : TryReadInt(playerBase + MovementDiagnosticCandidateXOffset, out int xBits) ? xBits : null;
+            int? y = TryReadInt(playerBase + MovementDiagnosticCandidateYOffset, out int yBits) ? yBits : null;
+            byte? action = TryReadByte(playerBase + CurrentActionOffset, out byte actionByte) ? actionByte : null;
+            int? animation = TryReadInt(playerBase + Animation1Offset, out int animationValue) ? animationValue : null;
+
+            // These are sequential reads. Check whether the player or map changed across
+            // them before treating the tile and candidate values as comparable.
+            bool mapRead = TryReadInt(playerBase + CurrentMapOffset, out int currentMap) && currentMap != 0;
+            bool pointerRead = TryReadPointer(_moduleBase + PlayerPtrOffset, out ulong currentPlayer) && currentPlayer != 0;
+            bool? samePlayerAndMap = snapshot.MapReadSucceeded && snapshot.Map != 0 && mapRead && pointerRead
+                ? currentPlayer == playerBase && currentMap == snapshot.Map
+                : null;
+
+            return (x, y, action, animation, samePlayerAndMap, xNeighborhood, yNeighborhood);
+        }
+
+        private byte[]? ReadMovementDiagnosticPositionNeighborhood(ulong centerAddress)
+        {
+            // The final candidate starts at +radius and also needs four readable bytes.
+            var bytes = new byte[2 * MovementDiagnosticPositionScanRadius + sizeof(int)];
+            if (!_read(_pid, centerAddress - MovementDiagnosticPositionScanRadius, bytes, out uint bytesRead) ||
+                bytesRead == 0 || bytesRead > bytes.Length)
+                return null;
+
+            return bytesRead == bytes.Length ? bytes : bytes[..(int)bytesRead];
+        }
+
         /// <summary>
         /// Reads the raw camera rotation (horizontal yaw) from memory as a
         /// 32-bit float in radians. The value is normalised to the [0, 2π)

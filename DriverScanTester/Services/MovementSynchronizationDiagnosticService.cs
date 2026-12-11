@@ -796,7 +796,6 @@ namespace DriverScanTester.Services
                 }
 
                 _lastResult = BuildLastResult(session);
-                WriteReport("test finished");
 
                 bool autoObserve;
                 lock (_sync)
@@ -808,6 +807,7 @@ namespace DriverScanTester.Services
 
                 if (autoObserve)
                 {
+                    WriteReport("test finished");
                     lock (_sync)
                     {
                         _message = "Test finished and input stopped. Observe the second client, then move manually and report what you see.";
@@ -817,6 +817,7 @@ namespace DriverScanTester.Services
                 else
                 {
                     await StopSamplerAsync().ConfigureAwait(false);
+                    WriteReport("test finished");
                     lock (_sync)
                     {
                         _phase = OutcomePhase(session.Outcome);
@@ -1543,9 +1544,9 @@ namespace DriverScanTester.Services
 
         private async Task SampleLoopAsync(MovementDiagnosticSession session, CancellationToken token)
         {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(session.Settings.SampleIntervalMs));
             while (!token.IsCancellationRequested)
             {
-                var clock = Stopwatch.StartNew();
                 MovementDiagnosticSample? sample = ReadSample(session);
                 if (sample != null)
                 {
@@ -1570,12 +1571,9 @@ namespace DriverScanTester.Services
                     }
                 }
 
-                int remaining = Math.Max(
-                    MinSampleIntervalMs,
-                    session.Settings.SampleIntervalMs - (int)clock.Elapsed.TotalMilliseconds);
                 try
                 {
-                    await Task.Delay(remaining, token).ConfigureAwait(false);
+                    await timer.WaitForNextTickAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1590,32 +1588,43 @@ namespace DriverScanTester.Services
             if (memory == null)
                 return null;
 
+            string phase;
+            lock (_sync)
+                phase = _phase.ToString();
+
+            DateTime timestamp = DateTime.UtcNow;
+            double elapsedMs = session.Stopwatch.Elapsed.TotalMilliseconds;
             var clock = Stopwatch.StartNew();
             try
             {
                 PlayerStateSnapshot snapshot = memory.GetPlayerStateSnapshot();
-                float camera = memory.GetCameraAngle();
-                byte action = memory.GetCurrentAction();
-                int animation = memory.GetAnimation1();
-                clock.Stop();
-
-                string phase;
-                lock (_sync)
-                    phase = _phase.ToString();
+                var (xBits, yBits, action, animation, samePlayerAndMap, xNeighborhood, yNeighborhood) =
+                    memory.ReadMovementDiagnosticFields(snapshot);
+                int? cameraBits = memory.TryGetCameraAngleBits(out int rawCameraBits) ? rawCameraBits : null;
+                float? camera = MovementDiagnosticSample.DecodeFiniteFloat32(cameraBits) is float angle
+                    ? GameMemoryService.NormalizeRadians(angle)
+                    : null;
 
                 return new MovementDiagnosticSample
                 {
-                    UtcTimestamp = DateTime.UtcNow,
-                    ElapsedMs = session.Stopwatch.Elapsed.TotalMilliseconds,
+                    UtcTimestamp = timestamp,
+                    ElapsedMs = elapsedMs,
                     Phase = phase,
                     PlayerPointerReadSucceeded = snapshot.PlayerPointerReadSucceeded,
+                    PlayerBase = snapshot.PlayerBase,
                     PositionReadSucceeded = snapshot.PositionReadSucceeded,
                     PlayerX = snapshot.X,
                     PlayerY = snapshot.Y,
                     MapReadSucceeded = snapshot.MapReadSucceeded,
                     Map = snapshot.Map,
+                    CandidateXBits = xBits,
+                    CandidateYBits = yBits,
+                    XNeighborhood = xNeighborhood,
+                    YNeighborhood = yNeighborhood,
+                    SamePlayerAndMap = samePlayerAndMap,
+                    CameraAngleBits = cameraBits,
                     CameraAngleRadians = camera,
-                    CameraAngleDegrees = GameMemoryService.RadiansToDegrees(camera),
+                    CameraAngleDegrees = camera is float radians ? GameMemoryService.RadiansToDegrees(radians) : null,
                     CurrentAction = action,
                     Animation1 = animation,
                     ReadDurationMs = clock.Elapsed.TotalMilliseconds
@@ -1625,9 +1634,9 @@ namespace DriverScanTester.Services
             {
                 return new MovementDiagnosticSample
                 {
-                    UtcTimestamp = DateTime.UtcNow,
-                    ElapsedMs = session.Stopwatch.Elapsed.TotalMilliseconds,
-                    Phase = _phase.ToString(),
+                    UtcTimestamp = timestamp,
+                    ElapsedMs = elapsedMs,
+                    Phase = phase,
                     ReadDurationMs = clock.Elapsed.TotalMilliseconds
                 };
             }

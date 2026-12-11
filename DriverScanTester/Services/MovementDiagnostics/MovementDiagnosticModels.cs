@@ -255,16 +255,36 @@ namespace DriverScanTester.Services
         public double ElapsedMs { get; set; }
         public string Phase { get; set; } = "";
         public bool PlayerPointerReadSucceeded { get; set; }
+        public ulong PlayerBase { get; set; }
         public bool PositionReadSucceeded { get; set; }
         public float PlayerX { get; set; }
         public float PlayerY { get; set; }
         public bool MapReadSucceeded { get; set; }
         public int Map { get; set; }
-        public float CameraAngleRadians { get; set; }
-        public float CameraAngleDegrees { get; set; }
-        public byte CurrentAction { get; set; }
-        public int Animation1 { get; set; }
+        public int? CandidateXBits { get; set; }
+        public int? CandidateYBits { get; set; }
+        internal byte[]? XNeighborhood { get; init; }
+        internal byte[]? YNeighborhood { get; init; }
+        public float? CandidateX => DecodeFiniteFloat32(CandidateXBits);
+        public float? CandidateY => DecodeFiniteFloat32(CandidateYBits);
+        public bool? SamePlayerAndMap { get; set; }
+        public float? CandidateDeltaX => PositionReadSucceeded && SamePlayerAndMap == true ? CandidateX - PlayerX : null;
+        public float? CandidateDeltaY => PositionReadSucceeded && SamePlayerAndMap == true ? CandidateY - PlayerY : null;
+        public int? CameraAngleBits { get; set; }
+        public float? CameraAngleRadians { get; set; }
+        public float? CameraAngleDegrees { get; set; }
+        public byte? CurrentAction { get; set; }
+        public int? Animation1 { get; set; }
         public double ReadDurationMs { get; set; }
+
+        internal static float? DecodeFiniteFloat32(int? bits)
+        {
+            if (bits is not int word)
+                return null;
+
+            float value = BitConverter.Int32BitsToSingle(word);
+            return float.IsFinite(value) ? value : null;
+        }
     }
 
     public sealed class MovementDiagnosticObserverRecord
