@@ -1182,7 +1182,7 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            if (_repotPathIndex < 0 || _repotPathIndex >= repotPaths.Count)
+            if (!step.SelectRepotRouteByStartPosition && (_repotPathIndex < 0 || _repotPathIndex >= repotPaths.Count))
                 _repotPathIndex = 0;
 
             if (IsStandingAtRecordedRepotPoint())
@@ -1216,21 +1216,21 @@ namespace DriverScanTester.Services
                         return false;
                     }
 
-                    if (_repotRouteRetry is { } retry && retry.Step == step &&
+                    routeIndex = FindRepotRouteAtPosition(step, position.State);
+
+                    // A retry can begin partway down the route. A different configured
+                    // start, if reached since the failure, takes precedence.
+                    if (routeIndex < 0 && _repotRouteRetry is { } retry && retry.Step == step &&
                         BotStartupActionSelector.ResolveStartMap(repotPaths[retry.RouteIndex].StartMapNumber, step.StartMapNumber) == position.State.Map)
                     {
                         routeIndex = retry.RouteIndex;
                         retryingSelectedRoute = true;
                     }
-                    else
+                    if (routeIndex < 0)
                     {
-                        routeIndex = FindRepotRouteAtPosition(step, position.State);
-                        if (routeIndex < 0)
-                        {
-                            _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Check Start map, Start X, Start Y and Tolerance.");
-                            CurrentPhase = BotPhase.Failed;
-                            return false;
-                        }
+                        _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Check Start map, Start X, Start Y and Tolerance.");
+                        CurrentPhase = BotPhase.Failed;
+                        return false;
                     }
                 }
 
