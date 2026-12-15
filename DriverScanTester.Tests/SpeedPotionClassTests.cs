@@ -7,9 +7,8 @@ using Xunit;
 namespace DriverScanTester.Tests
 {
     /// <summary>
-    /// Sorcerer/Mage drinks only the white speed potion (key 7); every other class keeps
-    /// the two-key rebuff (key 6 = red, key 7 = white) inherited from the legacy bot
-    /// (SkillSelectorMageAlliance used checkForWhitePotBuff, the rest checkForWhiteRed).
+    /// White (key 7) follows run speed for everyone. Only non-mages may also
+    /// need red (key 6) for attack speed.
     /// </summary>
     public sealed class SpeedPotionClassTests
     {
@@ -18,12 +17,10 @@ namespace DriverScanTester.Tests
         [Fact]
         public void Mage_UsesOnlyTheWhitePotion()
         {
-            MovementSystem.SpeedPotionPlan plan = MovementSystem.PlanSpeedPotions(PlayerClass.Mage, 10, 10);
+            var plan = MovementSystem.PlanSpeedPotions(PlayerClass.Mage, 10, 10, true, true);
 
             Assert.False(plan.PressRed);
             Assert.True(plan.PressWhite);
-            Assert.False(plan.BlockedByReserve);
-            Assert.True(plan.WhitePotionOnly);
         }
 
         [Fact]
@@ -31,9 +28,9 @@ namespace DriverScanTester.Tests
         {
             // A mage does not drink red pots, so a zero/one red count (the slot reserve)
             // must not suppress the white potion.
-            Assert.False(MovementSystem.PlanSpeedPotions(PlayerClass.Mage, 0, 10).BlockedByReserve);
-            Assert.False(MovementSystem.PlanSpeedPotions(PlayerClass.Mage, Reserve, 10).BlockedByReserve);
-            Assert.False(MovementSystem.PlanSpeedPotions(PlayerClass.Mage, Reserve, 10).PressRed);
+            Assert.True(MovementSystem.PlanSpeedPotions(PlayerClass.Mage, 0, 10, false, true).PressWhite);
+            Assert.True(MovementSystem.PlanSpeedPotions(PlayerClass.Mage, Reserve, 10, false, true).PressWhite);
+            Assert.False(MovementSystem.PlanSpeedPotions(PlayerClass.Mage, Reserve, 10, true, true).PressRed);
         }
 
         [Theory]
@@ -41,9 +38,8 @@ namespace DriverScanTester.Tests
         [InlineData(0)]
         public void Mage_WhitePotionsAtReserveBlockTheRebuff(int whitePots)
         {
-            MovementSystem.SpeedPotionPlan plan = MovementSystem.PlanSpeedPotions(PlayerClass.Mage, 50, whitePots);
+            var plan = MovementSystem.PlanSpeedPotions(PlayerClass.Mage, 50, whitePots, true, true);
 
-            Assert.True(plan.BlockedByReserve);
             Assert.False(plan.PressRed);
             Assert.False(plan.PressWhite);
         }
@@ -55,12 +51,14 @@ namespace DriverScanTester.Tests
         [InlineData(PlayerClass.Unknown)]
         public void EveryOtherClass_KeepsBothPotions(PlayerClass playerClass)
         {
-            MovementSystem.SpeedPotionPlan plan = MovementSystem.PlanSpeedPotions(playerClass, 10, 10);
+            var plan = MovementSystem.PlanSpeedPotions(playerClass, 10, 10, true, true);
 
             Assert.True(plan.PressRed);
             Assert.True(plan.PressWhite);
-            Assert.False(plan.BlockedByReserve);
-            Assert.False(plan.WhitePotionOnly);
+            Assert.Equal(new MovementSystem.SpeedPotionPlan(false, true),
+                MovementSystem.PlanSpeedPotions(playerClass, 10, 10, false, true));
+            Assert.Equal(new MovementSystem.SpeedPotionPlan(true, false),
+                MovementSystem.PlanSpeedPotions(playerClass, 10, 10, true, false));
         }
 
         [Theory]
@@ -68,11 +66,14 @@ namespace DriverScanTester.Tests
         [InlineData(PlayerClass.Archer)]
         [InlineData(PlayerClass.Spear)]
         [InlineData(PlayerClass.Unknown)]
-        public void EveryOtherClass_ReserveOnEitherTypeStillSkipsBothKeys(PlayerClass playerClass)
+        public void EveryOtherClass_ProtectsTheLastPotionAndPlansWhiteIndependently(PlayerClass playerClass)
         {
-            Assert.True(MovementSystem.PlanSpeedPotions(playerClass, Reserve, 10).BlockedByReserve);
-            Assert.True(MovementSystem.PlanSpeedPotions(playerClass, 10, Reserve).BlockedByReserve);
-            Assert.False(MovementSystem.PlanSpeedPotions(playerClass, Reserve + 1, Reserve + 1).BlockedByReserve);
+            Assert.Equal(new MovementSystem.SpeedPotionPlan(false, true),
+                MovementSystem.PlanSpeedPotions(playerClass, Reserve, 10, true, true));
+            Assert.Equal(new MovementSystem.SpeedPotionPlan(false, false),
+                MovementSystem.PlanSpeedPotions(playerClass, 10, Reserve, true, true));
+            Assert.Equal(new MovementSystem.SpeedPotionPlan(true, true, WhiteFirst: true),
+                MovementSystem.PlanSpeedPotions(playerClass, Reserve + 1, Reserve + 1, true, true));
         }
 
         // ── class resolution (cached so one bad read cannot flip the behaviour) ──
@@ -111,7 +112,7 @@ namespace DriverScanTester.Tests
             Assert.Equal(PlayerClass.Spear, rig.ResolvePlayerClassForPotions());
         }
 
-        // ── sorcerer trigger: run speed instead of attack speed ──
+        // ── white potion trigger: run speed ──
 
         [Theory]
         [InlineData(128)]
@@ -150,19 +151,16 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public void MageTrigger_WaitsThroughThePostUseSettleInterval()
+        public void WhitePotionKeepsTheInitialTargetEvenWhenARefreshDoesNotRestoreIt()
         {
             GameMemoryService memory = new SpeedMemory { RunSpeed = 203 }.Create();
-            DateTime now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-            Assert.True(memory.TryExecuteSpeedPotionInput(() => { }, () => now, mageRunSpeedBeforeUse: 162));
-
-            var combat = new CombatHandler(_ => { });
-            Assert.False(combat.CheckRunSpeed(memory, now.AddMilliseconds(499)));
-            Assert.False(memory.ShouldUseMageWhitePotion(162));
-
-            var nextRoute = new CombatHandler(_ => { });
-            Assert.False(nextRoute.CheckRunSpeed(memory, now.AddMilliseconds(500)));
-            Assert.True(memory.ShouldUseMageWhitePotion(162));
+            memory.RecordWhitePotionSpeed(162, 203);
+            memory.RecordWhitePotionSpeed(180, 180);
+            Assert.False(new CombatHandler(_ => { }).CheckRunSpeed(memory));
+            Assert.True(memory.ShouldUseWhitePotion(162));
+            Assert.True(memory.ShouldUseWhitePotion(180));
+            Assert.True(memory.ShouldUseWhitePotion(204));
+            Assert.False(memory.ShouldUseWhitePotion(0));
         }
 
         [Fact]

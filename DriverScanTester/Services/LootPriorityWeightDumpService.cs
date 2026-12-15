@@ -32,12 +32,7 @@ namespace DriverScanTester.Services
     /// Looting fills the bag up to the class weight limit. When the limit is reached the
     /// bot has to teleport to the city and repot — unless it can free weight by drinking
     /// potions it does not need to keep. Each potion stack has its own reserve.
-    /// The dump drinks in this order:
-    ///   1. white (movement) + red (attack) buff potions, down to the keep values,
-    ///   2. mana potions down to
-    ///      <see cref="BotConstants.Repot.LootPriorityWeightDumpKeepManaPotions"/>,
-    ///   3. HP potions down to
-    ///      <see cref="BotConstants.Repot.LootPriorityWeightDumpKeepHpPotions"/>.
+    /// Buff potions come first, then HP and mana in rounds favoring the larger stack.
     /// Buff keys are fixed at 6 for red and 7 for white. A press that consumes the wrong
     /// potion disables automatic speed potions for the current attachment.
     ///
@@ -51,6 +46,7 @@ namespace DriverScanTester.Services
         private readonly GameMemoryService _memoryService;
         private readonly Action<string> _log;
         private readonly Func<int, CancellationToken, Task> _delay;
+        private readonly Func<int> _weightAtLimit;
         private bool _deferralReported;
 
         protected virtual DateTime UtcNow => DateTime.UtcNow;
@@ -58,10 +54,12 @@ namespace DriverScanTester.Services
         internal LootPriorityWeightDumpService(
             GameMemoryService memoryService,
             Action<string> log,
+            Func<int> weightAtLimit,
             Func<int, CancellationToken, Task>? delay = null)
         {
             _memoryService = memoryService;
             _log = log;
+            _weightAtLimit = weightAtLimit;
             _delay = delay ?? ((milliseconds, token) => Task.Delay(milliseconds, token));
         }
 
@@ -138,7 +136,7 @@ namespace DriverScanTester.Services
                 return WeightDumpResult.NoPotionConsumed;
             }
 
-            _log($"[WeightDump] Weight limit reached with surplus potions (HP {before.Hp}, mana {before.Mana}, white {before.White}, red {before.Red}) — drinking buff potions first, then mana down to {BotConstants.Repot.LootPriorityWeightDumpKeepManaPotions} and HP down to {BotConstants.Repot.LootPriorityWeightDumpKeepHpPotions} to free weight before any town teleport.");
+            _log($"[WeightDump] Weight limit reached with surplus potions (HP {before.Hp}, mana {before.Mana}, white {before.White}, red {before.Red}) — drinking buff potions first, then balancing HP and mana while overweight.");
 
             // The dump runs inside the EXP loop's repot check, so it must stay bounded:
             // a death, a city teleport or a long dump must never delay the workflow.
@@ -146,8 +144,7 @@ namespace DriverScanTester.Services
 
             PotionCounts counts = before;
             counts = await DumpBuffPotionsAsync(counts, dumpDeadline, reserveKeySix, token);
-            counts = await DumpSinglePotionTypeAsync(WeightDumpPotion.Mana, counts, dumpDeadline, token);
-            counts = await DumpSinglePotionTypeAsync(WeightDumpPotion.Hp, counts, dumpDeadline, token);
+            counts = await DumpHpAndManaAsync(counts, dumpDeadline, token);
 
             int drunk = Math.Max(0, before.Hp - counts.Hp)
                       + Math.Max(0, before.Mana - counts.Mana)
@@ -164,7 +161,7 @@ namespace DriverScanTester.Services
         {
             (Action Press, byte Key)[] keys = reserveKeySix
                 ? [(PressWhitePotion, GameInput.WhitePotionKey)]
-                : [(PressRedPotion, GameInput.RedPotionKey), (PressWhitePotion, GameInput.WhitePotionKey)];
+                : [(PressWhitePotion, GameInput.WhitePotionKey), (PressRedPotion, GameInput.RedPotionKey)];
             var stalledPresses = new int[keys.Length];
             int presses = 0;
             int maxPresses = BotConstants.Repot.LootPriorityWeightDumpMaxPressesPerType;
@@ -192,11 +189,12 @@ namespace DriverScanTester.Services
                         continue;
 
                     PotionCounts before = counts;
-                    if (!TryPressSpeedPotion(press))
+                    int weight = _weightAtLimit();
+                    if (weight <= 0 || !TryPressSpeedPotion(press))
                         return counts;
                     pressed = true;
                     presses++;
-                    counts = await WaitForConsumptionAsync(WeightDumpPotion.Buff, before, token);
+                    counts = await WaitForConsumptionAsync(WeightDumpPotion.Buff, before, weight, token);
                     if (_memoryService.ReadSpeedPotionCounts() is not { } after)
                         return counts;
 
@@ -228,47 +226,39 @@ namespace DriverScanTester.Services
             return counts;
         }
 
-        /// <summary>
-        /// Dumps one potion type down to its keep value. Every press is verified: a key
-        /// that consumes nothing (full HP/mana, cooldown) is retried a bounded number of
-        /// times and then abandoned.
-        /// </summary>
-        private async Task<PotionCounts> DumpSinglePotionTypeAsync(
-            WeightDumpPotion potion, PotionCounts counts, DateTime dumpDeadline, CancellationToken token)
+        private async Task<PotionCounts> DumpHpAndManaAsync(PotionCounts counts, DateTime deadline, CancellationToken token)
         {
-            int stalledPresses = 0;
-            int presses = 0;
-
-            while (IsAboveKeep(potion, counts))
+            var presses = new int[3];
+            var stalls = new int[3];
+            while (true)
             {
-                if (ShouldStopDump(PotionName(potion), dumpDeadline, token))
-                    break;
-
-                if (presses >= BotConstants.Repot.LootPriorityWeightDumpMaxPressesPerType)
+                var first = counts.Mana > counts.Hp ? WeightDumpPotion.Mana : WeightDumpPotion.Hp;
+                var second = first == WeightDumpPotion.Hp ? WeightDumpPotion.Mana : WeightDumpPotion.Hp;
+                int firstCount = counts.Hp == counts.Mana ? 1 : 2;
+                bool attempted = false;
+                for (int i = 0; i <= firstCount; i++)
                 {
-                    _log($"[WeightDump] {PotionName(potion)} press limit ({BotConstants.Repot.LootPriorityWeightDumpMaxPressesPerType}) reached — moving on ({Describe(counts)}).");
-                    break;
-                }
+                    var potion = i < firstCount ? first : second;
+                    int index = (int)potion;
+                    if (!IsAboveKeep(potion, counts) ||
+                        presses[index] >= BotConstants.Repot.LootPriorityWeightDumpMaxPressesPerType ||
+                        stalls[index] >= BotConstants.Repot.LootPriorityWeightDumpMaxStalledPresses)
+                        continue;
 
-                PotionCounts before = counts;
-                PressPotion(potion);
-                presses++;
+                    int weight = _weightAtLimit();
+                    if (weight <= 0 || ShouldStopDump(PotionName(potion), deadline, token))
+                        return counts;
 
-                counts = await WaitForConsumptionAsync(potion, before, token);
-                bool consumed = CountOf(potion, counts) < CountOf(potion, before);
-
-                if (consumed)
-                {
-                    stalledPresses = 0;
+                    attempted = true;
+                    presses[index]++;
+                    var before = counts;
+                    PressPotion(potion);
+                    counts = await WaitForConsumptionAsync(potion, before, weight, token);
+                    stalls[index] = HasConsumed(potion, before, counts) ? 0 : stalls[index] + 1;
                 }
-                else if (++stalledPresses >= BotConstants.Repot.LootPriorityWeightDumpMaxStalledPresses)
-                {
-                    _log($"[WeightDump] {PotionName(potion)} key consumed nothing after {stalledPresses} presses (full stat, cooldown or empty slot) — moving on ({Describe(counts)}).");
-                    break;
-                }
+                if (!attempted)
+                    return counts;
             }
-
-            return counts;
         }
 
         /// <summary>
@@ -276,7 +266,7 @@ namespace DriverScanTester.Services
         /// applies the drink asynchronously) or the bounded confirm timeout expires.
         /// </summary>
         private async Task<PotionCounts> WaitForConsumptionAsync(
-            WeightDumpPotion potion, PotionCounts before, CancellationToken token)
+            WeightDumpPotion potion, PotionCounts before, int weightBefore, CancellationToken token)
         {
             PotionCounts current = ReadPotionCounts();
             DateTime deadline = UtcNow.AddMilliseconds(BotConstants.Delays.PotionDumpConfirmTimeoutMs);
@@ -287,6 +277,14 @@ namespace DriverScanTester.Services
             {
                 await _delay(BotConstants.Delays.PotionDumpPollMs, token);
                 current = ReadPotionCounts();
+            }
+
+            // Inventory and weight updates can arrive on separate ticks.
+            if (HasConsumed(potion, before, current))
+            {
+                for (int waited = 0; waited < BotConstants.Delays.WeightReliefTimeoutMs &&
+                    _weightAtLimit() == weightBefore; waited += BotConstants.Delays.WeightReliefPollMs)
+                    await _delay(BotConstants.Delays.WeightReliefPollMs, token);
             }
 
             return current;

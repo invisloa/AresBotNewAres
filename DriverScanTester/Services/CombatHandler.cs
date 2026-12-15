@@ -85,6 +85,8 @@ namespace DriverScanTester.Services
 
         // ── State ──
         private bool _wasAttacking;
+        internal event Action<float, float>? AttackEpisodeStarted;
+        internal event Action? AttackEpisodeEnded;
         /// <summary>
         /// Monster id of the current attack episode. Used to recognize a DIRECT target
         /// replacement (A → B without an empty-target interval), which starts a fresh
@@ -170,8 +172,7 @@ namespace DriverScanTester.Services
         public short LastAttackSpeed { get; private set; } = short.MinValue;
 
         /// <summary>
-        /// Checks whether it is time to drink attack-speed potions.
-        /// Returns true when potion keys should be pressed.
+        /// Checks whether the red attack-speed potion is due.
         /// </summary>
         public bool CheckAttackSpeed(GameMemoryService memoryService)
         {
@@ -192,9 +193,7 @@ namespace DriverScanTester.Services
         public int LastRunSpeed { get; private set; }
 
         /// <summary>
-        /// Mage white-potion check. The first valid post-use speed is treated as active.
-        /// A later different speed can trigger a fresh comparison. Zero or failed reads
-        /// leave the comparison pending. Checks run at the speed-potion interval.
+        /// Compare the current speed to the session target for every class.
         /// </summary>
         public bool CheckRunSpeed(GameMemoryService memoryService, DateTime? utcNow = null)
         {
@@ -207,8 +206,7 @@ namespace DriverScanTester.Services
 
             _lastRunSpeedCheck = now;
             LastRunSpeed = memoryService.GetRunSpeed();
-            memoryService.TryObserveMageWhitePotionSpeed(LastRunSpeed, now);
-            return memoryService.ShouldUseMageWhitePotion(LastRunSpeed);
+            return memoryService.ShouldUseWhitePotion(LastRunSpeed);
         }
 
         /// <summary>
@@ -306,7 +304,7 @@ namespace DriverScanTester.Services
                     // Legacy caller without the central safety service.
                     CapturePlayerScreenshot();
                     _log($"[Combat] Target ID {targetId} is a player character — skipping attack. TAB.");
-                    _wasAttacking = false;
+                    EndAttackEpisode();
                     _currentTargetId = 0;
                     _combatIdleStartTime = DateTime.MinValue;
                     return CombatAction.TabTarget;
@@ -371,7 +369,7 @@ namespace DriverScanTester.Services
                         if (idleMs >= idleTimeoutMs)
                         {
                             _log($"[Combat] Action stuck for {idleMs:F0}ms. Mob dead or stuck. TAB.");
-                            _wasAttacking = false;
+                            EndAttackEpisode();
                             _currentTargetId = 0;
                             _combatIdleStartTime = DateTime.MinValue;
                             return CombatAction.TabAfterKill;
@@ -716,10 +714,18 @@ namespace DriverScanTester.Services
         /// </summary>
         private void ClearAttackEpisode()
         {
-            _wasAttacking = false;
+            EndAttackEpisode();
             _currentTargetId = 0;
             _combatIdleStartTime = DateTime.MinValue;
             ResetAttackProgress();
+        }
+
+        private void EndAttackEpisode()
+        {
+            if (!_wasAttacking)
+                return;
+            _wasAttacking = false;
+            AttackEpisodeEnded?.Invoke();
         }
 
         internal void ResetAttackProgress()
@@ -793,6 +799,7 @@ namespace DriverScanTester.Services
         {
             _wasAttacking = true;
             _currentTargetId = targetId;
+            AttackEpisodeStarted?.Invoke(currX, currY);
             _lastNonIdleActionTime = DateTime.Now;
             _combatIdleStartTime = DateTime.MinValue;
 

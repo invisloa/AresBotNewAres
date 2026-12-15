@@ -1467,7 +1467,7 @@ namespace DriverScanTester.Tests
         [InlineData(WaypointStuckRecoveryType.Default, false)]
         [InlineData(WaypointStuckRecoveryType.ReturnToLastReachedWaypoint, false)]
         [InlineData(WaypointStuckRecoveryType.Default, true)]
-        public async Task FirstUnstuckRetracesFromTheLastReachedPointAfterAQueueResync(
+        public async Task FirstUnstuckRestoresTheImmediateSuccessorAfterAQueueResync(
             WaypointStuckRecoveryType recoveryType, bool combatStuck)
         {
             var stub = new CombatMemoryStub { MapId = 36, TargetId = 0, CameraAvailable = true };
@@ -1492,7 +1492,7 @@ namespace DriverScanTester.Tests
                 x = movement.ForwardKeyDowns switch
                 {
                     1 => x == 132 ? (short)102 : (short)101,
-                    2 => 136,
+                    2 => 120,
                     _ => x
                 };
                 return x;
@@ -1505,7 +1505,7 @@ namespace DriverScanTester.Tests
                     132f, 100f, blocked, CancellationToken.None, "test")!;
 
             var queue = (Queue<Waypoint>)typeof(MovementSystem).GetField("_waypoints", PrivateInstance)!.GetValue(movement)!;
-            Assert.Equal(blocked, Assert.Single(queue));
+            Assert.Equal(new[] { skipped, blocked }, queue.ToArray());
             Assert.Collection(legStarts,
                 back => { Assert.Equal(132, back.X); Assert.Equal(270f, back.Bearing, 1); },
                 retry => { Assert.Equal(101, retry.X); Assert.Equal(90f, retry.Bearing, 1); });
@@ -1513,11 +1513,10 @@ namespace DriverScanTester.Tests
             Assert.Contains(log, line => line.Contains("Waypoint retrace succeeded"));
             Assert.False(IsReverseDiagonalActive(movement));
 
-            // Another resync and more displacement cannot re-arm the return while
-            // the blocked point is still outstanding.
+            // The restored successor owns the retry until it is consumed.
             InvokePrivate(movement, "ResetSpecialRecoveryAttempt");
             await (Task)InvokePrivate(movement, "HandleConfirmedNavigationStuckAsync",
-                132f, 100f, blocked, CancellationToken.None, "test")!;
+                132f, 100f, skipped, CancellationToken.None, "test")!;
             Assert.Single(log.FindAll(line => line.Contains("Returning to last reached waypoint")));
             Assert.Contains(log, line => line.Contains("using standard unstuck"));
             Assert.True(IsReverseDiagonalActive(movement));

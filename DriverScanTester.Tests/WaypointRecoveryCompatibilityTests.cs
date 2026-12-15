@@ -287,6 +287,38 @@ namespace DriverScanTester.Tests
             Assert.Equal(start, Assert.Single(queue));
         }
 
+        [Theory]
+        [InlineData(-51, false)]
+        [InlineData(51, false)]
+        [InlineData(-51, true)]
+        [InlineData(51, true)]
+        public void ExpLoopPostCombatResyncLimitsWaypointOffsetOnBothLegs(int playerOffset, bool backward)
+        {
+            var path = new List<Waypoint>();
+            for (int i = 0; i <= 120; i++)
+                path.Add(new Waypoint(100 + i, 100, MovementPrecision.Accurate, BotMode.OnlyMove));
+
+            Action<string> log = _ => { };
+            var movement = new MovementSystem(CreateStubMemory(log), log, 220, 100,
+                customPath: path, loopPath: true) { ExpHuntLoopMode = true };
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            const int current = 60;
+            typeof(MovementSystem).GetField("_loopForward", flags)!.SetValue(movement, !backward);
+            var queue = Assert.IsType<Queue<Waypoint>>(
+                typeof(MovementSystem).GetField("_waypoints", flags)!.GetValue(movement));
+            queue.Clear();
+            for (int i = current; i >= 0 && i < path.Count; i += backward ? -1 : 1)
+                queue.Enqueue(path[i]);
+
+            var player = path[current + playerOffset];
+            typeof(MovementSystem).GetMethod("RouteResyncFromCurrentPosition", flags)!
+                .Invoke(movement, new object[] { player.X, player.Y, false });
+
+            int expected = current + Math.Sign(playerOffset) * 50;
+            Assert.Equal(path[expected], queue.Dequeue());
+            Assert.Equal(path[expected + (backward ? -1 : 1)], queue.Peek());
+        }
+
         [Fact]
         public void InitialResyncAtTheRouteEndTargetsTheTerminalWaypointInsteadOfWalkingBack()
         {
@@ -568,9 +600,11 @@ namespace DriverScanTester.Tests
             Assert.Contains(lines, line => line.Contains("configured=Operation"));
             Assert.Contains(lines, line => line.Contains("Special recovery failed"));
 
-            // A second stuck at the same unchanged position must NOT repeat it.
-            await DispatchAsync(movement, firstTarget);
-            Assert.Contains(lines, line => line.Contains("already attempted at this stuck location"));
+            // Advance before the second failure stops the route at the two-attempt limit.
+            // SpecialRecoveryIsNotRepeatedWithoutRealProgress covers the repeated stall.
+            var guard = typeof(MovementSystem).GetField("_specialRecoveryAttempted",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.True((bool)guard.GetValue(movement)!);
             int configuredLogsAfterFirstEpisode = lines.Count(
                 line => line.Contains("configured=Operation"));
             Assert.Equal(1, configuredLogsAfterFirstEpisode);
@@ -585,6 +619,7 @@ namespace DriverScanTester.Tests
             var advancedObj = advance!.Invoke(movement, new object[] { 5000f, 5000f, CancellationToken.None });
             Assert.NotNull(advancedObj);
             Assert.True(await (Task<bool>)advancedObj!);
+            Assert.False((bool)guard.GetValue(movement)!);
 
             // After the waypoint change the special recovery must be eligible again.
             await DispatchAsync(movement, secondTarget);

@@ -8,13 +8,12 @@ namespace DriverScanTester.Services
     ///
     /// The NPC and item MouseOver values change together when the game is launched. The
     /// NPC scan can prove its value (right-click + dialogue), so a successful automatic
-    /// NPC calibration is also the signal that the item value must be re-discovered
-    /// (see <see cref="NeedsItemValueDiscovery"/>). The loot system uses that marker for
-    /// its immediate trigger and otherwise waits for N consecutive empty loot scans.
+    /// NPC calibration can request discovery while the item value is unverified.
+    /// A confirmed item value remains fixed for the lifetime of the game client.
     ///
     /// The markers are keyed by the attached game process (pid + module base), so a game
     /// restart within the same application session never inherits another session's state.
-    /// Nothing here is persisted: it only describes the currently running game.
+    /// Confirmed item values also use process start time for reuse across bot restarts.
     /// </summary>
     public sealed class MouseOverCalibrationSession
     {
@@ -27,6 +26,40 @@ namespace DriverScanTester.Services
         private bool _npcValueDiscovered;
         private bool _itemValueDiscovered;
         private int _npcCalibrationGeneration;
+        private (uint ProcessId, ulong ModuleBase, long StartTicks)? _itemLaunch;
+        private int _confirmedItem;
+
+        // A saved default is only a candidate. The first verified value wins for this launch.
+        internal int ResolveItemValue((uint ProcessId, ulong ModuleBase, long StartTicks) launch,
+            int confirmedValue, Action<string> log)
+        {
+            lock (_gate)
+            {
+                var identity = (launch.ProcessId, launch.ModuleBase);
+                EnsureIdentityLocked(identity);
+                if (_itemLaunch != launch)
+                {
+                    _itemLaunch = launch;
+                    _confirmedItem = MouseCalibrationStore.LoadVerifiedItem(launch);
+                    _itemValueDiscovered = _confirmedItem != 0;
+                    if (_itemValueDiscovered)
+                        log($"[Item Calibration] Restored verified MouseOver {_confirmedItem} for this game launch.");
+                }
+                if (_confirmedItem == 0 && confirmedValue != 0)
+                {
+                    _confirmedItem = confirmedValue;
+                    if (!MouseCalibrationStore.SaveVerifiedItem(launch, confirmedValue) || launch.StartTicks == 0)
+                        log("[Item Calibration] Game launch confirmation available in memory only.");
+                    log($"[Item Calibration] Locked MouseOver {_confirmedItem} until the game exits.");
+                }
+                if (_confirmedItem != 0)
+                {
+                    _itemValueDiscovered = true;
+                    BotConstants.GameMagicValues.LootMouseOverValue = _confirmedItem;
+                }
+                return _confirmedItem;
+            }
+        }
 
         /// <summary>
         /// Marks that the NPC MouseOver value was discovered automatically in this game

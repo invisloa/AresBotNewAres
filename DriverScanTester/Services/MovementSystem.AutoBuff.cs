@@ -42,15 +42,15 @@ namespace DriverScanTester.Services
 
         protected virtual void SendSpeedPotionInput(byte key, byte scan) => GameInput.PressKey(key, scan);
 
-        internal bool PressSpeedPotion(byte key, byte scan, int? mageRunSpeedBeforeUse = null)
+        internal bool PressSpeedPotion(byte key, byte scan, int? runSpeedBeforeUse = null)
         {
             bool sent;
             lock (_inputLock)
                 sent = _memoryService.TryExecuteSpeedPotionInput(
-                    () => SendSpeedPotionInput(key, scan), () => AutoBuffNow, mageRunSpeedBeforeUse);
+                    () => SendSpeedPotionInput(key, scan), () => AutoBuffNow, runSpeedBeforeUse);
 
             bool blockedByAutoBuff = !sent &&
-                (mageRunSpeedBeforeUse is not int before || _memoryService.ShouldUseMageWhitePotion(before));
+                (runSpeedBeforeUse is not int before || _memoryService.ShouldUseWhitePotion(before));
             if (blockedByAutoBuff && !_speedPotionDeferralReported)
                 _log("[SpeedPot] Deferred: Automatic Buffs owns buff input.");
             _speedPotionDeferralReported = blockedByAutoBuff;
@@ -74,7 +74,7 @@ namespace DriverScanTester.Services
             if (playerAddress is not > 0)
                 return false;
 
-            if (!_memoryService.TryGetIsInCity(out bool inCity) || inCity)
+            if (!_memoryService.TryGetIsInCity(out bool inCity) || controller.ShouldDeferForCity(inCity, now))
             {
                 if (inCity)
                 {

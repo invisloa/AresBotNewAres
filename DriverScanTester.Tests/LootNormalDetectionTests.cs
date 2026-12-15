@@ -186,6 +186,31 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void MandatorySweepContinuesAcrossAnimatedDropsButResetsForAnotherRequestOrCamera()
+        {
+            var first = MakeFilledBlob(21, 20);
+            for (int x = 0; x < 4; x++) first.Add(x, 20);
+            var second = MakeFilledBlob(21, 20);
+            second.Points.RemoveRange(0, 2);
+            Assert.Equal(424, first.Area);
+            Assert.Equal(418, second.Area);
+            string key = LootSystem.BuildLootProbeProgressKey("BigScan", null, new[] { first }, 2, 17050);
+            Assert.Equal(key, LootSystem.BuildLootProbeProgressKey("BigScan", null, new[] { second }, 2, 17050));
+            Assert.NotEqual(key, LootSystem.BuildLootProbeProgressKey("BigScan", null, new[] { second }, 3, 17050));
+            Assert.NotEqual(key, LootSystem.BuildLootProbeProgressKey("BigScan", null, new[] { second }, 2, 16880));
+
+            var examined = new HashSet<Point>();
+            var initial = LootSystem.LootProbePlanner.CreateForNormal(new[] { first }, examined);
+            while (examined.Count < 400 && initial.TryNext(out _, out Point point))
+                examined.Add(point);
+            var retry = LootSystem.LootProbePlanner.CreateForNormal(new[] { second }, examined);
+            Assert.InRange(retry.InitialRemainingProbes, 18, 24);
+            while (retry.TryNext(out _, out Point next))
+                Assert.True(examined.Add(next));
+            Assert.True(examined.IsSupersetOf(second.Points));
+        }
+
+        [Fact]
         public void ProductionMixedMaskPlannerAlwaysProbesSodSopBeforeAquamarine()
         {
             using var bitmap = new Bitmap(80, 60);

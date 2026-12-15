@@ -2554,7 +2554,11 @@ namespace DriverScanTester.Services
                 return reason;
             }
 
-            _weightDumpService ??= new LootPriorityWeightDumpService(_memoryService, _log, PausableDelayAsync);
+            _weightDumpService ??= new LootPriorityWeightDumpService(_memoryService, _log, () =>
+            {
+                var (weight, capacity) = _memoryService.GetWeight();
+                return _repotDetector.IsWeightLimitReached(weight, capacity, checkWeight: true) ? weight : 0;
+            }, PausableDelayAsync);
             bool mageSkillUsesKeySix = _profile.EnableManaRegen ||
                 _autoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.RedPotionKey) == true;
             bool reserveKeySix = mageSkillUsesKeySix &&
@@ -2565,7 +2569,10 @@ namespace DriverScanTester.Services
             if (result == WeightDumpResult.Deferred || !waypointCollectsLoot())
                 return null;
             if (result != WeightDumpResult.Consumed)
-                return reason;
+            {
+                var currentReason = _repotDetector.Diagnose(_memoryService.GetSnapshot(), checkWeight: true);
+                return currentReason == RepotReason.None ? null : currentReason;
+            }
 
             // Potion consumption and the carried-weight update can arrive separately.
             DateTime deadline = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.WeightReliefTimeoutMs);

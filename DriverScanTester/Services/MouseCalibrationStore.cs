@@ -44,6 +44,26 @@ namespace DriverScanTester.Services
                 data.ItemScanProgress = null;
             });
 
+        internal static bool SaveVerifiedItem((uint ProcessId, ulong ModuleBase, long StartTicks) launch, int value)
+            => Update(data =>
+            {
+                data.LootMouseOverValue = value;
+                data.SavedAt = DateTime.Now;
+                data.ItemScanProgress = null;
+                data.VerifiedItem = launch.StartTicks > 0
+                    ? new VerifiedItemData(launch.ProcessId, launch.ModuleBase, launch.StartTicks, value)
+                    : null;
+            });
+
+        internal static int LoadVerifiedItem((uint ProcessId, ulong ModuleBase, long StartTicks) launch)
+        {
+            if (launch.StartTicks <= 0)
+                return 0;
+            var item = Read()?.VerifiedItem;
+            return item != null && item.ProcessId == launch.ProcessId &&
+                item.ModuleBase == launch.ModuleBase && item.StartTicks == launch.StartTicks ? item.Value : 0;
+        }
+
         /// <summary>
         /// Saves the cross-scan item MouseOver discovery progress (how many separate loot
         /// scans published each candidate value) without touching the calibrated values.
@@ -176,8 +196,11 @@ namespace DriverScanTester.Services
             }
         }
 
+        private sealed record VerifiedItemData(uint ProcessId, ulong ModuleBase, long StartTicks, int Value);
+
         private sealed class CalibrationData
         {
+            public VerifiedItemData? VerifiedItem { get; set; }
             public int SellerPointedValue { get; set; }
             public int LootMouseOverValue { get; set; }
             public DateTime? SavedAt { get; set; }

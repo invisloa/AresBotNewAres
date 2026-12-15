@@ -592,16 +592,16 @@ namespace DriverScanTester.Tests
                     memory.Weight -= 15;
                     if (stopLootDuringDump)
                         movement.DisableAllLootOverride = true;
-                });
+                }, () => memory.Weight >= memory.MaxWeight * profile.MaxWeightRatio ? memory.Weight : 0);
             typeof(BotWorkflowCoordinator).GetField("_weightDumpService", PrivateInstance)!.SetValue(rig.Coordinator, dump);
             using var stop = new CancellationTokenSource();
             var monitor = rig.Coordinator.MonitorWaypointWeightAsync(movement, stop.Token);
             stop.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => monitor);
 
-            Assert.Equal(expectDump ? new[] { "Red", "White", "Red", "White", "Mana", "Hp", "Hp" }
+            Assert.Equal(expectDump ? new[] { "White", "Red", "White", "Red" }
                 : Array.Empty<string>(), dump.Presses);
-            Assert.Equal(expectDump ? 1767 : 1872, memory.Weight);
+            Assert.Equal(expectDump ? 1812 : 1872, memory.Weight);
         }
 
         [Theory]
@@ -640,7 +640,7 @@ namespace DriverScanTester.Tests
                             case "Hp": memory.HpPotions--; break;
                         }
                         memory.Weight = 100;
-                    });
+                    }, () => memory.Weight >= memory.MaxWeight * profile.MaxWeightRatio ? memory.Weight : 0);
                 typeof(BotWorkflowCoordinator).GetField("_weightDumpService", PrivateInstance)!.SetValue(coordinator, dump);
                 typeof(BotWorkflowCoordinator).GetField("_deathCts", PrivateInstance)!.SetValue(coordinator, death);
                 typeof(BotWorkflowCoordinator).GetField("_isRunning", PrivateInstance)!.SetValue(coordinator, true);
@@ -672,7 +672,7 @@ namespace DriverScanTester.Tests
                             rig.MemoryService.ReleaseAutoBuffInput();
                             break;
                         case 3:
-                            Assert.Contains("Red", dump.Presses);
+                            Assert.Equal("White", Assert.Single(dump.Presses));
                             Assert.Contains(rig.Log, line => line.Contains("Weight limit relieved"));
                             Assert.False(pathToken.IsCancellationRequested);
                             Assert.Equal(0, rig.TownTeleports);

@@ -28,10 +28,9 @@ namespace DriverScanTester.Tests
             Assert.Equal(expected, LootPriorityWeightDumpService.HasSurplus(counts));
         }
 
-        // ── Drink order: buff → mana → HP is verified by the press sequence below ──
 
         [Fact]
-        public async Task Dump_DrinksBuffsFirstThenManaThenHpAndRemembersConfirmedKeys()
+        public async Task Dump_DrinksBuffsFirstThenAlternatesEqualStacksAndRemembersConfirmedKeys()
         {
             var simulation = new SimulatedPotions
             {
@@ -51,13 +50,8 @@ namespace DriverScanTester.Tests
             Assert.Equal(4, simulation.ManaPotions);
             Assert.Equal(4, simulation.HpPotions);
 
-            int firstMana = service.Presses.IndexOf("Mana");
-            int firstHp = service.Presses.IndexOf("Hp");
-            Assert.True(firstMana > 0, "mana potions must be drunk after the buff potions");
-            Assert.True(firstHp > firstMana, "HP potions must be drunk last");
-            Assert.DoesNotContain(service.Presses.Take(firstMana), key => key != "Red" && key != "White");
-            Assert.DoesNotContain(service.Presses.Skip(firstMana).Take(firstHp - firstMana), key => key != "Mana");
-            Assert.DoesNotContain(service.Presses.Skip(firstHp), key => key != "Hp");
+            Assert.Equal(new[] { "White", "Red", "White", "Red" }, service.Presses.Take(4));
+            Assert.Equal(Enumerable.Range(0, 32).Select(i => i % 2 == 0 ? "Hp" : "Mana"), service.Presses.Skip(4));
             Assert.Contains(log, line => line.Contains("[WeightDump] Dump finished"));
             service.Presses.Clear();
             simulation.RedPotions = 2;
@@ -91,7 +85,26 @@ namespace DriverScanTester.Tests
             Assert.Equal(4, simulation.ManaPotions);
             Assert.Equal(white, simulation.WhitePotions);
             Assert.Equal(red, simulation.RedPotions);
-            Assert.Equal(new[] { "Mana", "Hp" }, service.Presses);
+            Assert.Equal(new[] { "Hp", "Mana" }, service.Presses);
+        }
+
+        [Theory]
+        [InlineData(12, 8, 1, 1, 3, "Hp,Hp,Mana")]
+        [InlineData(8, 12, 1, 1, 3, "Mana,Mana,Hp")]
+        [InlineData(8, 8, 1, 1, 2, "Hp,Mana")]
+        [InlineData(12, 8, 1, 1, 1, "Hp")]
+        [InlineData(12, 8, 3, 3, 1, "White")]
+        [InlineData(12, 8, 3, 3, 2, "White,Red")]
+        public async Task StopsAtFirstWeightBelowThreshold(int hp, int mana, int white, int red, int needed, string expected)
+        {
+            var simulation = new SimulatedPotions
+            {
+                HpPotions = hp, ManaPotions = mana, WhitePotions = white, RedPotions = red,
+                WeightThreshold = hp + mana + white + red - needed + 1
+            };
+            var service = new RecordingWeightDumpService(simulation, _ => { });
+            await service.TryDumpSurplusAsync(CancellationToken.None);
+            Assert.Equal(expected.Split(','), service.Presses);
         }
 
         [Fact]
@@ -102,10 +115,10 @@ namespace DriverScanTester.Tests
             var service = new RecordingWeightDumpService(simulation, log.Add) { SwapBuffKeys = true };
 
             Assert.Equal(WeightDumpResult.Consumed, await service.TryDumpSurplusAsync(CancellationToken.None));
-            Assert.Equal("Red", Assert.Single(service.Presses));
-            Assert.Equal(2, simulation.WhitePotions);
-            Assert.Equal(3, simulation.RedPotions);
-            Assert.Contains(log, line => line.Contains("Key 6 consumed the wrong potion"));
+            Assert.Equal("White", Assert.Single(service.Presses));
+            Assert.Equal(3, simulation.WhitePotions);
+            Assert.Equal(2, simulation.RedPotions);
+            Assert.Contains(log, line => line.Contains("Key 7 consumed the wrong potion"));
 
             service.Presses.Clear();
             Assert.Equal(WeightDumpResult.NoPotionConsumed, await service.TryDumpSurplusAsync(CancellationToken.None));
@@ -294,14 +307,14 @@ namespace DriverScanTester.Tests
 
                 cts.Cancel();
                 return Task.FromCanceled(token);
-            }, _ => simulation.RedPotions--);
+            }, _ => simulation.WhitePotions--);
 
             if (cancel)
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.TryDumpSurplusAsync(cts.Token));
             else
                 await Assert.ThrowsAsync<InvalidOperationException>(() => service.TryDumpSurplusAsync(cts.Token));
 
-            Assert.Equal("Red", Assert.Single(service.Presses));
+            Assert.Equal("White", Assert.Single(service.Presses));
             Assert.Equal(pressTime, memory.LastSpeedPotionInputAt);
             Assert.True(memory.TryReserveAutoBuffInput(out _));
             memory.ReleaseAutoBuffInput();
@@ -322,6 +335,12 @@ namespace DriverScanTester.Tests
             public short HpValue = 1000;
             public short ManaValue = 1000;
             public bool InCity;
+            public int WeightThreshold = 0;
+            public int WeightAtLimit()
+            {
+                int weight = HpPotions + ManaPotions + WhitePotions + RedPotions;
+                return weight >= WeightThreshold ? weight : 0;
+            }
             public int HpPotions = 4;
             public int ManaPotions = 4;
             public int WhitePotions = 1;
@@ -412,7 +431,7 @@ namespace DriverScanTester.Tests
             }
 
             private RecordingWeightDumpService(SimulatedPotions simulation, Action<string> log, TestClock clock)
-                : base(simulation.CreateMemory(log), log, clock.Delay)
+                : base(simulation.CreateMemory(log), log, simulation.WeightAtLimit, clock.Delay)
             {
                 _clock = () => clock.Now;
                 _consume = key =>
@@ -438,8 +457,9 @@ namespace DriverScanTester.Tests
             }
 
             internal RecordingWeightDumpService(GameMemoryService memory, Action<string> log, Func<DateTime> clock,
-                Func<int, CancellationToken, Task> delay, Action<string> consume)
-                : base(memory, log, delay)
+                Func<int, CancellationToken, Task> delay, Action<string> consume, Func<int>? weightAtLimit = null)
+                : base(memory, log, weightAtLimit ?? (() => memory.GetHpPotionCount() + memory.GetManaPotionCount() +
+                    memory.GetRedPotionCount() + memory.GetWhitePotionCount()), delay)
             {
                 _clock = clock;
                 _consume = consume;

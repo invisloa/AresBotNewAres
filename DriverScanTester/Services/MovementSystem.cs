@@ -417,6 +417,7 @@ namespace DriverScanTester.Services
         private List<Waypoint> _initialPath = new List<Waypoint>();
         private int _combatManaBacktrackWaypointsRemaining;
         private Waypoint? _lastReachedWaypoint;
+        private int _nextIndexAfterReturn = -1;
         // A return stays spent until the blocked point is actually reached,
         // even if resynchronizing skips the point in the meantime.
         private readonly HashSet<(float X, float Y)> _waypointReturnsAttempted = new();
@@ -1602,7 +1603,7 @@ namespace DriverScanTester.Services
         // map/teleport invalidates the navigation context, or ordinary route movement
         // proves real progress toward the waypoint (the previous blockage is resolved).
         // Recovery displacement alone never resets it.
-        private const int STUCK_MAX_ATTEMPTS_OUTSIDE = 3;
+        private const int STUCK_MAX_ATTEMPTS_OUTSIDE = 2;
         // In the city the unstuck must not hammer the same spot: after 2 failed attempts
         // the route is stopped and the coordinator waits 10 minutes, resets and restarts
         // from the Repot step (go repot → start again).
@@ -1872,6 +1873,8 @@ namespace DriverScanTester.Services
             _wKeyCameraController = wKeyCameraController;
             _wKeyCameraOwner = wKeyCameraController?.CreateOwner("MovementSystem", SendSyntheticForwardKeyEvent);
             _combatHandler = new CombatHandler(log);
+            _combatHandler.AttackEpisodeStarted += RecordExpAttack;
+            _combatHandler.AttackEpisodeEnded += FinishExpTrailCombat;
             _dotOpeningController = new DotOpeningController(log);
             _targetSafety = targetSafety ?? new CombatTargetSafety(
                 () => memoryService.GetSelectedTargetId(),
@@ -1950,15 +1953,7 @@ namespace DriverScanTester.Services
             }
         }
 
-        /// <summary>
-        /// The speed-potion keys the current class may press on one rebuff.
-        /// <see cref="WhitePotionOnly"/> is carried so the reserve log can name the keys.
-        /// </summary>
-        internal readonly record struct SpeedPotionPlan(
-            bool PressRed,
-            bool PressWhite,
-            bool BlockedByReserve,
-            bool WhitePotionOnly);
+        internal readonly record struct SpeedPotionPlan(bool PressRed, bool PressWhite, bool WhiteFirst = false);
 
         // ========================================================================
         //  MANA REGEN — AUTOMATIC SORCERER MANA RESTORATION (key 6, EXP hunting only)
@@ -2331,8 +2326,8 @@ namespace DriverScanTester.Services
             return true;
         }
 
-        protected virtual Task DelaySpeedPotionAsync(CancellationToken token) =>
-            Task.Delay(BotConstants.SpeedPotion.PostPotionDelayMs, token);
+        protected virtual Task DelaySpeedPotionAsync(int milliseconds, CancellationToken token) =>
+            Task.Delay(milliseconds, token);
 
         private async Task UseSpeedPotionsAsync(SpeedPotionPlan plan, CancellationToken token)
         {
@@ -2341,11 +2336,14 @@ namespace DriverScanTester.Services
 
             try
             {
-                if (plan.PressRed && !await UseSpeedPotionAsync(GameInput.RedPotionKey, GameInput.RedPotionScan, null, token))
+                if (plan.WhiteFirst && !await UseSpeedPotionAsync(GameInput.WhitePotionKey, GameInput.WhitePotionScan, token))
                     return;
 
-                int? mageRunSpeed = plan.WhitePotionOnly ? _memoryService.GetRunSpeed() : null;
-                await UseSpeedPotionAsync(GameInput.WhitePotionKey, GameInput.WhitePotionScan, mageRunSpeed, token);
+                if (plan.PressRed && !await UseSpeedPotionAsync(GameInput.RedPotionKey, GameInput.RedPotionScan, token))
+                    return;
+
+                if (plan.PressWhite && !plan.WhiteFirst)
+                    await UseSpeedPotionAsync(GameInput.WhitePotionKey, GameInput.WhitePotionScan, token);
             }
             finally
             {
@@ -2353,53 +2351,50 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task<bool> UseSpeedPotionAsync(byte key, byte scan, int? mageRunSpeed, CancellationToken token)
+        private async Task<bool> UseSpeedPotionAsync(byte key, byte scan, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (_memoryService.ReadSpeedPotionCounts() is not { } before ||
-                !_memoryService.CanUseSpeedPotion(key, before.Red, before.White) ||
-                !PressSpeedPotion(key, scan, mageRunSpeed))
+                !_memoryService.CanUseSpeedPotion(key, before.Red, before.White))
+                return false;
+
+            // Sample again after any red potion delay and immediately before key 7.
+            int? runSpeedBeforeUse = key == GameInput.WhitePotionKey ? _memoryService.GetRunSpeed() : null;
+            if (!PressSpeedPotion(key, scan, runSpeedBeforeUse))
                 return false;
 
             ReleaseTurnKey("speed potion wait", preserveWaypointHeading: true);
             string potion = key == GameInput.RedPotionKey ? "red" : "white";
             _log($"[Key] {GameInput.FormatVirtualKey(key)} ({potion} potion, red={before.Red}, white={before.White}).");
-            await DelaySpeedPotionAsync(token);
+            await DelaySpeedPotionAsync(runSpeedBeforeUse.HasValue
+                ? BotConstants.SpeedPotion.WhitePotionDelayMs
+                : BotConstants.SpeedPotion.PostPotionDelayMs, token);
+            int speedAfter = runSpeedBeforeUse.HasValue ? _memoryService.GetRunSpeed() : 0;
 
             var after = _memoryService.ReadSpeedPotionCounts();
             if (after is { } counts &&
                 !_memoryService.ObserveSpeedPotionConsumption(key, counts.Red < before.Red, counts.White < before.White))
-            {
-                if (mageRunSpeed.HasValue)
-                    _memoryService.DiscardMageWhitePotionObservation();
                 return false;
-            }
 
-            if (mageRunSpeed.HasValue && !_memoryService.TryObserveMageWhitePotionSpeed(_memoryService.GetRunSpeed(), AutoBuffNow))
-                _log("[SpeedPot] Waiting for a valid post-use run-speed reading before another white-potion press.");
+            if (runSpeedBeforeUse is int speedBefore)
+                _memoryService.RecordWhitePotionSpeed(speedBefore, speedAfter);
 
             return after.HasValue;
         }
 
         /// <summary>
-        /// Decides which speed-potion keys a class may press.
-        ///
-        /// A Mage plans only the white potion on key 7. Other classes plan red on 6 and white
-        /// on 7 when both stacks have surplus. Each press also checks its inventory counts.
+        /// White is independent of attack speed. Keep the existing red-potion reserve
+        /// rules and recheck both counts and key bindings before each press.
         /// </summary>
-        internal static SpeedPotionPlan PlanSpeedPotions(PlayerClass playerClass, int redPots, int whitePots)
+        internal static SpeedPotionPlan PlanSpeedPotions(PlayerClass playerClass, int redPots, int whitePots,
+            bool attackSpeedDue, bool runSpeedDue)
         {
-            bool whitePotionOnly = playerClass == PlayerClass.Mage;
-            int reserve = BotConstants.Repot.PotionSlotReserve;
-
-            bool blocked = whitePotionOnly
-                ? whitePots <= reserve
-                : redPots <= reserve || whitePots <= reserve;
-
-            if (blocked)
-                return new SpeedPotionPlan(false, false, true, whitePotionOnly);
-
-            return new SpeedPotionPlan(!whitePotionOnly, true, false, whitePotionOnly);
+            const int reserve = BotConstants.Repot.PotionSlotReserve;
+            bool whiteAvailable = whitePots > reserve;
+            bool red = attackSpeedDue && playerClass != PlayerClass.Mage && redPots > reserve && whiteAvailable;
+            bool white = runSpeedDue && whiteAvailable;
+            // Drinking the second-to-last red first would lock out an unconfirmed key 7.
+            return new SpeedPotionPlan(red, white, WhiteFirst: red && white && redPots == reserve + 1);
         }
 
         /// <summary>
@@ -4425,6 +4420,7 @@ namespace DriverScanTester.Services
         {
             if (token.IsCancellationRequested)
             {
+                ClearExpTrail();
                 CancelDotOpening("operation cancelled");
                 // A cancelled tick must never leave the CombatGate return holding W, the turn
                 // keys or the loot handoff; release exactly its own ownership before cancelling.
@@ -4536,6 +4532,7 @@ namespace DriverScanTester.Services
             // still handled by EvaluateRepotTick below (15s wait + goal reached).
             if (!InternalRepotEnabled && _repotHelper.IsReportAndGoBackActive)
             {
+                ClearExpTrail();
                 CancelDotOpening("ReportAndGoBack teleport");
                 CancelMobGrouping("ReportAndGoBack/teleport transition");
                 if (_isMovingForward || _isSkillThreeHeld || _isUnstuckRoutineActive ||
@@ -4577,6 +4574,9 @@ namespace DriverScanTester.Services
             if (!_repotHelper.IsReportAndGoBackActive)
             {
                 bool inCity = _memoryService.GetIsInCity();
+                _expTrailInCity = inCity;
+                if (inCity)
+                    ClearExpTrail();
                 ZoneRestriction currentRestriction = _waypoints.Count > 0
                     ? _waypoints.Peek().ZoneRestriction
                     : ZoneRestriction.OutsideOnly;
@@ -4628,6 +4628,7 @@ namespace DriverScanTester.Services
             var repotAction = _repotHelper.EvaluateRepotTick(InternalRepotEnabled);
             if (repotAction != RepotAction.None)
             {
+                ClearExpTrail();
                 CancelDotOpening("repot transition");
                 CancelMobGrouping("Repot transition");
                 _log($"[Repot] {repotAction}");
@@ -4825,47 +4826,30 @@ namespace DriverScanTester.Services
                 ResetStuckAndUnstuckState($"map-change {oldMapId}->{currentMapId}");
             }
 
-            // ── Attack speed / potion check (keys 6+7 = red/white speed pots) ──
-            // Runs in EVERY mode, including OnlyMove/city: the white pot gives run
-            // speed, which is exactly what city walking needs. Previously this was
-            // suppressed under OnlyMove, so the bot never rebuffed speed pots while
-            // walking the city (repot/shop paths) even with the buff missing.
-            //
-            // Trigger by class: every other class reads ATTACK speed (unchanged), but the
-            // Sorcerer/Mage white potion raises RUN speed instead, so that class reads run
-            // speed and compares before and after each use. Both checks run at the
-            // speed-potion interval.
+            // Check both effects independently in every mode, including city/repot routes.
             bool dotSweepActive = _dotOpeningController.IsOpeningActive;
-            PlayerClass playerClass = AllowSpeedPotionBuff && !dotSweepActive
-                ? ResolvePlayerClassForPotions()
-                : PlayerClass.Unknown;
-            bool mageBuffUsesKeySix = AutoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.RedPotionKey) == true;
-            bool speedPotionDue = AllowSpeedPotionBuff && !dotSweepActive &&
-                (!mageBuffUsesKeySix || playerClass != PlayerClass.Unknown) &&
-                (playerClass == PlayerClass.Mage
-                    ? _combatHandler.CheckRunSpeed(_memoryService, AutoBuffNow)
-                    : _combatHandler.CheckAttackSpeed(_memoryService));
-
-            if (speedPotionDue)
+            if (AllowSpeedPotionBuff && !dotSweepActive)
             {
-                // Preserve the inventory slot of each speed potion used by this class.
-                int redPots = _memoryService.GetRedPotionCount();
-                int whitePots = _memoryService.GetWhitePotionCount();
-                SpeedPotionPlan plan = PlanSpeedPotions(playerClass, redPots, whitePots);
+                PlayerClass playerClass = ResolvePlayerClassForPotions();
+                bool whiteDue = _combatHandler.CheckRunSpeed(_memoryService, AutoBuffNow);
+                bool redDue = playerClass != PlayerClass.Mage &&
+                    (playerClass != PlayerClass.Unknown ||
+                     AutoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.RedPotionKey) != true) &&
+                    _combatHandler.CheckAttackSpeed(_memoryService);
 
-                if (plan.BlockedByReserve)
+                if ((whiteDue || redDue) && _memoryService.ReadSpeedPotionCounts() is { } stock)
                 {
-                    if (!_speedPotReserveLogged)
+                    SpeedPotionPlan plan = PlanSpeedPotions(playerClass, stock.Red, stock.White, redDue, whiteDue);
+                    if (plan.PressRed || plan.PressWhite)
                     {
-                        string keys = plan.WhitePotionOnly ? "key 7" : "keys 6+7";
-                        _log($"[Tick {_tickCount}] Speed pot buff missing but potions at slot reserve (red={redPots}, white={whitePots}) — keeping last potions, skipping {keys}.");
+                        _speedPotReserveLogged = false;
+                        await UseSpeedPotionsAsync(plan, token);
+                    }
+                    else if (!_speedPotReserveLogged)
+                    {
+                        _log($"[Tick {_tickCount}] Speed potions at slot reserve (red={stock.Red}, white={stock.White}). Waiting for restock.");
                         _speedPotReserveLogged = true;
                     }
-                }
-                else
-                {
-                    _speedPotReserveLogged = false;
-                    await UseSpeedPotionsAsync(plan, token);
                 }
             }
 
@@ -4920,6 +4904,9 @@ namespace DriverScanTester.Services
                 StopForUnresponsiveGame(reason);
                 return;
             }
+
+            if (_pendingExpReturn != null && await DispatchPendingExpReturnAsync(token))
+                return;
 
             if (dotSweepActive)
             {
@@ -6119,6 +6106,7 @@ namespace DriverScanTester.Services
                 wpIndex++;
 
                 bool isGhost = IsGhostWaypoint(target);
+                bool reachedExpBase = false;
                 string ghostTag = isGhost ? " [GHOST]" : "";
 
                 // Standalone method steps run in path order regardless of where the
@@ -6141,6 +6129,10 @@ namespace DriverScanTester.Services
                     if (!cotApproachPoint && _initialPath.Contains(target))
                     {
                         _lastReachedWaypoint = target;
+                        _nextIndexAfterReturn = -1;
+                        reachedExpBase = ExpHuntLoopMode && !isGhost && _combatManaBacktrackWaypointsRemaining == 0;
+                        if (reachedExpBase)
+                            ClearExpTrail();
                         _waypointReturnsAttempted.Remove((target.X, target.Y));
                     }
                 }
@@ -6228,8 +6220,17 @@ namespace DriverScanTester.Services
                         return true;
                 }
 
+                // Remember the actual successor before combat can replace the queue.
+                // At a loop endpoint the queue already reflects the new direction.
+                if (!cotApproachPoint && !isGhost && _combatManaBacktrackWaypointsRemaining == 0 &&
+                    _lastReachedWaypoint.HasValue && (target.IsOperationStep || target.Equals(_lastReachedWaypoint.Value)))
+                    _nextIndexAfterReturn = GetCurrentWaypointIndex(LoopPath && !IsClosedLoop() && !_loopForward);
+
                 if (_resampleRoutePositionAfterOperation)
                     break;
+
+                if (reachedExpBase && string.IsNullOrWhiteSpace(target.OnArrivalOperation))
+                    BeginExpTrail(target, currX, currY);
             }
 
             // The next waypoint is now authoritative for the path-level policy. Release
@@ -8356,6 +8357,7 @@ namespace DriverScanTester.Services
             {
                 CancelDotOpening("map transition confirmed");
                 _mapTransitionConfirmed = true;
+                ClearExpTrail();
                 ConfirmedTransitionMap = snapshot.Map;
                 _log($"[ExpMapGuard] expected={ExpectedMap} observed={snapshot.Map} route='{RouteLabel}' confirmation=confirmed.");
                 _log($"[ExpMapGuard] Route invalidation reason: player left expected map {ExpectedMap} for map {snapshot.Map} (route '{RouteLabel}').");
@@ -8415,6 +8417,7 @@ namespace DriverScanTester.Services
             EndCombatRecoveryMovement($"unstuck reset: {reason}");
             ReleaseRecoveryOwnership($"unstuck reset: {reason}");
             _lastReachedWaypoint = null;
+            _nextIndexAfterReturn = -1;
             _waypointReturnsAttempted.Clear();
             _isUnstuckRoutineActive = false;
             _consecutiveStuckAttempts = 0;
@@ -8485,31 +8488,38 @@ namespace DriverScanTester.Services
             ResetActionStuckTracking();
         }
 
-        private void FinishSpecialRecovery(Waypoint target, bool succeeded, bool retracedWaypointLeg = false)
+        private void FinishSpecialRecovery(Waypoint target, bool succeeded, bool retracedWaypointLeg = false,
+            bool restoreCamera = true)
         {
-            _waypointMobRecovery?.Stop();
-            _waypointMobRecovery = null;
-            StopMoving();
-            ReleaseCombatKeys();
-            ClearCombatRetargetSearch();
-            _combatHandler.ResetState();
-            ResetActionStuckTracking();
-            _lastMoveProgressPos = null;
-            _lastMoveProgressTime = DateTime.MinValue;
-            TryApplyMovementCameraDistance(target.CameraDistanceLock);
-            if (succeeded)
+            try
             {
-                ResetBearingState();
-                // Let normal arrival processing consume the retraced waypoint next tick.
-                _routeResyncPendingAfterCombat = !retracedWaypointLeg;
-                if (!_routeResyncPendingAfterCombat)
-                    _lastNavigationProgressTime = DateTime.UtcNow;
+                _waypointMobRecovery?.Stop();
+                _waypointMobRecovery = null;
+                try { StopMoving(); }
+                finally { ReleaseCombatKeys(); }
+                ClearCombatRetargetSearch();
+                _combatHandler.ResetState();
+                ResetActionStuckTracking();
+                _lastMoveProgressPos = null;
+                _lastMoveProgressTime = DateTime.MinValue;
+                if (restoreCamera)
+                    TryApplyMovementCameraDistance(target.CameraDistanceLock);
+                if (succeeded)
+                {
+                    ResetBearingState();
+                    // Let normal arrival processing consume the retraced waypoint next tick.
+                    _routeResyncPendingAfterCombat = !retracedWaypointLeg;
+                    if (!_routeResyncPendingAfterCombat)
+                        _lastNavigationProgressTime = DateTime.UtcNow;
+                }
             }
-
-            _activeSpecialRecoveryTarget = null;
-            _isWaypointSpecialRecoveryActive = false;
-            _isUnstuckRoutineActive = false;
-            ReleaseRecoveryOwnership($"special recovery finished ({target.X:F0},{target.Y:F0})");
+            finally
+            {
+                _activeSpecialRecoveryTarget = null;
+                _isWaypointSpecialRecoveryActive = false;
+                _isUnstuckRoutineActive = false;
+                ReleaseRecoveryOwnership($"special recovery finished ({target.X:F0},{target.Y:F0})");
+            }
         }
 
         private void EnsureNavigationProgressWaypoint(Waypoint target, float currX, float currY)
@@ -8656,6 +8666,8 @@ namespace DriverScanTester.Services
 
                     string reason = $"no genuine waypoint progress for {noProgressSeconds:F1}s (limit {NAVIGATION_NO_PROGRESS_TIMEOUT_SECONDS:F0}s)";
                     CaptureStuckScreenshot();
+                    if (TryQueueExpReturn(target, reason, token))
+                        return true;
                     return EscalateNavigationFailure(reason, token);
                 }
             }
@@ -8675,6 +8687,7 @@ namespace DriverScanTester.Services
                 ? 0
                 : (DateTime.UtcNow - _lastNavigationProgressTime).TotalSeconds;
             _log($"[NavigationFailure] Escalating to city workflow: reason={reason}; waypoint={_navigationProgressWaypointId}; failures={_consecutiveStuckAttempts}/{maxAttempts}; bestDistance={_bestWaypointDistance:F2}; noProgress={noProgressSeconds:F1}s.");
+            ClearExpTrail();
 
             if (!InternalRepotEnabled)
             {
@@ -8756,7 +8769,7 @@ namespace DriverScanTester.Services
             {
                 var fallbackPosition = await TryRetraceWaypointLegAsync((currX, currY), target, token);
                 if (fallbackPosition is { } position)
-                    StartReverseDiagonalRecovery(position.X, position.Y, target, token, tryCorner: true);
+                    StartReverseDiagonalRecovery(position.X, position.Y, _waypoints.TryPeek(out var next) ? next : target, token, tryCorner: true);
                 return;
             }
 
@@ -8775,6 +8788,7 @@ namespace DriverScanTester.Services
 
             if (target.StuckRecoveryType == WaypointStuckRecoveryType.Repot)
             {
+                ClearExpTrail();
                 PrepareSpecialRecovery(target);
                 if (InternalRepotEnabled)
                 {
@@ -8854,6 +8868,23 @@ namespace DriverScanTester.Services
             StartReverseDiagonalRecovery(currX, currY, target, token);
         }
 
+        private Waypoint RestoreRouteAfterReturn(Waypoint target)
+        {
+            _routeResyncPendingAfterCombat = false;
+            _postCombatResumeWaypoint = null;
+            if (_nextIndexAfterReturn < 0 || _nextIndexAfterReturn >= _initialPath.Count ||
+                _combatManaBacktrackWaypointsRemaining > 0 || _cotApproachPointsRemaining > 0)
+                return target;
+
+            if (RebuildWaypointQueueFromIndex(_nextIndexAfterReturn, target) == RouteResyncResult.Applied)
+            {
+                target = _waypoints.Peek();
+                _activeSpecialRecoveryTarget = target;
+                _log($"[WaypointRecovery] Restored route order at waypoint #{_nextIndexAfterReturn + 1}.");
+            }
+            return target;
+        }
+
         // A position means the existing unstuck routine can start there. A null result
         // means the retrace succeeded or movement needs to stay stopped.
         private async Task<(float X, float Y)?> TryRetraceWaypointLegAsync(
@@ -8894,8 +8925,16 @@ namespace DriverScanTester.Services
                 if (await WalkWaypointRecoveryLegAsync(previous, exactThreshold, map, token))
                 {
                     StopMoving();
-                    _log($"[WaypointRecovery] Retrying blocked waypoint ({target.X:F1},{target.Y:F1}).");
-                    succeeded = await WalkWaypointRecoveryLegAsync(target, GetEffectiveWaypointReachThreshold(target), map, token);
+                    target = RestoreRouteAfterReturn(target);
+                    if (blockedPoint != (target.X, target.Y))
+                    {
+                        _waypointReturnsAttempted.Remove(blockedPoint);
+                        blockedPoint = (target.X, target.Y);
+                        _waypointReturnsAttempted.Add(blockedPoint);
+                    }
+                    _log($"[WaypointRecovery] Continuing to next waypoint ({target.X:F1},{target.Y:F1}).");
+                    succeeded = target.IsOperationStep ||
+                        await WalkWaypointRecoveryLegAsync(target, GetEffectiveWaypointReachThreshold(target), map, token);
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -8935,20 +8974,24 @@ namespace DriverScanTester.Services
             return (state.X, state.Y);
         }
 
+        private bool TryApplyRecoveryAngle(int angleBits) =>
+            _wKeyCameraController?.TrySetCameraAngleBits(angleBits) ??
+            _memoryService.TrySetCameraAngleBits(angleBits);
+
         private async Task<bool> WalkWaypointRecoveryLegAsync(
             Waypoint waypoint, float threshold, int map, CancellationToken token)
         {
             var timer = Stopwatch.StartNew();
             float bestDistance = float.MaxValue;
             long lastProgressMs = 0;
-            int? appliedAngleBits = null;
+            var steering = new RecoverySteering();
             while (timer.ElapsedMilliseconds < BotConstants.WaypointRecovery.ReturnToLastReachedTimeoutMs)
             {
                 token.ThrowIfCancellationRequested();
                 if (Volatile.Read(ref _stopRequested) != 0 || !_isWaypointSpecialRecoveryActive ||
                     MobGroupingPausePredicate?.Invoke() == true ||
                     (_lootNavigationBarrierHoldsInput && !IsCombatRecoveryMovementStillValid()) ||
-                    (appliedAngleBits.HasValue && !_isMovingForward))
+                    (steering.Started && !_isMovingForward))
                     return false;
 
                 PlayerStateSnapshot state = _memoryService.GetPlayerStateSnapshot();
@@ -8971,15 +9014,9 @@ namespace DriverScanTester.Services
                     }
 
                     float bearing = GeometryUtils.GetBearingToTargetDeg(current.X, current.Y, waypoint.X, waypoint.Y);
-                    int angleBits = BitConverter.SingleToInt32Bits(GeometryUtils.ConvertBearingToRadians(bearing));
-                    if (appliedAngleBits != angleBits)
-                    {
-                        bool angleApplied = _wKeyCameraController?.TrySetCameraAngleBits(angleBits) ??
-                            _memoryService.TrySetCameraAngleBits(angleBits);
-                        if (!angleApplied || (!appliedAngleBits.HasValue && !TryStartMoving()))
-                            return false;
-                        appliedAngleBits = angleBits;
-                    }
+                    if (!TrySteerRecovery(steering, bearing, new(current.X, current.Y),
+                        new(waypoint.X, waypoint.Y), new(waypoint.X, waypoint.Y)))
+                        return false;
                 }
 
                 if (timer.ElapsedMilliseconds - lastProgressMs >= BotConstants.Movement.NoProgressTimeoutMs)
@@ -9084,6 +9121,10 @@ namespace DriverScanTester.Services
                 _reverseDiagonalRecovery.Stop();
                 _isUnstuckRoutineActive = false;
 
+                string reason = $"navigation failure limit reached ({_consecutiveStuckAttempts}/{maxAttempts}) for the same waypoint";
+                if (!inCity && TryQueueExpReturn(target, reason, token))
+                    return;
+
                 if (!InternalRepotEnabled)
                 {
                     // Workflow mode: the coordinator owns repot. Stop the route right here —
@@ -9091,9 +9132,7 @@ namespace DriverScanTester.Services
                     // 10 minutes, resets the failure bookkeeping and restarts the flow from
                     // the Repot step (go repot → start again).
                     _log($"[Unstuck] CITY STUCK LIMIT REACHED ({_consecutiveStuckAttempts}/{maxAttempts}) — stopping the route; the coordinator waits 10 min, resets and restarts from the Repot step.");
-                    EscalateNavigationFailure(
-                        $"navigation failure limit reached ({_consecutiveStuckAttempts}/{maxAttempts}) for the same waypoint",
-                        token);
+                    EscalateNavigationFailure(reason, token);
                     return;
                 }
 
@@ -9122,6 +9161,7 @@ namespace DriverScanTester.Services
                 {
                     _log($"[Unstuck] OUTSIDE STUCK LIMIT REACHED ({maxAttempts}).");
                     _log($"[Unstuck] Triggering ReportAndGoBack.");
+                    ClearExpTrail();
                     StopMoving();
                     ReleaseCombatKeys();
                     if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
@@ -9252,6 +9292,8 @@ namespace DriverScanTester.Services
                         (_combatRecoveryMovementAuthorized && !IsCombatRecoveryMovementStillValid()))
                         return;
                     (currX, currY) = position;
+                    if (_waypoints.TryPeek(out var restoredTarget))
+                        target = restoredTarget;
                 }
 
                 // A repeated combat stall in the same spot can use the corner escape.
@@ -9573,6 +9615,7 @@ namespace DriverScanTester.Services
 
             _log($"[CombatRecovery] No mana drop on {CombatManaStallRecovery.RequiredTargets} distinct targets after " +
                  "the OnlyMove backtrack. Requesting Repot.");
+            ClearExpTrail();
             _waypointRepotRequested = true;
             CaptureStuckScreenshot();
             CancelDotOpening("combat mana stall requested Repot");
@@ -9975,7 +10018,9 @@ namespace DriverScanTester.Services
         /// navigation; it is bypassed only for an authorized combat-owned recovery of the
         /// exact Deferred loot obligation (see <see cref="TryBeginCombatRecoveryMovement"/>).
         /// </summary>
-        private bool TryStartMoving()
+        private bool TryStartMoving() => TryStartMovingCore(requireExclusive: false);
+
+        private bool TryStartMovingCore(bool requireExclusive)
         {
             lock (_inputLock)
             {
@@ -10005,7 +10050,8 @@ namespace DriverScanTester.Services
                 {
                     if (!_wKeyCameraController.TryAcquireW(
                         _wKeyCameraOwner,
-                        authorizedDuringLootBarrier: combatRecoveryBarrierAuthorization))
+                        authorizedDuringLootBarrier: combatRecoveryBarrierAuthorization,
+                        requireExclusive: requireExclusive))
                     {
                         _log("[WCamera] StartMoving suppressed — movement vertical lock was not verified or the camera is owned by another operation.");
                         return false;
@@ -10150,6 +10196,7 @@ namespace DriverScanTester.Services
         public void Stop()
         {
             Interlocked.Exchange(ref _stopRequested, 1);
+            ClearExpTrail();
             ResetPostKillRetargetState();
             ClearCombatGateTargetSuppression();
             ReleaseStoppedInputs();
@@ -11340,15 +11387,15 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Finds the nearest positional waypoint through <paramref name="lastIndex"/>.
+        /// Finds the nearest positional waypoint in the inclusive index range.
         /// Breaks distance ties by how close the waypoint is to the current route index.
         /// </summary>
         private int FindNearestWaypointIndex(
-            float currX, float currY, int lastIndex, int currentTargetIndex, bool avoidCotWall)
+            float currX, float currY, int firstIndex, int lastIndex, int currentTargetIndex, bool avoidCotWall)
         {
             int bestIdx = -1;
             float bestDist = float.MaxValue;
-            for (int i = 0; i <= lastIndex; i++)
+            for (int i = firstIndex; i <= lastIndex; i++)
             {
                 Waypoint waypoint = _initialPath[i];
                 var (x, y) = PositionForWaypoint(waypoint, currX, currY);
@@ -11393,7 +11440,7 @@ namespace DriverScanTester.Services
             {
                 var currentTarget = _waypoints.Peek();
                 var newTarget = _initialPath[startIndex];
-                bool sameTarget = LoopPath
+                bool sameTarget = LoopPath || _isWaypointSpecialRecoveryActive
                     ? startIndex == GetCurrentWaypointIndex(goBackward)
                     : currentTarget.UsesPrecisePosition == newTarget.UsesPrecisePosition &&
                       GeometryUtils.Distance(currentTarget.X, currentTarget.Y, newTarget.X, newTarget.Y) < 0.5f;
@@ -11447,6 +11494,7 @@ namespace DriverScanTester.Services
                 _log($"[RouteResync] Queue rebuilt: oldCount={oldCount} newCount={_waypoints.Count} startIndex={startIndex}");
             }
 
+            RetargetExpTrail();
             // Reset movement state since the target changed
             ResetBearingState();
             ResetActionStuckTracking();
@@ -11521,8 +11569,14 @@ namespace DriverScanTester.Services
 
             if (ExpHuntLoopMode && LoopPath && !isInitialResync && !_expContextRouteResyncPending)
             {
+                if (currentTargetIdx < 0)
+                    return RouteResyncResult.TerminalSkip;
+
+                const int maxWaypointOffset = 50;
+                int firstIndex = Math.Max(0, currentTargetIdx - maxWaypointOffset);
+                int lastIndex = Math.Min(_initialPath.Count - 1, currentTargetIdx + maxWaypointOffset);
                 int nearestIndex = FindNearestWaypointIndex(
-                    currX, currY, _initialPath.Count - 1, currentTargetIdx, cotRoute);
+                    currX, currY, firstIndex, lastIndex, currentTargetIdx, cotRoute);
                 if (nearestIndex < 0)
                     return RouteResyncResult.TerminalSkip;
 
@@ -11635,7 +11689,7 @@ namespace DriverScanTester.Services
                 // Fallback when no eligible segment is close enough.
                 // RebuildWaypointQueueFromIndex applies the current leg direction.
                 nextWpIndex = FindNearestWaypointIndex(
-                    currX, currY, lastCandidateIndex, LoopPath ? currentTargetIdx : -1, cotRoute);
+                    currX, currY, 0, lastCandidateIndex, LoopPath ? currentTargetIdx : -1, cotRoute);
                 reason = $"fallback-nearest-wp d={bestDist:F2} dir={(openLoopBackward ? "backward" : "forward")}";
             }
             else if (openLoopBackward)

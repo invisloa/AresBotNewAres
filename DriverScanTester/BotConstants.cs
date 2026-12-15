@@ -212,14 +212,15 @@ namespace DriverScanTester
         // ════════════════════════════════════════════════════════════════
         public static class SpeedPotion
         {
-            /// <summary>Attack speed value at which bot drinks speed potions (key 6 + key 7).</summary>
+            /// <summary>Attack speed at which the red potion (key 6) is due.</summary>
             public const short AttackSpeedThreshold = 16384; //16341 +2 speed //16384 +3 speed (archer bos+giko)
 
-            /// <summary>Interval in seconds between attack-speed checks.</summary>
+            /// <summary>Interval in seconds between attack-speed and run-speed checks.</summary>
             public const double CheckIntervalSeconds = 5.0;
 
-            /// <summary>Delay in ms after pressing potion key 6 before pressing key 7.</summary>
+            /// <summary>Delay before checking red potion consumption.</summary>
             public const int PostPotionDelayMs = 500;
+            public const int WhitePotionDelayMs = 1000;
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -242,6 +243,8 @@ namespace DriverScanTester
             public static readonly TimeSpan SpeedPotionSettle = TimeSpan.FromMilliseconds(2000);
             public static readonly TimeSpan LogoutConfirmation = TimeSpan.FromSeconds(5);
 
+            public const int CityExitMinDelayMs = 500;
+            public const int CityExitMaxDelayMs = 2500;
             public const int StopMovementSettleMs = 200;
             public const int TapCount = 3;
             public const int TapIntervalMs = 100;
@@ -1588,8 +1591,8 @@ namespace DriverScanTester
             /// </summary>
             public const int LootPostKillDelayMs = 200;
 
-            /// <summary>Mouseover settle time (ms) for pink SOD/SOP probes (unchanged behavior).</summary>
-            public const int SodSopMouseOverSettleMs = 5;
+            /// <summary>Mouseover settle time (ms) for pink SOD/SOP probes.</summary>
+            public const int SodSopMouseOverSettleMs = 30;
 
             /// <summary>
             /// Minimum mouseover settle time (ms) for normal aquamarine loot probes. The game
@@ -1597,7 +1600,7 @@ namespace DriverScanTester
             /// the previous 1 ms wait regularly read the state before the update landed.
             /// Kept short enough that a bounded spatial-coverage sweep stays fast.
             /// </summary>
-            public const int NormalLootMouseOverSettleMs = 12;
+            public const int NormalLootMouseOverSettleMs = 24;
 
             /// <summary>
             /// Mouseover settle time (ms) used while the loot scan re-discovers a stale item
@@ -1611,7 +1614,10 @@ namespace DriverScanTester
             public const int NormalLootMouseOverExtraPolls = 2;
 
             /// <summary>Delay (ms) between the extra normal-loot mouseover re-reads.</summary>
-            public const int NormalLootMouseOverExtraPollMs = 6;
+            public const int NormalLootMouseOverExtraPollMs = 12;
+
+            /// <summary>Delay (ms) between extra reads during item discovery and trial pickups.</summary>
+            public const int ItemCalibrationMouseOverExtraPollMs = 6;
 
             /// <summary>Poll interval (ms) between player-weight reads after a
             /// weight-relief potion was drunk for a SOD/SOP scroll.</summary>
@@ -1956,7 +1962,7 @@ namespace DriverScanTester
             // When the bag hits the weight limit in LOOT PRIORITY mode the bot first
             // drinks surplus potions to free weight instead of teleporting to the city
             // immediately. Each stack has its own reserve. The dump drinks in this order:
-            //   white/red buff potions → mana potions → HP potions.
+            //   white/red buff potions, then HP and mana favoring the larger stack.
             // These are the counts that are KEPT (never drunk below).
 
             /// <summary>HP potions kept when dumping surplus potions to relieve weight.</summary>

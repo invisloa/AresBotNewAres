@@ -5346,8 +5346,13 @@ namespace DriverScanTester.ViewModels
                             return;
                         }
 
-                        BotConstants.GameMagicValues.LootMouseOverValue = dump.Cl;
-                        MouseOverCalibrationSession.Current.MarkItemValueDiscovered((_attachedPid, baseAddr));
+                        int lockedValue = MouseOverCalibrationSession.Current.ResolveItemValue(
+                            memoryService.CalibrationLaunch, dump.Cl, AppendLog);
+                        if (lockedValue != dump.Cl)
+                        {
+                            AppendLog($"Mouseover Item: keeping verified value {lockedValue} until the game exits.");
+                            return;
+                        }
                         AppendLog($"=== Mouseover Item: LootMouseOverValue={dump.Cl} (0x{(uint)dump.Cl:X8}) [obiekt: 0x{dump.Pointer48:X12}] ===");
                         SaveMouseOverDump("ITEM", dump);
                         SaveMouseCalibration("ITEM");

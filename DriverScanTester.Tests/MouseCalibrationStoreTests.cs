@@ -63,7 +63,12 @@ namespace DriverScanTester.Tests
 
                 for (int attempt = 0; attempt < BotConstants.Loot.ItemCalibrationAfterFailedPickups; attempt++)
                     Report(replacement, LootSystem.LootProbeResult.PickupUnconfirmed);
-                Assert.Contains(log, line => line.Contains("Retrying discovery") && line.Contains("266580520"));
+                MouseOverCalibrationSession.Current.MarkNpcValueDiscovered(memory.GameSessionIdentity);
+                using var restarted = new LootSystem(memory, log.Add);
+                MainViewModelTestHarness.InvokePrivate(restarted, "BeginItemCalibrationIfNeeded", 2L);
+                Assert.DoesNotContain(log, line => line.Contains("Retrying discovery") ||
+                    line.Contains("Starting slow item MouseOver discovery"));
+                Assert.Equal(replacement, BotConstants.GameMagicValues.LootMouseOverValue);
                 Assert.DoesNotContain(log, line => line.Contains("Rejected 266580520"));
             }
             finally
@@ -94,6 +99,60 @@ namespace DriverScanTester.Tests
             {
                 bytesWritten = 0;
                 return false;
+            }
+        }
+
+        [Fact]
+        public void FirstPickupWithExistingValueLocksItWithoutATrial()
+        {
+            int previous = BotConstants.GameMagicValues.LootMouseOverValue;
+            var log = new List<string>();
+            var memory = new GameMemoryService(8, null!, null!, 0x400000, 8, log.Add);
+            using var loot = new LootSystem(memory, log.Add);
+            try
+            {
+                BotConstants.GameMagicValues.LootMouseOverValue = 321;
+                MainViewModelTestHarness.InvokePrivate(loot, "BeginItemCalibrationIfNeeded", 1L);
+                MainViewModelTestHarness.InvokePrivate(loot, "UpdateItemMouseOverAfterPickup",
+                    321, LootSystem.LootProbeResult.Collected, new LootSystem.LootCollectionDiagnostics());
+                log.Clear();
+                for (int request = 2; request <= 6; request++)
+                {
+                    MainViewModelTestHarness.InvokePrivate(loot, "BeginItemCalibrationIfNeeded", (long)request);
+                    MainViewModelTestHarness.InvokePrivate(loot, "NoteItemScanResult", LootSystem.LootScanPassResult.NoItem);
+                }
+                Assert.DoesNotContain(log, line => line.Contains("Starting slow item MouseOver discovery"));
+                Assert.Equal(321, MouseOverCalibrationSession.Current.ResolveItemValue(
+                    memory.CalibrationLaunch, 999, log.Add));
+            }
+            finally
+            {
+                BotConstants.GameMagicValues.LootMouseOverValue = previous;
+                File.Delete(MouseCalibrationStore.FilePath);
+            }
+        }
+
+        [Fact]
+        public void ConfirmedItemSurvivesBotRestartButNotGameRestartWithReusedPid()
+        {
+            var launch = (7u, 0x400000UL, 12345L);
+            int previous = BotConstants.GameMagicValues.LootMouseOverValue;
+            try
+            {
+                var session = new MouseOverCalibrationSession();
+                Assert.Equal(111, session.ResolveItemValue(launch, 111, _ => { }));
+                Assert.Equal(111, session.ResolveItemValue(launch, 222, _ => { }));
+                Assert.True(MouseCalibrationStore.Save(999, 111));
+                var restarted = new MouseOverCalibrationSession();
+                Assert.Equal(111, restarted.ResolveItemValue(launch, 0, _ => { }));
+                var newGame = (7u, 0x400000UL, 12346L);
+                Assert.Equal(0, restarted.ResolveItemValue(newGame, 0, _ => { }));
+                Assert.Equal(222, restarted.ResolveItemValue(newGame, 222, _ => { }));
+            }
+            finally
+            {
+                BotConstants.GameMagicValues.LootMouseOverValue = previous;
+                File.Delete(MouseCalibrationStore.FilePath);
             }
         }
 

@@ -53,6 +53,9 @@ namespace DriverScanTester.Services
         /// MouseOver calibration markers). Never persisted.
         /// </summary>
         internal (uint ProcessId, ulong ModuleBase) GameSessionIdentity => (_pid, _moduleBase);
+        private readonly Lazy<long> _gameStartTicks;
+        internal (uint ProcessId, ulong ModuleBase, long StartTicks) CalibrationLaunch =>
+            (_pid, _moduleBase, _gameStartTicks.Value);
 
         internal bool TryGetPlayerAddress(out ulong address) =>
             TryReadPointer(_moduleBase + PlayerPtrOffset, out address);
@@ -69,42 +72,29 @@ namespace DriverScanTester.Services
         private long _lastSpeedPotionInputTicks;
         internal DateTime LastSpeedPotionInputAt => new(Interlocked.Read(ref _lastSpeedPotionInputTicks), DateTimeKind.Utc);
 
-        // Keep the before/after comparison across routes on the same game attachment.
-        private int _mageWhitePotionSpeedBeforeUse;
-        private int _mageWhitePotionActiveSpeed;
+        // A bot start creates a fresh service. Routes (including repot) share its calibration.
+        // Zero means the first successful post-use measurement is still needed.
+        private int _whitePotionTargetSpeed;
 
-        internal bool ShouldUseMageWhitePotion(int runSpeed)
+        internal bool ShouldUseWhitePotion(int runSpeed)
         {
             lock (_buffInputGate)
-                return runSpeed > 0 && _mageWhitePotionSpeedBeforeUse == 0 &&
-                       runSpeed != _mageWhitePotionActiveSpeed;
+                return runSpeed > 0 && runSpeed != _whitePotionTargetSpeed;
         }
 
-        internal bool TryObserveMageWhitePotionSpeed(int runSpeed, DateTime utcNow)
+        // Only the sender samples the effect. A subsequent route poll is never a calibration.
+        internal void RecordWhitePotionSpeed(int before, int runSpeed)
         {
-            int before;
+            int target;
             lock (_buffInputGate)
             {
-                before = _mageWhitePotionSpeedBeforeUse;
-                if (before == 0 || runSpeed <= 0 || _speedPotionInputsInProgress != 0 ||
-                    (utcNow - LastSpeedPotionInputAt).TotalMilliseconds < BotConstants.SpeedPotion.PostPotionDelayMs)
-                    return false;
-
-                _mageWhitePotionActiveSpeed = runSpeed;
-                _mageWhitePotionSpeedBeforeUse = 0;
+                if (_whitePotionTargetSpeed == 0 && runSpeed > 0)
+                    _whitePotionTargetSpeed = runSpeed;
+                target = _whitePotionTargetSpeed;
             }
-
-            string outcome = runSpeed == before
-                ? "Speed stayed the same. Treating the white potion as already active."
-                : "Speed changed. Treating the white potion as newly applied.";
-            _log($"[SpeedPot] Mage white potion run speed {before}->{runSpeed}. {outcome}");
-            return true;
-        }
-
-        internal void DiscardMageWhitePotionObservation()
-        {
-            lock (_buffInputGate)
-                _mageWhitePotionSpeedBeforeUse = 0;
+            _log(runSpeed > 0
+                ? $"[SpeedPot] White potion run speed {before}->{runSpeed} after 1s, target={target}."
+                : $"[SpeedPot] White potion speed unreadable after 1s, target unchanged ({target}).");
         }
 
         internal bool CanUseSpeedPotion(byte key, int red, int white)
@@ -211,19 +201,15 @@ namespace DriverScanTester.Services
         }
 
         // A press holds a reservation for its full synchronous send.
-        internal bool TryExecuteSpeedPotionInput(Action send, Func<DateTime> utcNow, int? mageRunSpeedBeforeUse = null)
+        internal bool TryExecuteSpeedPotionInput(Action send, Func<DateTime> utcNow, int? runSpeedBeforeUse = null)
         {
             lock (_buffInputGate)
             {
                 if (_autoBuffInputReserved)
                     return false;
 
-                if (mageRunSpeedBeforeUse is int before)
-                {
-                    if (!ShouldUseMageWhitePotion(before))
-                        return false;
-                    _mageWhitePotionSpeedBeforeUse = before;
-                }
+                if (runSpeedBeforeUse is int before && !ShouldUseWhitePotion(before))
+                    return false;
 
                 _speedPotionInputsInProgress++;
             }
@@ -364,6 +350,19 @@ namespace DriverScanTester.Services
         public GameMemoryService(uint pid, ReadMemoryDelegate read, WriteMemoryDelegate write, ulong moduleBase, int pointerSize, Action<string> log)
         {
             _pid = pid;
+            _gameStartTicks = new Lazy<long>(() =>
+            {
+                try
+                {
+                    using var process = Process.GetProcessById(checked((int)pid));
+                    return process.StartTime.ToUniversalTime().Ticks;
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
+                    or System.ComponentModel.Win32Exception or OverflowException)
+                {
+                    return 0; // No reliable launch timestamp: keep confirmation in memory only.
+                }
+            });
             _read = read;
             _write = write;
             _moduleBase = moduleBase;
@@ -1163,12 +1162,8 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads the player's current run-speed value (single BYTE at
-        /// <c>[Ares.exe + 0x489BC8] + 0xEFA</c>). The Sorcerer/Mage speed-potion check uses
-        /// it because the white potion raises RUN speed, not attack speed:
-        /// 0x99 (153) = no white pot (normal run), 0xB3 (179) = white pot active (+2 run speed).
-        /// The byte is widened to int for logging/threshold checks. Returns 0 when the player
-        /// pointer or the value cannot be read; callers must not treat 0 as a valid sample
-        /// (the real no-potion value is 153, never 0).
+        /// <c>[Ares.exe + 0x489BC8] + 0xEFA</c>). Both white-potion speeds depend on
+        /// the character. Zero indicates an unavailable sample.
         /// </summary>
         public int GetRunSpeed()
         {

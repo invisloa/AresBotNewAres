@@ -53,7 +53,7 @@ namespace DriverScanTester.Services
         /// <summary>Explicitly cancelled (stop/city/mode change); never success.</summary>
         Cancelled,
 
-        /// <summary>A visible candidate was clicked and the bounded pickup retry was exhausted.</summary>
+        /// <summary>Pickup retries or the bounded cursor sweep ran out without proving an empty scan.</summary>
         PickupAbandoned
     }
 

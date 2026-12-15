@@ -9,7 +9,8 @@ namespace DriverScanTester.Models
             (990, 380),  //mana pot (L)
             (990, 455),  //red pot
             (990, 415),  //white pot
-            (990, 225)   //hp yarrow pot
+            (990, 225),  //hp yarrow pot
+            (990, 535)   //Scroll of Return, two rows below red
         };
 
         public static (int X, int Y)[] mousePositionsForHershalBuyingEOA =

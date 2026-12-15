@@ -140,7 +140,8 @@ namespace DriverScanTester.Services
             {
                 ItemSellerService.MapKharon => RepotMousePositions.mousePositionsForKharonBuying,
                 ItemSellerService.MapEtana => RepotMousePositions.mousePositionsForEtanBuying,
-                _ => RepotMousePositions.mousePositionsForHershalBuying
+                ItemSellerService.MapHershal => RepotMousePositions.mousePositionsForHershalBuying,
+                _ => RepotMousePositions.mousePositionsForHershalBuying[..4]
             };
 
             foreach (var (slot, target) in GetPotionBuyOrder(HpBuyTarget, ManaBuyTarget, RedBuyTarget, WhiteBuyTarget))
@@ -169,6 +170,9 @@ namespace DriverScanTester.Services
                         GetWhitePotionCount,
                         (quantity, attempt, purchaseToken) =>
                         {
+                            if (quantity < 5)
+                                return BuySinglesAsync(position, target, GetWhitePotionCount, delayAsync, purchaseToken);
+
                             purchaseToken.ThrowIfCancellationRequested();
                             EnsureShopOpenForClick("white potion buy click");
                             ClickCalibrated(position.X, position.Y, 150);
@@ -183,24 +187,63 @@ namespace DriverScanTester.Services
                     continue;
                 }
 
-                int currentCount = slot switch
+                Func<int> readCount = slot switch
                 {
-                    3 => GetHpPotionCount(),
-                    0 => GetManaPotionCount(),
-                    1 => GetRedPotionCount(),
-                    _ => GetSorPotionCount()
+                    3 => GetHpPotionCount,
+                    0 => GetManaPotionCount,
+                    1 => GetRedPotionCount,
+                    _ => GetSorPotionCount
                 };
+                int currentCount = readCount();
                 int quantity = target - currentCount;
                 if (slot == 4)
                     _log($"[Repot] Scroll of Return stock {currentCount}/{target}, buying {Math.Max(0, quantity)}.");
                 if (quantity <= 0)
                     continue;
 
-                EnsureShopOpenForClick($"potion buy click for slot {slot}");
-                ClickCalibrated(position.X, position.Y, 150);
-                await BuyPotionQuantityAsync(quantity, delayAsync, token);
+                if (quantity < 5)
+                    await BuySinglesAsync(position, target, readCount, delayAsync, token);
+                else
+                {
+                    EnsureShopOpenForClick($"potion buy click for slot {slot}");
+                    ClickCalibrated(position.X, position.Y, 150);
+                    await BuyPotionQuantityAsync(quantity, delayAsync, token);
+                }
                 if (slot == 4)
                     _log($"[Repot] Scroll of Return stock after purchase {GetSorPotionCount()}/{target}.");
+            }
+        }
+
+        private async Task BuySinglesAsync(
+            (int X, int Y) position, int target, Func<int> readCount,
+            Func<int, CancellationToken, Task> delayAsync, CancellationToken token)
+        {
+            const int intervalMs = 100;
+            token.ThrowIfCancellationRequested();
+            EnsureShopOpenForClick("single item purchase");
+            MoveCalibrated(position.X, position.Y);
+            await delayAsync(intervalMs, token);
+
+            int clicks = 0;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                int stock = readCount();
+                if (stock >= target)
+                {
+                    _log($"[Repot] {readCount.Method.Name}: stock {stock}/{target} after {clicks} right clicks.");
+                    return;
+                }
+
+                MoveCalibrated(position.X, position.Y);
+                EnsureShopOpenForClick("single item right click");
+                token.ThrowIfCancellationRequested();
+                // RightClick holds the button down for 50 ms. Count that time in the interval.
+                long started = Environment.TickCount64;
+                MouseOperations.RightClick();
+                clicks++;
+                int remainingMs = (int)Math.Max(0, intervalMs - (Environment.TickCount64 - started));
+                await delayAsync(remainingMs, token);
             }
         }
 

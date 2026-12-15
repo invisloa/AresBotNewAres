@@ -60,7 +60,10 @@ namespace DriverScanTester.Services
                     ReleaseExpContextInput();
             }
             else
+            {
                 _expContextPlayer = player;
+                ObserveExpTrail(player.X, player.Y);
+            }
 
             // Normal EXP movement has its own map guard. Missing map data must not start
             // the position-read watchdog when X/Y are present.
@@ -275,6 +278,7 @@ namespace DriverScanTester.Services
                 ResetNavigationProgressTracking();
                 ResetActionStuckTracking();
                 _lastReachedWaypoint = null;
+                _nextIndexAfterReturn = -1;
                 RearmInitialHeadingAlignment("exp combat recovered");
                 _combatHandler.ClearTargetAvoidance();
                 _routeResyncPendingAfterCombat = true;
@@ -336,6 +340,7 @@ namespace DriverScanTester.Services
 
         private void ResetExpCombatContext()
         {
+            ClearExpTrail();
             _expContextRouteResyncPending = false;
             _expContextPostKillGraceUntil = null;
             if (ExpContextReturnActive)

@@ -14,6 +14,8 @@ namespace DriverScanTester.Services
         private int _castSelectionMap;
         private bool _playerWasInGame;
         private DateTime? _playerMissingSince;
+        private bool _wasInCity;
+        private DateTime _stopForBuffsAfter;
         private DateTime _lastCastKeyAt;
         private bool _lastCastKeyWasForLearning;
 
@@ -68,6 +70,26 @@ namespace DriverScanTester.Services
         internal bool HasPendingRebuffVerification(PlayerClass playerClass) =>
             GetBuffs(playerClass).Any(buff => buff.RebuffVerificationPending);
 
+        internal bool ShouldDeferForCity(bool inCity, DateTime now)
+        {
+            if (inCity)
+            {
+                _wasInCity = true;
+                return true;
+            }
+
+            if (_wasInCity)
+            {
+                _wasInCity = false;
+                int delayMs = Random.Shared.Next(BotConstants.AutoBuff.CityExitMinDelayMs,
+                    BotConstants.AutoBuff.CityExitMaxDelayMs + 1);
+                // Include the pause between stopping movement and pressing the first key.
+                _stopForBuffsAfter = now.AddMilliseconds(delayMs - BotConstants.AutoBuff.StopMovementSettleMs);
+            }
+
+            return now < _stopForBuffsAfter;
+        }
+
         internal bool ObservePlayerSession(ulong? playerAddress, DateTime now)
         {
             if (playerAddress != 0)
@@ -87,6 +109,8 @@ namespace DriverScanTester.Services
                 return false;
 
             _playerWasInGame = false;
+            _wasInCity = false;
+            _stopForBuffsAfter = DateTime.MinValue;
             _playerMissingSince = null;
             _castSelectionId = 0;
             _lastCastKeyAt = DateTime.MinValue;

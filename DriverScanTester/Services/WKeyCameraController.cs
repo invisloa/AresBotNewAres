@@ -39,6 +39,16 @@ namespace DriverScanTester.Services
         public short MovementVerticalLock { get; }
         public int ActiveWOwnerCount { get { lock (_gate) return _wOwners.Count; } }
 
+        // Preflight only. TryAcquireW still checks ownership under the same lock at W-down.
+        internal bool CanUseExclusiveMovement(WKeyCameraOwner owner)
+        {
+            lock (_gate)
+                return IsCurrentOwner(owner) && IsCurrentGeneration() && !_closing && !_ended &&
+                       _unresolvedWUpOwner == null && _mandatoryLootBarrierOwners.Count == 0 &&
+                       _externalCameraOwners.Count == 0 &&
+                       (_wOwners.Count == 0 || (_wOwners.Count == 1 && _wOwners.Contains(owner)));
+        }
+
         /// <summary>True once this controller's session has fully terminated.</summary>
         public bool IsEnded { get { lock (_gate) return _ended; } }
 

@@ -22,7 +22,8 @@ namespace DriverScanTester.Services
             InvalidGeometry,
             Incomplete,
             Cancelled,
-            PickupUnconfirmed
+            PickupUnconfirmed,
+            ProbeBudgetExhausted
         }
         internal enum LootProbeResult { Miss, Collected, CaptureInvalid, Cancelled, PickupUnconfirmed }
 
@@ -58,6 +59,7 @@ namespace DriverScanTester.Services
             public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
             public bool NeedsFreshCycle { get; set; } = true;
             public int CaptureAttempts { get; set; }
+            public int ProbePasses { get; set; }
             public int CameraAttempts { get; set; }
             public bool PickupRetryUsed { get; set; }
 
@@ -285,7 +287,7 @@ namespace DriverScanTester.Services
         private bool _itemCalibrationNeedsConfirmationPass;
         private int _failedItemCandidates;
         private readonly HashSet<Point> _failedItemAnchors = new();
-        private long _failedItemRequestId;
+        private long _currentScanRequestId;
         private bool _itemCalibrationAttemptedForNpcTrigger;
         private bool _itemValueDiscoveryPending;
 
@@ -1771,7 +1773,7 @@ namespace DriverScanTester.Services
                 LootScanPassResult.InvalidGeometry => BuildDiagnosticResult(
                     mode, LootDiagnosticOutcome.CaptureFailed, items, passes,
                     "Loot scan geometry was invalid — the scan was not treated as empty."),
-                LootScanPassResult.Incomplete => BuildDiagnosticResult(
+                LootScanPassResult.Incomplete or LootScanPassResult.ProbeBudgetExhausted => BuildDiagnosticResult(
                     mode, LootDiagnosticOutcome.CaptureFailed, items, passes,
                     "Loot scan pass was incomplete — the scan was not treated as empty."),
                 LootScanPassResult.Cancelled => BuildDiagnosticResult(
@@ -2187,6 +2189,10 @@ namespace DriverScanTester.Services
                             RecordMandatoryItemCollected(mandatoryRequestId);
                             _log($"[Loot] Item collected — mandatory request={mandatoryRequestId} requires another scan.");
                         }
+                    }
+                    else if (mandatoryRequestId > 0 && outcome.Result == LootScanPassResult.ProbeBudgetExhausted)
+                    {
+                        HandleMandatoryProbeBudget(mandatoryRequestId);
                     }
                     else if (outcome.Result == LootScanPassResult.PickupUnconfirmed)
                     {
@@ -2847,6 +2853,7 @@ namespace DriverScanTester.Services
                     _activeMandatoryLootRequest.ItemsCollected++;
                     _activeMandatoryLootRequest.PickupRetryUsed = false;
                     _activeMandatoryLootRequest.CaptureAttempts = 0;
+                    _activeMandatoryLootRequest.ProbePasses = 0;
                     _activeMandatoryLootRequest.CameraAttempts = 0;
                     _activeMandatoryLootRequest.UpdatedAtUtc = DateTime.UtcNow;
                     if (_activeTravelCandidate != null &&
@@ -2857,26 +2864,46 @@ namespace DriverScanTester.Services
             }
         }
 
+        private void HandleMandatoryProbeBudget(long requestId)
+            => HandleBoundedLootRetry(requestId, probeBudget: true);
+
         private void HandleUnconfirmedMandatoryPickup(long requestId)
+            => HandleBoundedLootRetry(requestId, probeBudget: false);
+
+        private void HandleBoundedLootRetry(long requestId, bool probeBudget)
         {
             bool travelCandidate;
+            string detail;
             lock (_cameraCursorOwnershipGate)
             {
                 MandatoryLootRequest? request = _activeMandatoryLootRequest;
                 if (request == null || request.Id != requestId || request.State != LootRequestState.Running)
                     return;
 
-                if (!request.PickupRetryUsed)
+                if (probeBudget)
+                {
+                    if (++request.ProbePasses < BotConstants.Loot.BarrierCaptureAttempts)
+                    {
+                        _nextActionTime = DateTime.UtcNow.AddMilliseconds(BotConstants.Delays.LootUpdateMs);
+                        _log($"[LootBarrier] Continuing probe sweep request={requestId} after pass {request.ProbePasses}.");
+                        return;
+                    }
+                    ClearLootProbeProgress();
+                    detail = $"probe budget exhausted after {request.ProbePasses} passes, scan incomplete";
+                }
+                else if (!request.PickupRetryUsed)
                 {
                     request.PickupRetryUsed = true;
                     _nextActionTime = DateTime.UtcNow.AddMilliseconds(50);
                     _log($"[LootBarrier] Pickup unconfirmed request={requestId}; rescanning once.");
                     return;
                 }
+                else
+                    detail = "pickup unconfirmed after two attempts";
 
                 travelCandidate = request.Reason == LootBarrierReason.TravelCandidateVerification;
                 request.State = LootRequestState.PickupAbandoned;
-                request.Detail = "pickup unconfirmed after two attempts";
+                request.Detail = detail;
                 request.UpdatedAtUtc = DateTime.UtcNow;
                 _activeMandatoryLootRequest = null;
                 if (_combatRecoveryMovementRequestId == requestId)
@@ -2886,7 +2913,7 @@ namespace DriverScanTester.Services
 
             if (travelCandidate)
                 RecordTravelCandidateVerificationResult(requestId, unavailable: false);
-            _log($"[LootBarrier] Pickup abandoned request={requestId}; navigation released after two unconfirmed attempts.");
+            _log($"[LootBarrier] Pickup abandoned request={requestId}; {detail}; navigation released.");
         }
 
         private void EndUnconfirmedPickupCycleLocked(string reason)
@@ -3299,6 +3326,8 @@ namespace DriverScanTester.Services
 
         private void ReleaseLootScanCameraLocked(string reason)
         {
+            // A deferred request may resume with the same ID after movement or combat.
+            _lootProbeProgressKey = string.Empty;
             if (!_lootScanCameraOwned && !_lootCameraReady && !_wKeyCameraOwnerHeld)
                 return;
 
@@ -3332,7 +3361,19 @@ namespace DriverScanTester.Services
             _canFinishInitialItemCalibrationEarly = false;
             _itemCalibrationNeedsConfirmationPass = false;
 
-            if (_diagnosticScanActive != 0 || _automaticLootDisabled || _itemCalibrationTrialValue.HasValue)
+            if (_diagnosticScanActive != 0 || _automaticLootDisabled)
+                return;
+
+            int locked = MouseOverCalibrationSession.Current.ResolveItemValue(_memoryService.CalibrationLaunch, 0, _log);
+            if (locked != 0)
+            {
+                _pickupVerifiedItemValue = locked;
+                _itemCalibrationTrialValue = null;
+                _itemValueDiscoveryPending = false;
+                _rejectedItemMouseOverValues.Clear();
+                return;
+            }
+            if (_itemCalibrationTrialValue.HasValue)
                 return;
 
             ItemMouseOverScanAgreement agreement = GetOrCreateItemScanAgreement();
@@ -3363,9 +3404,6 @@ namespace DriverScanTester.Services
                     out string reason,
                     out bool consumeNpcTrigger))
             {
-                if (MouseOverCalibrationSession.Current.WasItemValueDiscovered(identity))
-                    return;
-
                 reason = "the configured item MouseOver value is unverified in this game session";
             }
 
@@ -3579,7 +3617,7 @@ namespace DriverScanTester.Services
             if (!_itemValueDiscoveryPending)
                 return; // an item was collected; the active value is proven, no vote needed
 
-            // Only a completed normal loot pass, or the FIRST payload-bearing attempt of a
+            // Only a completed loot pass, or the FIRST payload-bearing attempt of a
             // loot request (one kill), can contribute evidence. Once a
             // request contributed its observation, a retry of the SAME request (Incomplete /
             // Cancelled) can never count again.
@@ -3654,7 +3692,6 @@ namespace DriverScanTester.Services
                 _failedItemAnchors.Clear();
                 // A collected item proves the active value works in this game session.
                 _itemValueDiscoveryPending = false;
-                MouseOverCalibrationSession.Current.MarkItemValueDiscovered(CalibrationSessionIdentity);
 
                 // Any pending cross-scan candidate is obsolete now: the active value was
                 // proven by a real pickup, so it must not be replaced by older observations.
@@ -3771,10 +3808,8 @@ namespace DriverScanTester.Services
 
         private void ApplyCalibratedItemMouseOverValue(int confirmedValue)
         {
-            int previousValue = BotConstants.GameMagicValues.LootMouseOverValue;
-
-            BotConstants.GameMagicValues.LootMouseOverValue = confirmedValue;
-            MouseOverCalibrationSession.Current.MarkItemValueDiscovered(CalibrationSessionIdentity);
+            _pickupVerifiedItemValue = MouseOverCalibrationSession.Current.ResolveItemValue(
+                _memoryService.CalibrationLaunch, confirmedValue, _log);
             _failedItemCandidates = 0;
             _failedItemAnchors.Clear();
             _itemValueDiscoveryPending = false;
@@ -3782,30 +3817,11 @@ namespace DriverScanTester.Services
             // The agreement belongs to the active value; the confirmed value becomes active and
             // its pending observations are no longer needed.
             _itemScanAgreement = null;
-            _itemScanAgreementActiveValue = confirmedValue;
-
-            bool saved = MouseCalibrationStore.Save(
-                ItemSellerService.SellerPointedValue,
-                BotConstants.GameMagicValues.LootMouseOverValue);
-
-            _log($"[Item Calibration] Active item MouseOver value updated: " +
-                 $"{MouseOverValueDiscovery.Describe(previousValue)} -> {MouseOverValueDiscovery.Describe(confirmedValue)} " +
-                 "(verified by pickup).");
-
-            if (saved)
-            {
-                _log($"[Item Calibration] Calibration saved to {MouseCalibrationStore.FilePath} — " +
-                     "the next bot run/app start reuses it and the slow item discovery stops.");
-            }
-            else
-            {
-                _log($"[Item Calibration] WARNING: could not save the confirmed value to {MouseCalibrationStore.FilePath} — " +
-                     "the running bot uses it, but a restart would fall back to the previous calibration.");
-            }
+            _itemScanAgreementActiveValue = _pickupVerifiedItemValue.Value;
         }
 
         /// <summary>
-        /// One normal loot cycle over the combined region. Wraps the pixel scan with
+        /// Both combined and SOD/SOP-only scans share item MouseOver calibration. Wraps the pixel scan with
         /// the automatic item MouseOver value re-discovery: while the discovery is active the
         /// probes settle longer and every item candidate publishes its raw hovered value. The
         /// discovery request itself is decided before the scan; the result feeds the
@@ -3814,18 +3830,10 @@ namespace DriverScanTester.Services
         private LootScanPassOutcome PixelScan(
             long mandatoryRequestId, bool allowPickupRecovery, LootScanMode scanMode = LootScanMode.NormalCombined)
         {
-            if (scanMode == LootScanMode.PinkOnly)
-            {
-                LootScanPassOutcome filteredOutcome = PixelScanCore(allowPickupRecovery, scanMode);
-                if (filteredOutcome.Result == LootScanPassResult.Collected)
-                    NoteItemScanResult(filteredOutcome.Result);
-                return filteredOutcome;
-            }
-
-            if (mandatoryRequestId == 0 || mandatoryRequestId != _failedItemRequestId)
+            if (mandatoryRequestId == 0 || mandatoryRequestId != _currentScanRequestId)
             {
                 _failedItemAnchors.Clear();
-                _failedItemRequestId = mandatoryRequestId;
+                _currentScanRequestId = mandatoryRequestId;
             }
 
             _itemCalibrationTrialSelectedThisScan = false;
@@ -3852,7 +3860,7 @@ namespace DriverScanTester.Services
             // that were just used as evidence — otherwise the very first proof that the
             // calibration works would only appear after the next kill.
             if ((_itemCalibrationTrialSelectedThisScan || _itemCalibrationNeedsConfirmationPass) &&
-                outcome.Result is LootScanPassResult.NoItem or LootScanPassResult.Incomplete)
+                outcome.Result is LootScanPassResult.NoItem or LootScanPassResult.Incomplete or LootScanPassResult.ProbeBudgetExhausted)
             {
                 bool needsConfirmation = _itemCalibrationNeedsConfirmationPass;
                 _itemCalibrationTrialSelectedThisScan = false;
@@ -4467,12 +4475,20 @@ namespace DriverScanTester.Services
                 //    Incomplete (never NoItem) and the next pass continues with the
                 //    already-examined coordinates skipped while the frame is unchanged.
                 //    SOD/SOP probes do not count against the normal item budget. ──
-                string probeProgressKey = BuildLootProbeProgressKey(regionName, diagnosticGeometry, candidates);
+                string probeProgressKey = BuildLootProbeProgressKey(regionName, diagnosticGeometry, candidates,
+                    _diagnosticScanActive == 0 && !pinkOnly ? _currentScanRequestId : 0, loggedDistance);
                 if (!string.Equals(probeProgressKey, _lootProbeProgressKey, StringComparison.Ordinal))
                 {
-                    // Screen/candidate geometry changed — do not trust old coordinates.
+                    // This pass no longer owns the previous frame's coordinates.
                     _probedLootProbeProgress.Clear();
                     _lootProbeProgressKey = probeProgressKey;
+                }
+                else if (_probedLootProbeProgress.Count > 0)
+                {
+                    // Retain only coordinates still present in the new normal-loot mask.
+                    _probedLootProbeProgress.IntersectWith(typedCandidates
+                        .Where(c => c.Kind == LootCandidateKind.NormalAquamarine)
+                        .SelectMany(c => c.Component.Points));
                 }
 
                 LootProbePlanner probePlanner = LootProbePlanner.CreateForCombined(
@@ -4533,7 +4549,7 @@ namespace DriverScanTester.Services
                         return FinishRegion(ProbeOutcomeToScanResult(probeResult), ProbeOutcomeName(probeResult));
                     }
 
-                    if (!isPinkCandidate && _canFinishInitialItemCalibrationEarly &&
+                    if (_canFinishInitialItemCalibrationEarly &&
                         _itemValueDiscoveryPending && !_itemCalibrationTrialValue.HasValue &&
                         _itemCalibration is { } calibration &&
                         calibration.TryGetDominantValue(out int observedValue) &&
@@ -4586,8 +4602,7 @@ namespace DriverScanTester.Services
                     }
 
                     // Count the texture once, after its last planned point misses.
-                    if (!isPinkCandidate &&
-                        _diagnosticScanActive == 0 && _itemCalibration == null &&
+                    if (_diagnosticScanActive == 0 && !_pickupVerifiedItemValue.HasValue && _itemCalibration == null &&
                         probePlanner.AttemptsFor(candidateIndex) == probePlanner.InitialRemainingFor(candidateIndex) &&
                         _failedItemCandidates < BotConstants.Loot.ItemCalibrationAfterFailedItems &&
                         _failedItemAnchors.Add(itemAnchor))
@@ -4608,7 +4623,7 @@ namespace DriverScanTester.Services
                              $"({diagnosticPreviouslyProbedSkipped} already examined in a previous pass); " +
                              $"region incomplete, not treated as empty.");
                         diagnosticOutcome = "probe-budget-exhausted";
-                        return FinishRegion(LootScanPassResult.Incomplete, "probe-budget-exhausted");
+                        return FinishRegion(LootScanPassResult.ProbeBudgetExhausted, "probe-budget-exhausted");
                     }
                 }
 
@@ -5887,20 +5902,22 @@ namespace DriverScanTester.Services
                 : LootScanPassResult.NoItem;
 
         /// <summary>
-        /// Key that ties normal-loot probe progress to the exact screen state and accepted
-        /// candidate geometry. A different key means the character/camera/frame changed,
-        /// so previously examined coordinates must not be trusted.
+        /// A stationary mandatory request can span frames with animated drop textures.
+        /// Standalone scans lack that ownership guarantee and require identical candidates.
         /// </summary>
         internal static string BuildLootProbeProgressKey(
             string regionName,
             LootClientGeometry? geometry,
-            IReadOnlyList<LootComponent> candidates)
+            IReadOnlyList<LootComponent> candidates,
+            long requestId = 0, short cameraDistance = 0)
         {
             string geometryKey = geometry.HasValue
                 ? $"{geometry.Value.WindowHandle.ToInt64():X}:" +
                   $"{geometry.Value.ClientScreenOrigin.X},{geometry.Value.ClientScreenOrigin.Y}:" +
                   $"{geometry.Value.ClientSize.Width}x{geometry.Value.ClientSize.Height}"
                 : "no-geometry";
+            if (requestId > 0)
+                return $"{regionName}|{geometryKey}|request={requestId}|camera={cameraDistance}";
             string candidateKey = string.Join(";", candidates.Select(c =>
                 $"{c.XMin},{c.YMin},{c.XMax},{c.YMax},{c.Area}"));
             return $"{regionName}|{geometryKey}|{candidateKey}";
@@ -6045,7 +6062,7 @@ namespace DriverScanTester.Services
 
             // Discovery records stable reads from this probe. Agreement across candidates
             // or scans can stage a value for pickup at the same cursor position.
-            if (candidateKind == LootCandidateKind.NormalAquamarine && itemAnchor.HasValue)
+            if (itemAnchor.HasValue)
                 ObserveItemCalibrationCandidate(itemAnchor.Value, probeCursor, scanMode);
 
             // Confirm lootability with the calibrated mouseover, not the separate
@@ -6386,14 +6403,14 @@ namespace DriverScanTester.Services
 
         private void UpdateItemMouseOverAfterPickup(int value, LootProbeResult result, LootCollectionDiagnostics diagnostics)
         {
+            if (_pickupVerifiedItemValue.HasValue)
+                return;
+
             if (result == LootProbeResult.Collected)
             {
-                _pickupVerifiedItemValue = value;
                 _unconfirmedPickupCount = 0;
-                bool verifiedTrial = _itemCalibrationTrialValue == value;
                 _itemCalibrationTrialValue = null;
-                if (verifiedTrial && BotConstants.GameMagicValues.LootMouseOverValue == _itemScanAgreementActiveValue)
-                    ApplyCalibratedItemMouseOverValue(value);
+                ApplyCalibratedItemMouseOverValue(value);
                 return;
             }
 
@@ -6417,15 +6434,8 @@ namespace DriverScanTester.Services
             MouseCalibrationStore.ClearItemScanProgress();
             _itemValueDiscoveryPending = true;
 
-            if (_pickupVerifiedItemValue == value)
-            {
-                _log($"[Item Calibration] Retrying discovery after {_unconfirmedPickupCount} unconfirmed pickups with the previously verified value {MouseOverValueDiscovery.Describe(value)}.");
-            }
-            else
-            {
-                _rejectedItemMouseOverValues.Add(value);
-                _log($"[Item Calibration] Rejected {MouseOverValueDiscovery.Describe(value)} after {_unconfirmedPickupCount} unconfirmed pickups with inventory space. Probing for another value.");
-            }
+            _rejectedItemMouseOverValues.Add(value);
+            _log($"[Item Calibration] Rejected {MouseOverValueDiscovery.Describe(value)} after {_unconfirmedPickupCount} unconfirmed pickups with inventory space. Probing for another value.");
         }
 
         internal static void ObserveCollectionInventory(
@@ -6821,6 +6831,9 @@ namespace DriverScanTester.Services
         //     }
         // }
 
+        private bool IsItemCalibrationProbe =>
+            _itemCalibration is { IsActive: true } || _itemCalibrationTrialValue.HasValue;
+
         private Point WaitMouseInPosition(
             int bitmapLocalX, int bitmapLocalY, LootCandidateKind candidateKind)
         {
@@ -6832,11 +6845,9 @@ namespace DriverScanTester.Services
 
             // The client updates its mouseover memory asynchronously. The previous
             // normal-loot value (1 ms) was too short — eight moves completed in ~22 ms
-            // without ever observing the updated state. Pink keeps its existing 5 ms
-            // settle; normal loot uses the bounded configurable interval below.
+            // without ever observing the updated state.
             int settleMs = MouseOverSettleMsForCandidate(candidateKind);
-            if (candidateKind == LootCandidateKind.NormalAquamarine &&
-                (_itemCalibration is { IsActive: true } || _itemCalibrationTrialValue.HasValue))
+            if (IsItemCalibrationProbe)
                 settleMs = Math.Max(settleMs, BotConstants.Delays.ItemCalibrationMouseOverSettleMs);
             _scanToken.WaitHandle.WaitOne(settleMs);
             return new Point(screenX, screenY);
@@ -6852,7 +6863,7 @@ namespace DriverScanTester.Services
         private int? WaitForLootMouseOver(LootCandidateKind candidateKind, Point probeCursor)
         {
             int currentValue = BotConstants.GameMagicValues.LootMouseOverValue;
-            int? trialValue = candidateKind == LootCandidateKind.NormalAquamarine ? _itemCalibrationTrialValue : null;
+            int? trialValue = _itemCalibrationTrialValue;
             bool useCurrentValue = !_rejectedItemMouseOverValues.Contains(currentValue);
 
             int? ReadMatch()
@@ -6869,9 +6880,12 @@ namespace DriverScanTester.Services
             if (!UsesExtraMouseOverPolls(candidateKind))
                 return null;
 
+            int pollMs = IsItemCalibrationProbe
+                ? BotConstants.Delays.ItemCalibrationMouseOverExtraPollMs
+                : BotConstants.Delays.NormalLootMouseOverExtraPollMs;
             for (int poll = 0; poll < BotConstants.Delays.NormalLootMouseOverExtraPolls; poll++)
             {
-                if (_scanToken.WaitHandle.WaitOne(BotConstants.Delays.NormalLootMouseOverExtraPollMs))
+                if (_scanToken.WaitHandle.WaitOne(pollMs))
                     return null;
                 if (ReadMatch() is int retryValue)
                     return retryValue;

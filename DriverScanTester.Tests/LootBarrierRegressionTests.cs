@@ -740,6 +740,34 @@ namespace DriverScanTester.Tests
                 scenario.Movement, "HandlePostKillRetargetRequestAsync", CancellationToken.None));
         }
 
+        [Fact]
+        public void ExhaustedProbePassesReleasePostKillNavigationWithoutReportingAnEmptyScan()
+        {
+            using var scenario = CreateRetargetScenario();
+            InvokePrivate(scenario.Movement, "ArmMandatoryLootBarrier", LootBarrierReason.PostKill);
+            long id = scenario.Movement.LootBarrier.RequestId;
+            SetPrivateField(scenario.Movement, "_postKillRetargetRequestId", id);
+            RunMandatoryService(scenario.Loot);
+            InvokePrivate(scenario.Loot, "RecordMandatoryItemCollected", id);
+            InvokePrivate(scenario.Loot, "RecordMandatoryItemCollected", id);
+            InvokePrivate(scenario.Loot, "HandleMandatoryProbeBudget", id + 1);
+            for (int pass = 1; pass < BotConstants.Loot.BarrierCaptureAttempts; pass++)
+            {
+                InvokePrivate(scenario.Loot, "HandleMandatoryProbeBudget", id);
+                InvokePrivate(scenario.Movement, "RefreshLootBarrier");
+                Assert.True(scenario.Movement.IsLootNavigationBlocked);
+            }
+            InvokePrivate(scenario.Loot, "HandleMandatoryProbeBudget", id);
+            InvokePrivate(scenario.Movement, "RefreshLootBarrier");
+            Assert.True(scenario.Loot.TryGetMandatoryLootRequestStatus(id, out var status));
+            Assert.Equal(LootRequestState.PickupAbandoned, status.State);
+            Assert.Contains("scan incomplete", status.Detail);
+            Assert.Equal(2, status.ItemsCollected);
+            Assert.False(scenario.Movement.IsLootNavigationBlocked);
+            Assert.False(BarrierHoldsInput(scenario.Movement));
+            Assert.False(scenario.Loot.IsLootCycleActive);
+        }
+
         // ── Test 6 — last mob killed ────────────────────────────────────────────
 
         [Fact]

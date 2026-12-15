@@ -18,6 +18,18 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void HershalScrollIsTwoShopRowsBelowRed()
+        {
+            var positions = RepotMousePositions.mousePositionsForHershalBuying;
+            var red = positions[1];
+            int rowHeight = red.Y - positions[2].Y;
+            var scroll = Assert.Single(RepotSystem.GetPotionBuyOrder(100, 33, 3, 3),
+                purchase => purchase.Slot == 4);
+
+            Assert.Equal((red.X, red.Y + 2 * rowHeight), positions[scroll.Slot]);
+        }
+
+        [Fact]
         public void ExactPurchasesIncludingScrollsComeBeforeMaxPurchases()
         {
             var purchases = RepotSystem.GetPotionBuyOrder(hp: 999, mana: 99, red: 3, white: 999);
