@@ -22,7 +22,7 @@ namespace DriverScanTester.Services
         public bool Success => PlayerBaseResolved && MaxHpReadSucceeded && MaxManaReadSucceeded;
     }
 
-    public class GameMemoryService
+    public partial class GameMemoryService
     {
         internal readonly record struct InventorySnapshot(int[] ItemTypes, int[] ItemCounts);
 
@@ -76,10 +76,16 @@ namespace DriverScanTester.Services
         // Zero means the first successful post-use measurement is still needed.
         private int _whitePotionTargetSpeed;
 
-        internal bool ShouldUseWhitePotion(int runSpeed)
+        internal bool ShouldUseWhitePotion(int runSpeed, bool logCheck = false)
         {
+            int target;
             lock (_buffInputGate)
-                return runSpeed > 0 && runSpeed != _whitePotionTargetSpeed;
+                target = _whitePotionTargetSpeed;
+
+            bool due = runSpeed > 0 && runSpeed != target;
+            if (logCheck)
+                _log($"[SpeedPot] White potion check: run speed={runSpeed}, target={target}, due={due}.");
+            return due;
         }
 
         // Only the sender samples the effect. A subsequent route poll is never a calibration.

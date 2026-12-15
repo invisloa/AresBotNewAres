@@ -988,6 +988,27 @@ namespace DriverScanTester
         // ════════════════════════════════════════════════════════════════
         //  GAME MEMORY OFFSETS — addresses for reading/writing game data
         // ════════════════════════════════════════════════════════════════
+        public static class Chat
+        {
+            public const int DefaultPollingIntervalMs = 500;
+            public const ulong WindowOffset = 0x80;
+            public const ulong HistoryOffset = 0x11C;
+            public const int MapOffset = 0x00;
+            public const int MapSlotCountOffset = 0x04;
+            public const int FirstIndexOffset = 0x08;
+            public const int MessageCountOffset = 0x0C;
+            public const int HeaderSize = 0x10;
+            public const int PointerSize = sizeof(uint);
+            public const int RecordsPerBlock = 4;
+            public const int RecordTextOffset = 0x04;
+            public const int RecordLengthOffset = 0x14;
+            public const int RecordCapacityOffset = 0x18;
+            public const int RecordMetadataSize = 0x1C;
+            public const int InlineCapacityLimit = 16;
+            public const int MaxMapSlots = 1024;
+            public const int MaxTextBytes = 4096;
+        }
+
         public static class MemoryOffsets
         {
             // Game patch note: the Ares.exe .data section moved +0x3000 relative to the

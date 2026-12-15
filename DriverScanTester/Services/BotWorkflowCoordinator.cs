@@ -1500,9 +1500,61 @@ namespace DriverScanTester.Services
                 return false; // stay on this step: next run starts from the top (teleport check + walk + shop + buy)
             }
             _postRepotVerifyRetryCount = 0;
+            await CheckWhitePotionAfterRepotAsync(token);
             _autoBuffController?.OnRepotCompleted();
 
             return true;
+        }
+
+        private async Task CheckWhitePotionAfterRepotAsync(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!_memoryService.TryReserveSpeedPotionRebuff())
+            {
+                _log("[Repot] White potion check deferred: buff input is busy.");
+                return;
+            }
+
+            try
+            {
+                int speed = _memoryService.GetRunSpeed();
+                if (!_memoryService.ShouldUseWhitePotion(speed))
+                {
+                    _log(speed > 0
+                        ? $"[Repot] White potion skipped: run speed {speed} matches the target."
+                        : "[Repot] White potion skipped: run speed unreadable.");
+                    return;
+                }
+
+                const byte key = GameInput.WhitePotionKey;
+                if (_memoryService.ReadSpeedPotionCounts() is not { } before ||
+                    !_memoryService.CanUseSpeedPotion(key, before.Red, before.White))
+                {
+                    _log("[Repot] White potion skipped: stock or key binding check failed.");
+                    return;
+                }
+
+                token.ThrowIfCancellationRequested();
+                if (!_memoryService.TryExecuteSpeedPotionInput(
+                    () => GameInput.PressKey(key, GameInput.WhitePotionScan), () => DateTime.UtcNow, speed))
+                {
+                    _log("[Repot] White potion input deferred.");
+                    return;
+                }
+
+                _log($"[Repot] [Key] 7 (white potion, run speed={speed}, white={before.White}).");
+                await Task.Delay(BotConstants.SpeedPotion.WhitePotionDelayMs, token);
+                int speedAfter = _memoryService.GetRunSpeed();
+                if (_memoryService.ReadSpeedPotionCounts() is { } after &&
+                    !_memoryService.ObserveSpeedPotionConsumption(key, after.Red < before.Red, after.White < before.White))
+                    return;
+
+                _memoryService.RecordWhitePotionSpeed(speed, speedAfter);
+            }
+            finally
+            {
+                _memoryService.ReleaseSpeedPotionRebuff();
+            }
         }
 
         /// <summary>

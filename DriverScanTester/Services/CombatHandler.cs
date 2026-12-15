@@ -206,7 +206,7 @@ namespace DriverScanTester.Services
 
             _lastRunSpeedCheck = now;
             LastRunSpeed = memoryService.GetRunSpeed();
-            return memoryService.ShouldUseWhitePotion(LastRunSpeed);
+            return memoryService.ShouldUseWhitePotion(LastRunSpeed, logCheck: true);
         }
 
         /// <summary>
