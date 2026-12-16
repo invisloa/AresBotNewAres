@@ -1569,6 +1569,17 @@ namespace DriverScanTester.Services
             CancelAllLootWork(reason, deferMandatoryRequest: true);
         }
 
+        internal bool IsInputQuiescentForMovementDesync
+        {
+            get
+            {
+                lock (_cameraCursorOwnershipGate)
+                    return _lootUpdatesInProgress == 0 && _diagnosticScanActive == 0
+                        && !_autoBuffInputReserved && _dotSweepInputOwner == null
+                        && !LootOwnsCameraOrCursorLocked();
+            }
+        }
+
         /// <summary>
         /// Releases the capture bitmap/graphics used by a short-lived diagnostic
         /// <see cref="LootSystem"/>. Long-running loot systems live for the whole bot session.

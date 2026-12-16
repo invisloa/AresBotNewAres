@@ -631,7 +631,7 @@ namespace DriverScanTester.Services
         /// recovery are unaffected; only automatic loot is suppressed.
         /// </summary>
         public bool IsAutomaticLootDisabled =>
-            DisableAllLootOverride || CurrentWaypointDisableAllLoot;
+            _movementDesyncActive || DisableAllLootOverride || CurrentWaypointDisableAllLoot;
 
         /// <summary>
         /// Path-level flag of the effective waypoint. Standby uses the final waypoint that
@@ -765,6 +765,9 @@ namespace DriverScanTester.Services
         {
             get
             {
+                if (_movementDesyncActive)
+                    return BotMode.OnlyMove;
+
                 try
                 {
                     if (_finalStandbyActive)
@@ -4503,6 +4506,9 @@ namespace DriverScanTester.Services
             if (ExpectedMap > 0 && !EvaluateRouteMapGuard())
                 return;
 
+            if (!_repotHelper.IsReportAndGoBackActive && TickMovementDesyncReturn(token))
+                return;
+
             if (_isWaypointSpecialRecoveryActive || _waypointMobRecovery?.IsActive == true)
                 CancelMobGrouping("waypoint special recovery owns control");
 
@@ -8228,6 +8234,7 @@ namespace DriverScanTester.Services
         /// The host's loot loop checks this and must not start new scans while it is true.
         /// </summary>
         public bool IsRecoveryInputOwnershipActive =>
+            _movementDesyncActive ||
             _recoveryOwnershipHeld ||
             Volatile.Read(ref _stopRequested) != 0 ||
             _navigationFailureEscalationRequested ||
@@ -11427,7 +11434,12 @@ namespace DriverScanTester.Services
         /// <see cref="RouteResyncResult.SameTarget"/> if the new target equals the current queue peek;
         /// <see cref="RouteResyncResult.Applied"/> if the queue was rebuilt.
         /// </returns>
-        private RouteResyncResult RebuildWaypointQueueFromIndex(int startIndex, Waypoint oldTarget, bool preserveLeadingMethodSteps = false)
+        private RouteResyncResult RebuildWaypointQueueFromIndex(int startIndex, Waypoint oldTarget,
+            bool preserveLeadingMethodSteps = false)
+            => RebuildWaypointQueue(startIndex, oldTarget, preserveLeadingMethodSteps, forceRebuild: false);
+
+        private RouteResyncResult RebuildWaypointQueue(int startIndex, Waypoint oldTarget,
+            bool preserveLeadingMethodSteps, bool forceRebuild)
         {
             if (startIndex < 0 || startIndex >= _initialPath.Count)
             {
@@ -11436,7 +11448,7 @@ namespace DriverScanTester.Services
             }
 
             bool goBackward = LoopPath && !IsClosedLoop() && !_loopForward;
-            if (_waypoints.Count > 0)
+            if (_waypoints.Count > 0 && !forceRebuild)
             {
                 var currentTarget = _waypoints.Peek();
                 var newTarget = _initialPath[startIndex];

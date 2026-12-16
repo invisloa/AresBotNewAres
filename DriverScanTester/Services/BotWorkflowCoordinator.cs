@@ -1904,6 +1904,9 @@ namespace DriverScanTester.Services
                         inCityConsecutiveReads = 0;
                     }
 
+                    if (_pathRunner.CurrentMovement?.IsMovementDesyncReturnActive == true)
+                        continue;
+
                     DateTime repotCheckTime = ExpRepotUtcNow();
                     if ((repotCheckTime - lastRepotCheckAt).TotalMilliseconds < BotConstants.Delays.ExpLoopRepotCheckIntervalMs)
                         continue;
@@ -1917,7 +1920,8 @@ namespace DriverScanTester.Services
                         continue;
                     }
 
-                    if (repotReason != RepotReason.None)
+                    if (repotReason != RepotReason.None &&
+                        _pathRunner.CurrentMovement?.IsMovementDesyncReturnActive != true)
                     {
                         _log("[ExpLoop] Repot condition detected. Stopping exp loop.");
                         if (_repotDetector.IsLowHpPotions(snapshot))

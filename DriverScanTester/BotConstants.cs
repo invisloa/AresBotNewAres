@@ -990,7 +990,7 @@ namespace DriverScanTester
         // ════════════════════════════════════════════════════════════════
         public static class Chat
         {
-            public const int DefaultPollingIntervalMs = 500;
+            public const int DefaultPollingIntervalMs = 3000;
             public const ulong WindowOffset = 0x80;
             public const ulong HistoryOffset = 0x11C;
             public const int MapOffset = 0x00;

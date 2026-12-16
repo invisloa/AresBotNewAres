@@ -58,6 +58,7 @@ namespace DriverScanTester.Services
         public WKeyCameraController? WCameraController { get; }
         public WaypointRecoveryExecutor? WaypointRecoveryExecutor { get; set; }
         public Action<string>? OnGameUnresponsiveDetected { get; set; }
+        internal MovementSystem.ReadMovementDesync? DequeueMovementDesync { get; init; }
         public PathRunStopReason LastStopReason { get; private set; } = PathRunStopReason.None;
 
         /// <summary>
@@ -195,6 +196,7 @@ namespace DriverScanTester.Services
                     InternalRepotEnabled = false, // External coordinator handles repot
                     WaypointRecoveryExecutor = WaypointRecoveryExecutor,
                     PauseController = PauseController,
+                    DequeueMovementDesync = DequeueMovementDesync,
                     MobGroupingPausePredicate = () => PauseController?.IsPaused == true,
                     OnGameUnresponsiveDetected = expectMapTransition
                         ? null

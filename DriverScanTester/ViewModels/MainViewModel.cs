@@ -284,6 +284,20 @@ namespace DriverScanTester.ViewModels
         private SafeFileHandle _hDevice;
         private nint _hProcess = nint.Zero;
         private uint _attachedPid;
+        private ChatMonitorService? _chatMonitor;
+
+        public TimeSpan ChatPollingInterval { get; set; } =
+            TimeSpan.FromMilliseconds(BotConstants.Chat.DefaultPollingIntervalMs);
+
+        public bool TryDequeueMovementDesync(out MovementDesyncInfo result)
+        {
+            var monitor = Volatile.Read(ref _chatMonitor);
+            if (monitor != null)
+                return monitor.TryDequeueMovementDesync(out result);
+
+            result = null!;
+            return false;
+        }
         private AresProcessIdentity? _attachedGameClient;
         private bool _isAttached;
         public bool IsAttached => _isAttached;
@@ -791,6 +805,7 @@ namespace DriverScanTester.ViewModels
                 MobGroupingPausePredicate = () => PauseController.IsPaused,
                 OnGameUnresponsiveDetected = reason => HandleGameConnectionFailure(reason, movementDerived: true),
                 RouteLabel = routeLabel,
+                DequeueMovementDesync = TryDequeueMovementDesync,
                 // "Run This Path" is a standalone run: the path's own waypoints carry the
                 // path-level disable policy. No loaded profile setting is projected onto it.
                 DisableAllLootOverride = false
@@ -1464,6 +1479,7 @@ namespace DriverScanTester.ViewModels
                 AttachmentChanged?.Invoke(true);
                 AppendLog($"Attached to device. PID={_attachedPid}");
                 InitializePointerScanner();
+                StartChatMonitor(pid);
                 InvalidateCommands();
 
                 HealManaThresholdInitializationResult initialization =
@@ -1635,6 +1651,7 @@ namespace DriverScanTester.ViewModels
         /// </summary>
         private void DetachCurrentGameProcess()
         {
+            Interlocked.Exchange(ref _chatMonitor, null)?.Dispose();
             DisposePointerScanner();
             _hDevice?.Dispose();
             _hDevice = null;
@@ -1648,6 +1665,32 @@ namespace DriverScanTester.ViewModels
             OnPropertyChanged(nameof(ManaPotionUseThresholdText));
             AttachmentChanged?.Invoke(false);
             InvalidateCommands();
+        }
+
+        private void StartChatMonitor(uint pid)
+        {
+            GameMemoryService? memory = null;
+            var monitor = new ChatMonitorService((out ChatSnapshot snapshot) =>
+            {
+                snapshot = null!;
+                if (memory == null)
+                {
+                    ulong moduleBase = ResolveAresModuleBase();
+                    if (moduleBase == 0)
+                        return false;
+
+                    memory = new GameMemoryService(pid, DriverRead, DriverWrite,
+                        moduleBase, BotConstants.Chat.PointerSize, AppendBotLog);
+                }
+
+                return memory.TryReadChatSnapshot(out snapshot);
+            }, AppendBotLog);
+
+            Volatile.Write(ref _chatMonitor, monitor);
+            var interval = ChatPollingInterval;
+            if (interval.TotalMilliseconds < 1 || interval.TotalMilliseconds > int.MaxValue)
+                interval = TimeSpan.FromMilliseconds(BotConstants.Chat.DefaultPollingIntervalMs);
+            monitor.Start(interval);
         }
 
         private void InitializePointerScanner()
@@ -3839,7 +3882,8 @@ namespace DriverScanTester.ViewModels
                 AppendBotLog,
                 wKeyCameraController: _wKeyCameraController)
             {
-                OnGameUnresponsiveDetected = reason => HandleGameConnectionFailure(reason, movementDerived: true)
+                OnGameUnresponsiveDetected = reason => HandleGameConnectionFailure(reason, movementDerived: true),
+                DequeueMovementDesync = TryDequeueMovementDesync
             };
             var itemSeller = new ItemSellerService(memoryService, AppendBotLog, _wKeyCameraController);
             var positionSync = new PositionSyncService(
@@ -5993,6 +6037,7 @@ namespace DriverScanTester.ViewModels
 
         internal void CancelAutomaticGameOperationForShutdown()
         {
+            Interlocked.Exchange(ref _chatMonitor, null)?.Dispose();
             lock (_gameRecoveryGate)
                 _gameAutomationShuttingDown = true;
             CancelGameRecovery("application shutdown", suppressWatchdog: true);
