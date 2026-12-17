@@ -17,6 +17,7 @@ namespace DriverScanTester.Services
         private int _movementDesyncMap;
         private bool _movementDesyncFailed;
         private bool _movementDesyncForward;
+        private bool _movementDesyncUnstuckUsed;
         private int _movementDesyncResumeHint;
         private float _movementDesyncBestDistance = float.PositiveInfinity;
         private TimeSpan? _movementDesyncProgressAt;
@@ -28,8 +29,7 @@ namespace DriverScanTester.Services
 
             if (PauseController?.IsPaused == true)
             {
-                if (_movementDesyncActive)
-                    StopMoving();
+                SuspendMovementDesyncInput();
                 return _movementDesyncActive;
             }
 
@@ -41,7 +41,7 @@ namespace DriverScanTester.Services
                     request = warning;
             }
 
-            if (request != null && (!_movementDesyncActive || _movementDesyncFailed
+            if (request != null && (!_movementDesyncActive
                 || _movementDesync is not { } current
                 || (current.TargetX, current.TargetY) != (request.TargetX, request.TargetY)))
                 BeginMovementDesyncReturn(request);
@@ -59,20 +59,24 @@ namespace DriverScanTester.Services
                 || !_memoryService.TryGetIsInCity(out bool inCity) || !IsAutoBuffGameForeground()
                 || LootSystemRef?.IsInputQuiescentForMovementDesync == false)
             {
-                StopMoving();
-                _movementDesyncProgressAt = null;
+                SuspendMovementDesyncInput();
                 return true;
             }
 
             var precise = _routeHasPreciseWaypoints ? _memoryService.ReadPrecisePlayerPosition(player, player.Map) : null;
             if (_routeHasPreciseWaypoints && !precise.HasValue)
             {
-                StopMoving();
-                _movementDesyncProgressAt = null;
+                SuspendMovementDesyncInput();
                 return true;
             }
 
             var position = precise ?? ((float)player.X, (float)player.Y);
+            if (player.X == _movementDesync.TargetX && player.Y == _movementDesync.TargetY)
+            {
+                CompleteMovementDesyncReturn(position.Item1, position.Item2, inCity);
+                return true;
+            }
+
             if (_movementDesyncRoute == null)
             {
                 _movementDesyncMap = player.Map;
@@ -90,38 +94,92 @@ namespace DriverScanTester.Services
             if (!MovementDesyncRoute.AllowsZone(target, inCity))
                 return HoldMovementDesync("the next waypoint is outside the current zone");
 
-            bool finalLeg = _movementDesyncRoute.Count == 1;
             var (x, y) = target.UsesPrecisePosition && precise.HasValue ? precise.Value : ((float)player.X, (float)player.Y);
             float distance = GeometryUtils.Distance(x, y, target.X, target.Y);
-            bool reached = finalLeg
-                ? player.X == _movementDesync.TargetX && player.Y == _movementDesync.TargetY
-                : distance <= GeometryUtils.GetWaypointReachThreshold(MovementPrecision.Exact);
-            if (reached)
+            if (_movementDesyncRoute.Count > 1 && distance <= GeometryUtils.GetWaypointReachThreshold(MovementPrecision.Exact))
             {
+                _reverseDiagonalRecovery.Stop();
                 StopMoving();
-                if (finalLeg)
-                    CompleteMovementDesyncReturn(position.Item1, position.Item2, inCity);
-                else
-                {
-                    _movementDesyncRoute.Dequeue();
-                    ResetMovementDesyncLeg();
-                }
+                _movementDesyncRoute.Dequeue();
+                ResetMovementDesyncLeg();
                 return true;
             }
 
-            TimeSpan now = PauseController?.GetActiveElapsedTime() ?? Stopwatch.GetElapsedTime(0);
+            token.ThrowIfCancellationRequested();
+            var pause = PauseController;
+            TimeSpan? now = pause == null ? Stopwatch.GetElapsedTime(0) : pause.GetActiveElapsedTime();
+            if (!now.HasValue)
+            {
+                SuspendMovementDesyncInput();
+                return true;
+            }
+
+            if (_reverseDiagonalRecovery.IsActive)
+            {
+                var result = _reverseDiagonalRecovery.Tick(x, y);
+                if (result == RecoveryResult.InProgress)
+                    ApplyCameraBearing(_reverseDiagonalRecovery.CurrentBearingDeg);
+                else if (result == RecoveryResult.Recovered)
+                {
+                    StopMoving();
+                    RearmMovementDesyncLeg();
+                    _log("[MovementDesync] Unstuck moved the character. Retrying the current leg.");
+                }
+                else
+                    return TryMovementDesyncFallback($"unstuck failed near ({target.X:F1}, {target.Y:F1})");
+                return true;
+            }
+
             if (!_movementDesyncProgressAt.HasValue || distance < _movementDesyncBestDistance - 0.1f)
             {
                 _movementDesyncProgressAt = now;
                 _movementDesyncBestDistance = distance;
             }
-            else if (now - _movementDesyncProgressAt.Value >= TimeSpan.FromSeconds(DesyncLegTimeoutSeconds))
+            else if (now.Value - _movementDesyncProgressAt.Value >= TimeSpan.FromSeconds(DesyncLegTimeoutSeconds))
             {
-                return HoldMovementDesync($"no progress towards ({target.X:F1},{target.Y:F1})");
+                if (_movementDesyncUnstuckUsed)
+                    return TryMovementDesyncFallback($"no progress after unstuck towards ({target.X:F1}, {target.Y:F1})");
+
+                _movementDesyncUnstuckUsed = true;
+                StopMoving();
+                _log($"[MovementDesync] Starting unstuck after no progress towards ({target.X:F1}, {target.Y:F1}).");
+                _reverseDiagonalRecovery.Start(x, y, target.X, target.Y, null, null);
+                ApplyCameraBearing(_reverseDiagonalRecovery.CurrentBearingDeg);
+                return true;
             }
 
-            token.ThrowIfCancellationRequested();
             MoveTowards(x, y, target.X, target.Y, ResolveSteeringMode(target.SteeringMode, _steeringMode));
+            return true;
+        }
+
+        private void SuspendMovementDesyncInput()
+        {
+            if (!_movementDesyncActive)
+                return;
+
+            if (_reverseDiagonalRecovery.IsActive)
+            {
+                _reverseDiagonalRecovery.Stop();
+                _movementDesyncUnstuckUsed = false;
+                RearmMovementDesyncLeg();
+            }
+            StopMoving();
+            _movementDesyncProgressAt = null;
+        }
+
+        private bool TryMovementDesyncFallback(string reason)
+        {
+            if (_movementDesyncRoute is not { Count: > 1 } route)
+                return HoldMovementDesync(reason);
+
+            // The final tile is already part of the return route. If the detour is blocked,
+            // give that tile one direct approach, with its own progress and recovery budget.
+            var destination = route.Last();
+            StopMoving();
+            route.Clear();
+            route.Enqueue(destination);
+            ResetMovementDesyncLeg();
+            _log($"[MovementDesync] Route leg blocked ({reason}). Trying the requested tile directly.");
             return true;
         }
 
@@ -152,6 +210,12 @@ namespace DriverScanTester.Services
 
         private void ResetMovementDesyncLeg()
         {
+            _movementDesyncUnstuckUsed = false;
+            RearmMovementDesyncLeg();
+        }
+
+        private void RearmMovementDesyncLeg()
+        {
             _movementDesyncBestDistance = float.PositiveInfinity;
             _movementDesyncProgressAt = null;
             ClearStartCameraAngleApplication();
@@ -161,6 +225,7 @@ namespace DriverScanTester.Services
 
         private bool HoldMovementDesync(string reason)
         {
+            _reverseDiagonalRecovery.Stop();
             StopMoving();
             _movementDesyncFailed = true;
             _log($"[MovementDesync] Return failed ({reason}). Route held.");
@@ -176,6 +241,8 @@ namespace DriverScanTester.Services
                 return;
             }
 
+            _reverseDiagonalRecovery.Stop();
+            StopMoving();
             _loopForward = _movementDesyncForward;
             _finalStandbyActive = false;
             _initialResyncDone = true;

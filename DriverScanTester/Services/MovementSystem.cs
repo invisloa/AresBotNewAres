@@ -4423,6 +4423,7 @@ namespace DriverScanTester.Services
         {
             if (token.IsCancellationRequested)
             {
+                SuspendMovementDesyncInput();
                 ClearExpTrail();
                 CancelDotOpening("operation cancelled");
                 // A cancelled tick must never leave the CombatGate return holding W, the turn
@@ -4504,9 +4505,17 @@ namespace DriverScanTester.Services
             // recovery before any loot/combat/recovery routine below can delay it.
             // ExpectedMap = 0 keeps the legacy multi-map travel behavior untouched.
             if (ExpectedMap > 0 && !EvaluateRouteMapGuard())
+            {
+                SuspendMovementDesyncInput();
                 return;
+            }
 
-            if (!_repotHelper.IsReportAndGoBackActive && TickMovementDesyncReturn(token))
+            if (_repotHelper.IsReportAndGoBackActive)
+            {
+                if (_movementDesyncActive && _reverseDiagonalRecovery.IsActive)
+                    SuspendMovementDesyncInput();
+            }
+            else if (TickMovementDesyncReturn(token))
                 return;
 
             if (_isWaypointSpecialRecoveryActive || _waypointMobRecovery?.IsActive == true)

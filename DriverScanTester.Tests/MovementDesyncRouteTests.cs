@@ -119,6 +119,82 @@ public sealed class MovementDesyncRouteTests
         Assert.DoesNotContain(logs, line => line.Contains("Return succeeded"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BlockedWaypointUsesUnstuckAndFallsBackToTheChatTile(bool reachesChatTile)
+    {
+        Waypoint[] path = [Point(10, 0), Point(30, 0), Point(50, 0)];
+        var memory = new SimulatedPlayer { X = 45, Y = 7 };
+        var logs = new List<string>();
+        var warnings = new Queue<MovementDesyncInfo>();
+        var clock = new ManualTimeProvider();
+        var movement = new TestMovement(memory.Create(), path, logs.Add)
+        {
+            PauseController = new BotPauseController(clock),
+            DequeueMovementDesync = (out MovementDesyncInfo result) => warnings.TryDequeue(out result!)
+        };
+        void Warn(short x = 12) => warnings.Enqueue(new MovementDesyncInfo(x, 2, "warning fixture", DateTime.UtcNow));
+        Task Tick() => movement.Update(CancellationToken.None);
+
+        var recovery = (ReverseDiagonalRecovery)Field("_reverseDiagonalRecovery").GetValue(movement)!;
+        var stageStartedAt = typeof(ReverseDiagonalRecovery).GetField("_stageStartTime", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        async Task ExhaustRecovery()
+        {
+            Assert.True(recovery.IsActive);
+            for (int attempt = 0; attempt < BotConstants.ReverseDiagonal.MaxAttempts; attempt++)
+            {
+                Warn();
+                stageStartedAt.SetValue(recovery, DateTime.Now.AddSeconds(-1));
+                int presses = movement.ForwardPresses;
+                await Tick();
+                Assert.Equal(presses + 1, movement.ForwardPresses);
+                stageStartedAt.SetValue(recovery, DateTime.Now.AddSeconds(-1));
+                await Tick();
+            }
+            Assert.False(recovery.IsActive);
+        }
+
+        Warn();
+        await Tick();
+        clock.Advance(TimeSpan.FromSeconds(12));
+        await Tick();
+        await ExhaustRecovery();
+        Assert.Contains(logs, line => line.Contains("Trying the requested tile directly"));
+
+        if (reachesChatTile)
+        {
+            memory.X = 12;
+            memory.Y = 2;
+            await Tick();
+            Assert.Contains(logs, line => line.Contains("Return succeeded at (12,2)"));
+            Assert.False(movement.IsMovementDesyncReturnActive);
+            Assert.False(movement.IsRecoveryInputOwnershipActive);
+            return;
+        }
+
+        await Tick();
+        clock.Advance(TimeSpan.FromSeconds(12));
+        await Tick();
+        await ExhaustRecovery();
+        Assert.Single(logs, line => line.Contains("Return failed"));
+        int pressesAfterFailure = movement.ForwardPresses;
+        for (int i = 0; i < 3; i++)
+        {
+            Warn();
+            clock.Advance(TimeSpan.FromSeconds(15));
+            await Tick();
+        }
+        Assert.Equal(pressesAfterFailure, movement.ForwardPresses);
+        Assert.Equal(2, logs.Count(line => line.Contains("Starting unstuck")));
+        Assert.Single(logs, line => line.Contains("OnlyMove return"));
+
+        Warn(13);
+        await Tick();
+        Assert.Contains(logs, line => line.Contains("then (13,2)"));
+    }
+
     private static FieldInfo Field(string name) =>
         typeof(MovementSystem).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
 
@@ -129,12 +205,25 @@ public sealed class MovementDesyncRouteTests
         : MovementSystem(memory, log, path[^1].X, path[^1].Y, MovementPrecision.Medium,
             customPath: path.ToList(), loopPath: true)
     {
+        internal int ForwardPresses { get; private set; }
         protected override bool IsAutoBuffGameForeground() => true;
-        protected override void SendSyntheticForwardKeyEvent(bool keyUp) { }
+        protected override void SendSyntheticForwardKeyEvent(bool keyUp)
+        {
+            if (!keyUp)
+                ForwardPresses++;
+        }
         protected override void SendSyntheticBackwardKeyEvent(bool keyUp) { }
         protected override void SendTurnKeyEvent(bool leftA, bool keyUp) { }
         protected override void SendSkillThreeKeyEvent(bool keyUp) { }
         protected override void SendSkillFourKeyEvent(bool keyUp) { }
+    }
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _timestamp;
+        internal void Advance(TimeSpan duration) => _timestamp += duration.Ticks;
     }
 
     private sealed class SimulatedPlayer
