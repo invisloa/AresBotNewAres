@@ -549,10 +549,11 @@ namespace DriverScanTester.Services
                 {
                     // A confirmed death is handed to the coordinator's death recovery, never to a
                     // global shutdown. The heal monitor latches one notification per death episode.
+                    Profile = _profile,
                     PlayerDeathDetected = NotifyPlayerDeathDetected
                 };
-                HealManaSystem.Threshold2 = (short)Math.Clamp(_profile.MinMana, 0, short.MaxValue);
-                _log($"[HealMana] Auto-drink enabled: HP < {healSystem.HpThreshold} → key 1, Mana < {HealManaSystem.Threshold2} → key 2.");
+                var (hpThreshold, manaThreshold) = healSystem.GetPotionThresholds();
+                _log($"[HealMana] Auto-drink enabled: HP < {hpThreshold} → key 1, Mana < {manaThreshold} → key 2.");
 
                 _autoBuffController = AutoBuffController.Create(_profile, _log);
                 // ── Map-based startup action detection (exactly once per explicit start) ──

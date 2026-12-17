@@ -143,6 +143,8 @@ namespace DriverScanTester.ViewModels
                 {
                     OnPropertyChanged(nameof(HasProfile));
                     OnPropertyChanged(nameof(RepotSettingsScope));
+                    OnPropertyChanged(nameof(HpPotionPercent));
+                    OnPropertyChanged(nameof(ManaPotionPercent));
                     OnPropertyChanged(nameof(ProfileName));
                     OnPropertyChanged(nameof(MinHpPotions));
                     OnPropertyChanged(nameof(MinManaPotions));
@@ -358,12 +360,56 @@ namespace DriverScanTester.ViewModels
             set
             {
                 if (!SetProperty(ref _selectedRepotClass, value)) return;
+                OnPropertyChanged(nameof(HpPotionPercent));
+                OnPropertyChanged(nameof(ManaPotionPercent));
                 foreach (string property in new[] { nameof(MinHpPotions), nameof(MinManaPotions),
                     nameof(MaxWeightPercent), nameof(MaxWeightValue), nameof(MaxWeightValueEditable),
                     nameof(MinMana), nameof(HpBuyTarget),
                     nameof(ManaBuyTarget), nameof(RedBuyTarget), nameof(WhiteBuyTarget), nameof(RepotSettingsScope) })
                     OnPropertyChanged(property);
             }
+        }
+
+        public int? HpPotionPercent
+        {
+            get => SelectedRepotClass == PlayerClass.Unknown
+                ? CurrentProfile?.HpPotionPercent
+                : EditedPotionUseSettings?.HpPotionPercent;
+            set => SetPotionUseValue(p => p.HpPotionPercent = value, s => s.HpPotionPercent = value, value);
+        }
+
+        public int? ManaPotionPercent
+        {
+            get => SelectedRepotClass == PlayerClass.Unknown
+                ? CurrentProfile?.ManaPotionPercent
+                : EditedPotionUseSettings?.ManaPotionPercent;
+            set => SetPotionUseValue(p => p.ManaPotionPercent = value, s => s.ManaPotionPercent = value, value);
+        }
+
+        private PotionUseSettings? EditedPotionUseSettings =>
+            CurrentProfile?.PotionUseByClass?.GetValueOrDefault(SelectedRepotClass);
+
+        private void SetPotionUseValue(Action<BotProfile> setShared, Action<PotionUseSettings> setClass, int? value)
+        {
+            if (CurrentProfile == null)
+                return;
+
+            if (value is < 0 or > 100)
+                throw new ArgumentOutOfRangeException(nameof(value), "Enter a percentage from 0 to 100.");
+
+            if (SelectedRepotClass == PlayerClass.Unknown)
+            {
+                setShared(CurrentProfile);
+                return;
+            }
+
+            var settings = EditedPotionUseSettings ?? new PotionUseSettings();
+            setClass(settings);
+            CurrentProfile.PotionUseByClass ??= new();
+            if (settings.HpPotionPercent == null && settings.ManaPotionPercent == null)
+                CurrentProfile.PotionUseByClass.Remove(SelectedRepotClass);
+            else
+                CurrentProfile.PotionUseByClass[SelectedRepotClass] = settings;
         }
 
         public string RepotSettingsScope => SelectedRepotClass == PlayerClass.Unknown

@@ -40,6 +40,19 @@ namespace DriverScanTester.Models
         /// Repot is only triggered at/below this value when mana potions are exhausted.</summary>
         public int MinMana { get; set; } = BotConstants.Repot.DefaultMinMana;
 
+        public int? HpPotionPercent { get; set; }
+        public int? ManaPotionPercent { get; set; }
+        public Dictionary<PlayerClass, PotionUseSettings> PotionUseByClass { get; set; } = new();
+
+        public (int? Hp, int? Mana) GetPotionUsePercentages(PlayerClass playerClass)
+        {
+            if (IsRepotClass(playerClass) && PotionUseByClass != null &&
+                PotionUseByClass.TryGetValue(playerClass, out var settings) && settings != null)
+                return (settings.HpPotionPercent ?? HpPotionPercent, settings.ManaPotionPercent ?? ManaPotionPercent);
+
+            return (HpPotionPercent, ManaPotionPercent);
+        }
+
         // --- Potion buy targets (override RepotSystem defaults) ---
         /// <summary>Target count for HP potions (buy up to this many).</summary>
         public int HpBuyTarget { get; set; } = BotConstants.Repot.HpBuyTarget;

@@ -1,5 +1,6 @@
 {
   "Name": "3 Hershal Castle LOOT",
+  "HpPotionPercent": 75,
   "FlowSteps": [
     {
       "Type": 1,

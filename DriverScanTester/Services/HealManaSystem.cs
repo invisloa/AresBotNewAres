@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using DriverScanTester.Models;
 
 namespace DriverScanTester.Services
 {
@@ -67,6 +68,33 @@ namespace DriverScanTester.Services
             _getAttachedHpThreshold = getAttachedHpThreshold ?? (static () => BotConstants.HealMana.HpThreshold);
         }
 
+        internal BotProfile? Profile { get; init; }
+
+        internal (short Hp, short Mana) GetPotionThresholds()
+        {
+            short hp = HpThreshold;
+            var profile = Profile;
+            if (profile == null)
+                return (hp, Threshold2);
+
+            short mana = (short)Math.Clamp(profile.MinMana, 0, short.MaxValue);
+            if (profile.HpPotionPercent == null && profile.ManaPotionPercent == null &&
+                profile.PotionUseByClass is not { Count: > 0 })
+                return (hp, mana);
+
+            var percentages = profile.GetPotionUsePercentages(_memoryService.GetPlayerClass());
+            if (percentages.Hp == null && percentages.Mana == null)
+                return (hp, mana);
+
+            var maxStats = _memoryService.GetMaxHpMana();
+            if (percentages.Hp is >= 0 and <= 100 && maxStats.MaxHpReadSucceeded && maxStats.MaxHp > 0)
+                hp = (short)Math.Ceiling(maxStats.MaxHp * percentages.Hp.Value / 100.0);
+            if (percentages.Mana is >= 0 and <= 100 && maxStats.MaxManaReadSucceeded && maxStats.MaxMana > 0)
+                mana = (short)Math.Ceiling(maxStats.MaxMana * percentages.Mana.Value / 100.0);
+
+            return (hp, mana);
+        }
+
         public async Task Update(CancellationToken token)
         {
             try
@@ -114,10 +142,12 @@ namespace DriverScanTester.Services
                     _unconfirmedZeroHpLogged = false;
                 }
 
+                var (hpThreshold, manaThreshold) = GetPotionThresholds();
+
                 // --- Logic for '2' ---
                 // Slot reserve: the last mana potion is never drunk — one must stay
                 // so the inventory slot keeps its place.
-                if (val2.HasValue && val2.Value < Threshold2)
+                if (val2.HasValue && val2.Value < manaThreshold)
                 {
                     if (_memoryService.GetManaPotionCount() <= BotConstants.Repot.PotionSlotReserve)
                     {
@@ -151,14 +181,13 @@ namespace DriverScanTester.Services
                 else
                 {
                     _manaReserveLogged = false;
-                    if (val2.HasValue && val2.Value >= Threshold2)
+                    if (val2.HasValue && val2.Value >= manaThreshold)
                         _manaLastHandledLowValue = null;
                 }
 
                 // --- Logic for '1' ---
                 // Slot reserve: the last HP potion is never drunk — one must stay
                 // so the inventory slot keeps its place.
-                short hpThreshold = HpThreshold;
                 if (val1.HasValue && val1.Value < hpThreshold)
                 {
                     if (_memoryService.GetHpPotionCount() <= BotConstants.Repot.PotionSlotReserve)

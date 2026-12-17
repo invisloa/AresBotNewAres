@@ -1,5 +1,6 @@
 {
   "Name": "3 Hershal EXP",
+  "HpPotionPercent": 75,
   "FlowSteps": [
     {
       "Type": 1,
@@ -122,7 +123,19 @@
   "ManaBuyTarget": 33,
   "RedBuyTarget": 3,
   "WhiteBuyTarget": 3,
-  "RepotSettingsByClass": {},
+  "RepotSettingsByClass": {
+    "Archer": {
+      "MinHpPotions": 4,
+      "MinManaPotions": 4,
+      "MaxWeightRatio": 0.85,
+      "MaxWeightValue": 0,
+      "MinMana": 100,
+      "HpBuyTarget": 999,
+      "ManaBuyTarget": 55,
+      "RedBuyTarget": 3,
+      "WhiteBuyTarget": 3
+    }
+  },
   "DotOpeningByClass": {
     "Archer": {
       "Enabled": true,

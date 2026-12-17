@@ -341,6 +341,19 @@ namespace DriverScanTester.Services
                 }
             }
 
+            if (profile.HpPotionPercent is < 0 or > 100 || profile.ManaPotionPercent is < 0 or > 100)
+                errors.Add("Shared potion use percentages must be between 0 and 100.");
+            if (profile.PotionUseByClass != null)
+            {
+                foreach (var (playerClass, settings) in profile.PotionUseByClass)
+                {
+                    if (!BotProfile.IsRepotClass(playerClass) || settings == null)
+                        errors.Add($"Invalid potion use settings for {playerClass}.");
+                    else if (settings.HpPotionPercent is < 0 or > 100 || settings.ManaPotionPercent is < 0 or > 100)
+                        errors.Add($"{playerClass} potion use percentages must be between 0 and 100.");
+                }
+            }
+
             ValidateAutoBuffSettings(profile, errors);
 
             // --- Start position check / protection ---
