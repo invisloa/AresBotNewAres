@@ -158,7 +158,10 @@ public sealed class MovementDesyncRouteTests
 
         Warn();
         await Tick();
-        clock.Advance(TimeSpan.FromSeconds(12));
+        clock.Advance(TimeSpan.FromMilliseconds(4999));
+        await Tick();
+        Assert.False(recovery.IsActive);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
         await Tick();
         await ExhaustRecovery();
         Assert.Contains(logs, line => line.Contains("Trying the requested tile directly"));
@@ -175,7 +178,7 @@ public sealed class MovementDesyncRouteTests
         }
 
         await Tick();
-        clock.Advance(TimeSpan.FromSeconds(12));
+        clock.Advance(TimeSpan.FromSeconds(5));
         await Tick();
         await ExhaustRecovery();
         Assert.Single(logs, line => line.Contains("Return failed"));

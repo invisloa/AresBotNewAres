@@ -10,7 +10,7 @@ namespace DriverScanTester.Services
         internal bool IsMovementDesyncReturnActive => _movementDesyncActive;
 
         private readonly DateTime _movementRouteStartedAtUtc = DateTime.UtcNow;
-        private const int DesyncLegTimeoutSeconds = 12;
+        private const int DesyncLegTimeoutSeconds = 5;
         private volatile bool _movementDesyncActive;
         private MovementDesyncInfo? _movementDesync;
         private Queue<Waypoint>? _movementDesyncRoute;
