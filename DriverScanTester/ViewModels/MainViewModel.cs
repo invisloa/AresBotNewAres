@@ -565,10 +565,7 @@ namespace DriverScanTester.ViewModels
             token.ThrowIfCancellationRequested();
             if (maxHp.HasValue)
             {
-                short hpThreshold = (short)Math.Clamp(
-                    (int)Math.Round(maxHp.Value * BotConstants.HealMana.HpThresholdFraction),
-                    0,
-                    short.MaxValue);
+                short hpThreshold = CalculateHpPotionThreshold(maxHp.Value);
                 _attachedHpThreshold = hpThreshold;
                 OnPropertyChanged(nameof(HpPotionUseThresholdText));
                 result.LogLines.Add($"[HealMana] Max HP read: {maxHp.Value} -> threshold {hpThreshold}.");
@@ -593,6 +590,39 @@ namespace DriverScanTester.ViewModels
             }
 
             return result;
+        }
+
+        private static short CalculateHpPotionThreshold(int maxHp)
+            => (short)Math.Clamp((int)Math.Round(maxHp * BotConstants.HealMana.HpThresholdFraction),
+                0, short.MaxValue);
+
+        // Max HP may be unavailable at attach while the character is still loading.
+        // Read once when healing starts, after the character has loaded.
+        private Func<short> CreateHpPotionThresholdProvider(GameMemoryService memoryService)
+        {
+            bool initialized = false;
+            uint attachedPid = _attachedPid;
+            return () =>
+            {
+                if (initialized || !_isAttached || _attachedPid != attachedPid)
+                    return _attachedHpThreshold;
+
+                initialized = true;
+                MaxHpManaReadResult stats = memoryService.GetMaxHpMana();
+                if (!stats.MaxHpReadSucceeded || stats.MaxHp <= 0)
+                    return _attachedHpThreshold;
+
+                short threshold = CalculateHpPotionThreshold(stats.MaxHp);
+                if (threshold != _attachedHpThreshold)
+                {
+                    _attachedHpThreshold = threshold;
+                    Application.Current?.Dispatcher?.InvokeAsync(() =>
+                        OnPropertyChanged(nameof(HpPotionUseThresholdText)));
+                    AppendBotLog($"[HealMana] Max HP read: {stats.MaxHp} -> threshold {threshold}.");
+                }
+
+                return _attachedHpThreshold;
+            };
         }
 
         private static string FormatMaxHpManaReadDiagnostic(int attempt, int maxAttempts, MaxHpManaReadResult read)
@@ -820,8 +850,8 @@ namespace DriverScanTester.ViewModels
             _movementBotTask = Task.Run(() => MovementBotLoop(token, movementForTask, cameraControllerForTask), token);
             AppendBotLog($"Bot started with Custom Route ({path.Count} points). Loop: {loop}");
 
-            // 4. Start Heal/Mana using the thresholds initialized on attach.
-            _healManaSystem = new HealManaSystem(memoryService, AppendBotLog, () => _attachedHpThreshold)
+            // 4. Start Heal/Mana with the max-HP threshold.
+            _healManaSystem = new HealManaSystem(memoryService, AppendBotLog, CreateHpPotionThresholdProvider(memoryService))
             {
                 PlayerDeathDetected = HandleStandalonePlayerDeath
             };
@@ -3915,7 +3945,7 @@ namespace DriverScanTester.ViewModels
             AresProcessIdentity? workflowClient = _attachedGameClient;
             _workflowCoordinator = new BotWorkflowCoordinator(
                 memoryService, repotSystem, repotDetector, pathLoader, pathRunner, operationRunner,
-                profile, AppendBotLog, FocusGameWindow, positionSync, () => _attachedHpThreshold)
+                profile, AppendBotLog, FocusGameWindow, positionSync, CreateHpPotionThresholdProvider(memoryService))
             {
                 PauseController = PauseController,
                 RecoverRuntimeFailures = workflowClient != null,
@@ -5599,7 +5629,7 @@ namespace DriverScanTester.ViewModels
                             _workflowCoordinator?.IsRunning != true)
                             Interlocked.Exchange(ref _gameFailureStopHandled, 0);
                         Interlocked.Exchange(ref _standalonePlayerDeathHandled, 0);
-                        _healManaSystem = new HealManaSystem(memoryService, AppendBotLog, () => _attachedHpThreshold)
+                        _healManaSystem = new HealManaSystem(memoryService, AppendBotLog, CreateHpPotionThresholdProvider(memoryService))
                         {
                             PlayerDeathDetected = HandleStandalonePlayerDeath
                         };

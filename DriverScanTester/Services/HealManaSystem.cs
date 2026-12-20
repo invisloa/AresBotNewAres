@@ -190,7 +190,8 @@ namespace DriverScanTester.Services
                 // so the inventory slot keeps its place.
                 if (val1.HasValue && val1.Value < hpThreshold)
                 {
-                    if (_memoryService.GetHpPotionCount() <= BotConstants.Repot.PotionSlotReserve)
+                    int availablePotions = _memoryService.GetHpPotionCount() - BotConstants.Repot.PotionSlotReserve;
+                    if (availablePotions <= 0)
                     {
                         if (!_hpReserveLogged)
                         {
@@ -207,8 +208,25 @@ namespace DriverScanTester.Services
                             // Record before awaiting so a repeated read of the same stale
                             // value cannot issue a second keypress.
                             _hpLastHandledLowValue = val1.Value;
-                            _log($"Threshold met for key 1. Value: {val1.Value}. Pressing key.");
-                            await PressKey(VK_1, SCAN_CODE_1, token);
+                            int potionCount = 1;
+                            if (val1.Value * 100 < hpThreshold * 30)
+                                potionCount = 3;
+                            else if (val1.Value * 100 < hpThreshold * 50)
+                                potionCount = 2;
+
+                            potionCount = Math.Min(potionCount, availablePotions);
+                            _log($"Threshold met for key 1. Value: {val1.Value}, limit: {hpThreshold}. Pressing key {potionCount} time(s).");
+                            for (int i = 0; i < potionCount; i++)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                if (i > 0)
+                                {
+                                    await Task.Delay(BotConstants.Keyboard.PressKeyGapMs, token);
+                                    if (_memoryService.GetHpPotionCount() <= BotConstants.Repot.PotionSlotReserve)
+                                        break;
+                                }
+                                await PressKey(VK_1, SCAN_CODE_1, token);
+                            }
                         }
                         else if (_hpLastHandledLowValue.HasValue &&
                                  val1.Value > _hpLastHandledLowValue.Value)
