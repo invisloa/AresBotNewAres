@@ -157,6 +157,7 @@ namespace DriverScanTester.ViewModels
                     OnPropertyChanged(nameof(RedBuyTarget));
                     OnPropertyChanged(nameof(WhiteBuyTarget));
                     OnPropertyChanged(nameof(DryRunRepot));
+                    OnPropertyChanged(nameof(StorageHouseEnabled));
                     OnPropertyChanged(nameof(LootPriority));
                     OnPropertyChanged(nameof(DisableAllLoot));
                     OnPropertyChanged(nameof(EnableManaRegen));
@@ -587,6 +588,19 @@ namespace DriverScanTester.ViewModels
             set { if (CurrentProfile != null) { CurrentProfile.DryRunRepot = value; OnPropertyChanged(); } }
         }
 
+        public bool StorageHouseEnabled
+        {
+            get => CurrentProfile?.StorageHouseEnabled ?? false;
+            set
+            {
+                if (CurrentProfile == null)
+                    return;
+
+                CurrentProfile.StorageHouseEnabled = value;
+                OnPropertyChanged();
+            }
+        }
+
         /// <summary>
         /// Loot-priority mode: when enabled during the ExpLoop step, looting outranks
         /// combat and waypoint movement.
@@ -977,6 +991,8 @@ namespace DriverScanTester.ViewModels
                 ExpectedDestinationMapNumber = s.ExpectedDestinationMapNumber,
                 OperationName = s.OperationName ?? "",
                 SelectRepotRouteByStartPosition = s.SelectRepotRouteByStartPosition,
+                GoToStorageHouse = s.Type == BotFlowStepType.Repot ? BuildStorageRoute(s.GoToStorageHouse) : null,
+                GoOutFromStorageHouse = s.Type == BotFlowStepType.Repot ? BuildStorageRoute(s.GoOutFromStorageHouse) : null,
                 RepotPaths = s.RepotPaths
                     .Select(rp => new BotRouteStep
                     {
@@ -1123,6 +1139,39 @@ namespace DriverScanTester.ViewModels
             CommandManager.InvalidateRequerySuggested();
         }
 
+        private static BotRouteStep? BuildStorageRoute(BotRouteStepViewModel route)
+        {
+            if (string.IsNullOrWhiteSpace(route.PathFile))
+                return null;
+
+            return new BotRouteStep
+            {
+                PathFile = route.PathFile,
+                StartDelayMs = route.StartDelayMs,
+                StartMapNumber = route.StartMapNumber,
+                StartCheckEnabled = route.StartCheckEnabled,
+                StartPositionX = route.StartPositionX,
+                StartPositionY = route.StartPositionY,
+                ProtectionMapNumber = route.ProtectionMapNumber,
+                StartPositionTolerance = route.StartPositionTolerance
+            };
+        }
+
+        private static void LoadStorageRoute(BotRouteStepViewModel target, BotRouteStep? route)
+        {
+            if (route == null)
+                return;
+
+            target.PathFile = route.PathFile ?? "";
+            target.StartDelayMs = route.StartDelayMs;
+            target.StartMapNumber = route.StartMapNumber;
+            target.StartCheckEnabled = route.StartCheckEnabled;
+            target.StartPositionX = route.StartPositionX;
+            target.StartPositionY = route.StartPositionY;
+            target.ProtectionMapNumber = route.ProtectionMapNumber;
+            target.StartPositionTolerance = route.StartPositionTolerance;
+        }
+
         private void RefreshPaths()
         {
             // Capture every configured path string before clearing the list. Clearing a
@@ -1133,6 +1182,8 @@ namespace DriverScanTester.ViewModels
                 {
                     Step = s,
                     Path = s.PathFile,
+                    GoToStorageHouse = s.GoToStorageHouse.PathFile,
+                    GoOutFromStorageHouse = s.GoOutFromStorageHouse.PathFile,
                     RepotPaths = s.RepotPaths.Select(rp => rp.PathFile).ToList(),
                     Routes = s.Routes.Select(rp => rp.PathFile).ToList()
                 })
@@ -1157,6 +1208,8 @@ namespace DriverScanTester.ViewModels
             foreach (var captured in flowStepPaths)
             {
                 captured.Step.PathFile = captured.Path;
+                captured.Step.GoToStorageHouse.PathFile = captured.GoToStorageHouse;
+                captured.Step.GoOutFromStorageHouse.PathFile = captured.GoOutFromStorageHouse;
                 for (int i = 0; i < captured.RepotPaths.Count && i < captured.Step.RepotPaths.Count; i++)
                     captured.Step.RepotPaths[i].PathFile = captured.RepotPaths[i];
                 for (int i = 0; i < captured.Routes.Count && i < captured.Step.Routes.Count; i++)
@@ -1203,6 +1256,8 @@ namespace DriverScanTester.ViewModels
                     OperationName = step.OperationName ?? "",
                     SelectRepotRouteByStartPosition = step.SelectRepotRouteByStartPosition
                 };
+                LoadStorageRoute(vm.GoToStorageHouse, step.GoToStorageHouse);
+                LoadStorageRoute(vm.GoOutFromStorageHouse, step.GoOutFromStorageHouse);
                 foreach (var rp in step.RepotPaths ?? new List<BotRouteStep>())
                 {
                     vm.RepotPaths.Add(new BotRouteStepViewModel
@@ -1537,6 +1592,9 @@ namespace DriverScanTester.ViewModels
 
         /// <summary>Repot paths for a Repot step (cycled on each repot).</summary>
         public ObservableCollection<BotRouteStepViewModel> RepotPaths { get; } = new();
+
+        public BotRouteStepViewModel GoToStorageHouse { get; } = new();
+        public BotRouteStepViewModel GoOutFromStorageHouse { get; } = new();
 
         private bool _selectRepotRouteByStartPosition;
         public bool SelectRepotRouteByStartPosition

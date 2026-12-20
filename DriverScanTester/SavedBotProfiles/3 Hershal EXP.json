@@ -1,6 +1,5 @@
 {
   "Name": "3 Hershal EXP",
-  "HpPotionPercent": 75,
   "FlowSteps": [
     {
       "Type": 1,
@@ -119,6 +118,9 @@
   "MinManaPotions": 4,
   "MaxWeightRatio": 0.85,
   "MinMana": 100,
+  "HpPotionPercent": 75,
+  "ManaPotionPercent": null,
+  "PotionUseByClass": {},
   "HpBuyTarget": 100,
   "ManaBuyTarget": 33,
   "RedBuyTarget": 3,
@@ -131,9 +133,9 @@
       "MaxWeightValue": 0,
       "MinMana": 100,
       "HpBuyTarget": 999,
-      "ManaBuyTarget": 55,
-      "RedBuyTarget": 3,
-      "WhiteBuyTarget": 3
+      "ManaBuyTarget": 111,
+      "RedBuyTarget": 4,
+      "WhiteBuyTarget": 4
     }
   },
   "DotOpeningByClass": {

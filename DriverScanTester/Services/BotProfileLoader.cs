@@ -144,6 +144,12 @@ namespace DriverScanTester.Services
             if (string.IsNullOrWhiteSpace(profile.Name))
                 errors.Add("Profile name is empty.");
 
+            if (profile.StorageHouseEnabled &&
+                profile.FlowSteps?.Any(step => step?.Type == BotFlowStepType.Repot) != true)
+            {
+                errors.Add("Storage House: add a Repot step to use Storage House.");
+            }
+
             // --- Flow ---
             if (profile.FlowSteps == null || profile.FlowSteps.Count == 0)
             {
@@ -225,6 +231,11 @@ namespace DriverScanTester.Services
                             break;
 
                         case BotFlowStepType.Repot:
+                            if (profile.StorageHouseEnabled)
+                            {
+                                ValidateStorageRoute(errors, step.GoToStorageHouse, $"{stepLabel} Go to storage house");
+                                ValidateStorageRoute(errors, step.GoOutFromStorageHouse, $"{stepLabel} Go out from storage house");
+                            }
                             if (step.RepotPaths == null || step.RepotPaths.Count == 0)
                             {
                                 errors.Add($"{stepLabel}: repot step has no paths to the repot location. Add at least one.");
@@ -391,13 +402,10 @@ namespace DriverScanTester.Services
                     for (int r = 0; r < routes.Count; r++)
                     {
                         var route = routes[r];
-                        if (route == null || !route.StartCheckEnabled) continue;
+                        if (route == null) continue;
 
                         string routeLabel = $"Flow step {s + 1} route '{route.PathFile}'";
-                        if (route.ProtectionMapNumber <= 0)
-                            errors.Add($"{routeLabel}: start check enabled but protected map is 0. Set the map the player must be on after the start teleport (own per-route data).");
-                        if (route.StartPositionTolerance < 0)
-                            errors.Add($"{routeLabel}: start position tolerance cannot be negative.");
+                        ValidateRouteStartCheck(errors, route, routeLabel);
                     }
                 }
             }
@@ -512,7 +520,7 @@ namespace DriverScanTester.Services
         /// Validates one BotRouteStep: non-null step, non-empty PathFile, the referenced
         /// path existing in SavedPaths (with or without .json), and a nonnegative delay.
         /// </summary>
-        private void ValidatePathStep(List<string> errors, BotRouteStep step, string displayName)
+        private void ValidatePathStep(List<string> errors, BotRouteStep? step, string displayName)
         {
             if (step == null)
             {
@@ -536,6 +544,30 @@ namespace DriverScanTester.Services
             // values are invalid.
             if (step.StartMapNumber < 0)
                 errors.Add($"{displayName}: starting map number cannot be negative (0 means unspecified).");
+        }
+
+        private void ValidateStorageRoute(List<string> errors, BotRouteStep? route, string displayName)
+        {
+            if (route?.PathFile?.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                errors.Add($"{displayName}: enter a file name from SavedPaths.");
+                return;
+            }
+
+            ValidatePathStep(errors, route, displayName);
+            if (route != null)
+                ValidateRouteStartCheck(errors, route, displayName);
+        }
+
+        private static void ValidateRouteStartCheck(List<string> errors, BotRouteStep route, string displayName)
+        {
+            if (!route.StartCheckEnabled)
+                return;
+
+            if (route.ProtectionMapNumber <= 0)
+                errors.Add($"{displayName}: start check enabled but protected map is 0. Set the map the player must be on after the start teleport (own per-route data).");
+            if (route.StartPositionTolerance < 0)
+                errors.Add($"{displayName}: start position tolerance cannot be negative.");
         }
 
         /// <summary>

@@ -533,6 +533,91 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void StorageHouseRoutesAreRequiredOnlyWhenEnabled()
+        {
+            string pathFile = CreateTemporaryPathFile();
+            try
+            {
+                var loader = new BotProfileLoader(_ => { });
+                var profile = new BotProfile
+                {
+                    Name = "Storage House validation",
+                    FlowSteps = new List<BotFlowStep>
+                    {
+                        new()
+                        {
+                            Type = BotFlowStepType.Repot,
+                            RepotPaths = new List<BotRouteStep> { new() { PathFile = pathFile } }
+                        }
+                    }
+                };
+                var step = profile.FlowSteps[0];
+                step.GoOutFromStorageHouse = new BotRouteStep { PathFile = $"{Guid.NewGuid():N}.json" };
+
+                Assert.False(profile.StorageHouseEnabled);
+                Assert.DoesNotContain(loader.ValidateProfile(profile), error => error.Contains("storage house"));
+
+                profile.StorageHouseEnabled = true;
+                var errors = loader.ValidateProfile(profile);
+                Assert.Contains(errors, error => error.Contains("Go to storage house") && error.Contains("missing"));
+                Assert.Contains(errors, error => error.Contains("Go out from storage house") && error.Contains("not found"));
+
+                step.GoToStorageHouse = new BotRouteStep { PathFile = pathFile };
+                step.GoOutFromStorageHouse.PathFile = Path.GetFileNameWithoutExtension(pathFile);
+                Assert.DoesNotContain(loader.ValidateProfile(profile), error => error.Contains("storage house"));
+
+                step.GoToStorageHouse.PathFile = Path.Combine(SaveDirectory, pathFile);
+                step.GoOutFromStorageHouse.StartCheckEnabled = true;
+                step.GoOutFromStorageHouse.StartPositionTolerance = -1;
+                errors = loader.ValidateProfile(profile);
+                Assert.Contains(errors, error => error.Contains("Go to storage house") && error.Contains("file name from SavedPaths"));
+                Assert.Contains(errors, error => error.Contains("Go out from storage house") && error.Contains("protected map"));
+                Assert.Contains(errors, error => error.Contains("Go out from storage house") && error.Contains("tolerance"));
+
+                step.Type = BotFlowStepType.ExpLoop;
+                Assert.Contains(loader.ValidateProfile(profile), error => error.Contains("Storage House: add a Repot step"));
+            }
+            finally
+            {
+                File.Delete(Path.Combine(SaveDirectory, pathFile));
+            }
+        }
+
+        [Fact]
+        public void StorageHouseConfigurationSurvivesSavingAndLoading()
+        {
+            Directory.CreateDirectory(ProfileDirectory);
+            string name = $"StorageHouse_{Guid.NewGuid():N}";
+            string profilePath = Path.Combine(ProfileDirectory, name + ".json");
+            try
+            {
+                var loader = new BotProfileLoader(_ => { });
+                File.WriteAllText(profilePath, $$"""{"Name":"{{name}}","FlowSteps":[{"Type":0}]}""");
+                var legacyProfile = Assert.IsType<BotProfile>(loader.LoadProfile(name));
+                Assert.False(legacyProfile.StorageHouseEnabled);
+                Assert.Null(Assert.Single(legacyProfile.FlowSteps).GoToStorageHouse);
+
+                legacyProfile.StorageHouseEnabled = true;
+                var step = Assert.Single(legacyProfile.FlowSteps);
+                step.Type = BotFlowStepType.Repot;
+                step.GoToStorageHouse = new BotRouteStep { PathFile = "storage-in.json" };
+                step.GoOutFromStorageHouse = new BotRouteStep { PathFile = "storage-out.json" };
+                Assert.True(loader.SaveProfile(legacyProfile));
+
+                var savedProfile = Assert.IsType<BotProfile>(loader.LoadProfile(name));
+                Assert.True(savedProfile.StorageHouseEnabled);
+                var savedStep = Assert.Single(savedProfile.FlowSteps);
+                Assert.Equal("storage-in.json", savedStep.GoToStorageHouse?.PathFile);
+                Assert.Equal("storage-out.json", savedStep.GoOutFromStorageHouse?.PathFile);
+                Assert.Empty(savedStep.RepotPaths);
+            }
+            finally
+            {
+                File.Delete(profilePath);
+            }
+        }
+
+        [Fact]
         public void AProfileWithoutFlowStepsIsRejectedOnLoad()
         {
             string directory = ProfileDirectory;

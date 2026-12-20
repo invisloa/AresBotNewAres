@@ -171,6 +171,9 @@ namespace DriverScanTester.Models
         /// <summary>If true, skip the shop sequence and log "dry run".</summary>
         public bool DryRunRepot { get; set; } = false;
 
+        /// <summary>Visit Storage House after a repot detects high-value inventory.</summary>
+        public bool StorageHouseEnabled { get; set; }
+
         // --- Start position check (protection) ---
         /// <summary>
         /// When true, the workflow verifies the player is standing on the profile's

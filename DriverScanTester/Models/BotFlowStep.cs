@@ -130,5 +130,11 @@ namespace DriverScanTester.Models
         /// next path in this list, wrapping around, so the repot route is rotated.
         /// </summary>
         public List<BotRouteStep> RepotPaths { get; set; } = new();
+
+        /// <summary>Route from the repot location to Storage House.</summary>
+        public BotRouteStep? GoToStorageHouse { get; set; }
+
+        /// <summary>Route from Storage House back to the repot location.</summary>
+        public BotRouteStep? GoOutFromStorageHouse { get; set; }
     }
 }

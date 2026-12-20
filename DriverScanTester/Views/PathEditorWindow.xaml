@@ -526,6 +526,27 @@
                                         </CheckBox.Style>
                                     </CheckBox>
 
+                                    <StackPanel Margin="0,0,0,8">
+                                        <StackPanel.Style>
+                                            <Style TargetType="StackPanel">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding SelectedFlowStep.Type}" Value="Repot">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </StackPanel.Style>
+                                        <TextBlock Text="Go to storage house"/>
+                                        <ComboBox ItemsSource="{Binding AvailablePaths}" IsEditable="True" IsTextSearchEnabled="False" Margin="0,2,0,4"
+                                                  Text="{Binding SelectedFlowStep.GoToStorageHouse.PathFile, UpdateSourceTrigger=PropertyChanged}"
+                                                  AutomationProperties.Name="Go to storage house"/>
+                                        <TextBlock Text="Go out from storage house"/>
+                                        <ComboBox ItemsSource="{Binding AvailablePaths}" IsEditable="True" IsTextSearchEnabled="False" Margin="0,2,0,0"
+                                                  Text="{Binding SelectedFlowStep.GoOutFromStorageHouse.PathFile, UpdateSourceTrigger=PropertyChanged}"
+                                                  AutomationProperties.Name="Go out from storage house"/>
+                                    </StackPanel>
+
                                     <DataGrid ItemsSource="{Binding SelectedFlowStep.StepRoutes}"
                                               SelectedItem="{Binding SelectedFlowStep.SelectedStepRoute}"
                                               AutoGenerateColumns="False"
@@ -867,9 +888,13 @@
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
 
-                                    <CheckBox Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2" Content="Dry Run Repot"
-                                              IsChecked="{Binding DryRunRepot}" Margin="2" VerticalAlignment="Center"
-                                              ToolTip="Skip the actual sell/buy repot sequence (just log it)."/>
+                                    <StackPanel Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2">
+                                        <CheckBox Content="Dry Run Repot"
+                                                  IsChecked="{Binding DryRunRepot}" Margin="2" VerticalAlignment="Center"
+                                                  ToolTip="Skip the actual sell/buy repot sequence (just log it)."/>
+                                        <CheckBox Content="Enable Storage House for this profile"
+                                                  IsChecked="{Binding StorageHouseEnabled}" Margin="2"/>
+                                    </StackPanel>
 
                                     <CheckBox Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" Content="Loot Priority (loot over attack)"
                                               IsChecked="{Binding LootPriority}" IsEnabled="{Binding LootPriorityEditable}" Margin="2" VerticalAlignment="Center"
