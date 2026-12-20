@@ -24,7 +24,10 @@ namespace DriverScanTester.Services
 
     public partial class GameMemoryService
     {
-        internal readonly record struct InventorySnapshot(int[] ItemTypes, int[] ItemCounts);
+        internal readonly record struct InventorySnapshot(
+            int[] ItemTypes,
+            int[] ItemCounts,
+            (byte Stat1, byte Stat2)[]? ItemStats = null);
 
         public delegate bool ReadMemoryDelegate(uint pid, ulong address, byte[] buffer, out uint bytesRead);
         public delegate bool WriteMemoryDelegate(uint pid, ulong address, byte[] buffer, out uint bytesWritten);
@@ -310,6 +313,7 @@ namespace DriverScanTester.Services
         private const int SellerWindowOffset1 = BotConstants.MemoryOffsets.SellerWindow1;
         private const int StorageWindowOffset1 = BotConstants.MemoryOffsets.StorageWindow1;
         private const int StorageWindowOffset2 = BotConstants.MemoryOffsets.StorageWindow2;
+        private const int StorageWindowOffset3 = BotConstants.MemoryOffsets.StorageWindow3;
         private const int InventoryWindowOffset1 = BotConstants.MemoryOffsets.InventoryWindow1;
         private const int InventoryWindowOffset2 = BotConstants.MemoryOffsets.InventoryWindow2;
         private const int InventoryCurrentTabOffset = BotConstants.MemoryOffsets.InventoryCurrentTab;
@@ -1650,10 +1654,10 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Captures all inventory slot item types and stack counts in one complete
-        /// read. A failed or partial read is not returned as an empty inventory.
+        /// Captures inventory slot types, counts and optionally stats in one complete read.
+        /// A failed or partial read is not returned as an empty inventory.
         /// </summary>
-        internal bool TryGetInventorySnapshot(out InventorySnapshot snapshot)
+        internal bool TryGetInventorySnapshot(out InventorySnapshot snapshot, bool includeItemStats = false)
         {
             snapshot = default;
             try
@@ -1671,6 +1675,7 @@ namespace DriverScanTester.Services
 
                 var itemTypes = new int[slotCount];
                 var itemCounts = new int[slotCount];
+                var itemStats = includeItemStats ? new (byte Stat1, byte Stat2)[slotCount] : null;
                 for (int i = 0; i < slotCount; i++)
                 {
                     int slotOffset = i * slotSize;
@@ -1678,9 +1683,11 @@ namespace DriverScanTester.Services
                     itemTypes[i] = itemType;
                     if (itemType != 0)
                         itemCounts[i] = buffer[slotOffset + 6];
+                    if (itemStats != null)
+                        itemStats[i] = (buffer[slotOffset + 2], buffer[slotOffset + 4]);
                 }
 
-                snapshot = new InventorySnapshot(itemTypes, itemCounts);
+                snapshot = new InventorySnapshot(itemTypes, itemCounts, itemStats);
                 return true;
             }
             catch
@@ -1776,14 +1783,13 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Gets the storage window address via UI chain (same pattern as shop window).
-        /// UNVERIFIED.
+        /// Gets the storage-specific window address through the UI root.
         /// </summary>
         private ulong TryGetStorageWindowAddress()
         {
             ulong uiWindow = GetUiWindowAddress();
             if (uiWindow == 0) return 0;
-            return ReadPointer(uiWindow + (ulong)BotConstants.MemoryOffsets.StorageWindow2M);
+            return ReadPointer(uiWindow + (ulong)StorageWindow2MOffset);
         }
 
         /// <summary>
@@ -1792,25 +1798,43 @@ namespace DriverScanTester.Services
         /// </summary>
         public int TryGetCurrentInventoryTab()
         {
-            // Read [[moduleBase + 0x4CDEE8] - 0x9]
             ulong ptr1 = ReadPointer(_moduleBase + BotConstants.MemoryOffsets.InventoryTabSelectedPtr);
             if (ptr1 == 0) return 0;
             ulong ptr2 = ReadPointer(ptr1 - (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub1);
             if (ptr2 == 0) return 0;
-            // Subtract 0x36B to get the final address, read byte
-            ulong finalAddr = ptr2 - (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub2;
-            return ReadByte(finalAddr);
+            return ReadByte(ptr2 - (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub2);
         }
 
         /// <summary>
-        /// Checks whether the storage window is currently open.
-        /// Uses old-bot offset pattern — UNVERIFIED.
+        /// Checks the visibility flags on the storage-specific window.
         /// </summary>
         public bool IsStorageOpen()
         {
             ulong storageWindow = TryGetStorageWindowAddress();
             if (storageWindow == 0) return false;
-            return ReadByte(storageWindow + (ulong)BotConstants.MemoryOffsets.StorageWindow1) == 1;
+            return IsStorageFlagSet(storageWindow, StorageWindowOffset1) ||
+                   IsStorageFlagSet(storageWindow, StorageWindowOffset2) ||
+                   IsStorageFlagSet(storageWindow, StorageWindowOffset3);
+        }
+
+        private bool IsStorageFlagSet(ulong storageWindow, int offset)
+            => TryReadByte(storageWindow + (ulong)offset, out byte value) && value == 1;
+
+        internal string DescribeStorageWindowState()
+        {
+            ulong uiWindow = GetUiWindowAddress();
+            ulong storageWindow = uiWindow == 0 ? 0 : ReadPointer(uiWindow + (ulong)StorageWindow2MOffset);
+            if (storageWindow == 0)
+                return $"uiRoot=0x{uiWindow:X}, storageWindow=unresolved, npcDialog={IsDialogOpen()}";
+
+            string ReadFlag(int offset) =>
+                TryReadByte(storageWindow + (ulong)offset, out byte value) ? value.ToString() : "unreadable";
+
+            return $"uiRoot=0x{uiWindow:X}, storageWindow=0x{storageWindow:X}, " +
+                $"primary+0x{StorageWindowOffset1:X}={ReadFlag(StorageWindowOffset1)}, " +
+                $"secondary+0x{StorageWindowOffset2:X}={ReadFlag(StorageWindowOffset2)}, " +
+                $"third+0x{StorageWindowOffset3:X}={ReadFlag(StorageWindowOffset3)}, " +
+                $"npcDialog={IsDialogOpen()}, inventoryOpen={IsInventoryOpen()}";
         }
 
         /// <summary>

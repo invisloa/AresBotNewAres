@@ -1328,11 +1328,154 @@ namespace DriverScanTester.Tests
             {
             }
 
-            public override Task RepotAsync(
+            public override Task<RepotInventoryResult> RepotAsync(
                 CancellationToken token,
                 Func<int, CancellationToken, Task>? delayAsync = null)
                 => throw new ShopWindowClosedException(
                     "Shop window closed before 'potion buy click for slot 1' (a missed click closed it).");
+        }
+
+        [Fact]
+        public async Task StorageEnabledWithoutDepositProcedureRejectsStartup()
+        {
+            var (coordinator, _, lines) = CreateCityStuckRecoveryHarness();
+            coordinator.ActiveProfile.StorageHouseEnabled = true;
+            bool started = false;
+
+            await coordinator.StartAsync(onStarted: () => started = true);
+
+            Assert.False(started);
+            Assert.Equal(BotPhase.Failed, coordinator.CurrentPhase);
+            Assert.Equal(BotWorkflowCoordinator.StartupEntryOutcome.Failed, coordinator.StartupEntryFailure);
+            Assert.Contains(lines, line => line.Contains("deposit procedure is not configured"));
+        }
+
+        [Theory]
+        [InlineData(true, true, true, false, false, false, 1, 2, true, false)]
+        [InlineData(true, true, true, false, true, false, 1, 3, true, false)]
+        [InlineData(true, true, false, false, false, false, 1, 1, false, false)]
+        [InlineData(true, true, true, true, false, false, 1, 1, false, false)]
+        [InlineData(true, true, true, false, false, true, 0, 1, false, false)]
+        [InlineData(true, false, true, false, false, false, 0, 1, true, false)]
+        [InlineData(false, true, true, false, false, false, 0, 1, true, false)]
+        [InlineData(true, true, true, false, false, false, 1, 1, false, true)]
+        public async Task StorageVisitSitsBetweenTwoFullRepots(
+            bool enabled, bool highValue, bool depositSucceeds, bool blockReturn, bool retryBuy, bool wrongReturnEndpoint,
+            int expectedDeposits, int expectedRepots, bool expectedAdvance, bool cancelDeposit)
+        {
+            string directory = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "SavedPaths"));
+            Directory.CreateDirectory(directory);
+            string[] routes = new[] { "repot", "storage-in", "storage-out" }
+                .Select(role => $"StorageVisit_{role}_{Guid.NewGuid():N}.json").ToArray();
+            try
+            {
+                foreach (string route in routes)
+                    File.WriteAllText(Path.Combine(directory, route),
+                        """{"Name":"storage-test","Points":[{"X":100,"Y":100,"Precision":2,"Mode":0,"ZoneRestriction":2}]}""");
+                if (wrongReturnEndpoint)
+                {
+                    File.WriteAllText(Path.Combine(directory, routes[2]),
+                        """{"Name":"storage-test","Points":[{"X":200,"Y":100,"Precision":2,"Mode":0,"ZoneRestriction":2}]}""");
+                }
+
+                var lines = new List<string>();
+                var events = new List<string>();
+                var simulation = new SimulatedGameMemory { InCity = true, X = 100, Y = 100 };
+                var memory = simulation.CreateMemory(lines.Add);
+                var pathRunner = new PathRunnerService(memory, lines.Add,
+                    enableWaypointSpecialRecoveries: false, steeringMode: MovementSteeringMode.DirectCamera);
+                var repot = new RecordingStorageRepotSystem(memory, lines.Add, events, highValue, retryBuy);
+                var step = new BotFlowStep
+                {
+                    Type = BotFlowStepType.Repot,
+                    RepotPaths = new List<BotRouteStep> { new() { PathFile = routes[0] } },
+                    GoToStorageHouse = new BotRouteStep { PathFile = routes[1] },
+                    GoOutFromStorageHouse = new BotRouteStep { PathFile = routes[2] }
+                };
+                var profile = new BotProfile
+                {
+                    Name = "storage test",
+                    StorageHouseEnabled = enabled,
+                    FlowSteps = new List<BotFlowStep> { step, new() { Type = BotFlowStepType.Repot } },
+                    HpBuyTarget = 0, ManaBuyTarget = 0, RedBuyTarget = 0, WhiteBuyTarget = 0
+                };
+                var operationContext = new OperationContext(memory, pathRunner, new ItemSellerService(memory, lines.Add),
+                    profile, lines.Add, () => { });
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var coordinator = new BotWorkflowCoordinator(
+                    memory, repot, new RepotDetectorService(lines.Add), new SavedPathLoader(lines.Add), pathRunner,
+                    new OperationRunnerService(operationContext, lines.Add), profile, lines.Add, () => { },
+                    CreateFastPositionSync(memory, lines))
+                {
+                    ShopClosedRestartDelayMs = 5,
+                    DropItemsToStorageHouseAsync = _ =>
+                    {
+                        Assert.Contains(lines, line => line.Contains(routes[1]) && line.Contains("starting route"));
+                        Assert.DoesNotContain(lines, line => line.Contains(routes[2]) && line.Contains("starting route"));
+                        events.Add("deposit");
+                        if (blockReturn)
+                            step.GoOutFromStorageHouse.StartMapNumber = simulation.Map + 1;
+                        if (cancelDeposit)
+                            timeout.Cancel();
+                        return Task.FromResult(depositSucceeds);
+                    }
+                };
+
+                if (cancelDeposit)
+                {
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                        () => RunRepotStepAsync(coordinator, step, timeout.Token));
+                    Assert.Equal(new[] { "repot", "deposit" }, events);
+                    Assert.DoesNotContain(lines, line => line.Contains(routes[2]) && line.Contains("starting route"));
+                    return;
+                }
+
+                bool advance = await RunRepotStepAsync(coordinator, step, timeout.Token);
+                if (retryBuy)
+                {
+                    Assert.False(advance);
+                    Assert.DoesNotContain(lines, line => line.Contains("Redirecting workflow to Repot step 2"));
+                    advance = await RunRepotStepAsync(coordinator, step, timeout.Token);
+                }
+
+                Assert.Equal(expectedAdvance, advance);
+                Assert.Equal(expectedDeposits, events.Count(entry => entry == "deposit"));
+                Assert.Equal(expectedRepots, events.Count(entry => entry == "repot"));
+                Assert.Equal("repot", events[0]);
+                if (expectedDeposits > 0)
+                    Assert.Equal("deposit", events[1]);
+                if (expectedRepots > 1)
+                    Assert.Contains(lines, line => line.Contains(routes[2]) && line.Contains("starting route"));
+                if (wrongReturnEndpoint)
+                    Assert.DoesNotContain(lines, line => line.Contains("starting route"));
+                if (!expectedAdvance)
+                    Assert.Equal(BotPhase.Failed, coordinator.CurrentPhase);
+            }
+            finally
+            {
+                foreach (string route in routes)
+                    File.Delete(Path.Combine(directory, route));
+            }
+        }
+
+        private sealed class RecordingStorageRepotSystem(
+            GameMemoryService memory, Action<string> log, List<string> events, bool highValue, bool retryBuy)
+            : RepotSystem(memory, log)
+        {
+            private int _calls;
+
+            public override Task<RepotInventoryResult> RepotAsync(
+                CancellationToken token,
+                Func<int, CancellationToken, Task>? delayAsync = null)
+            {
+                events.Add("repot");
+                if (++_calls == 2 && retryBuy)
+                    throw new ShopWindowClosedException("Test shop closure after storage.");
+
+                return Task.FromResult(highValue
+                    ? RepotInventoryResult.ItemsOutsideFirstRowFound
+                    : RepotInventoryResult.NoItemsOutsideFirstRow);
+            }
         }
 
         private static int GetMoveToRepotRetryCount(BotWorkflowCoordinator coordinator)
@@ -1353,7 +1496,7 @@ namespace DriverScanTester.Tests
 
             public int Calls => Volatile.Read(ref _calls);
 
-            public override Task RepotAsync(
+            public override Task<RepotInventoryResult> RepotAsync(
                 CancellationToken token,
                 Func<int, CancellationToken, Task>? delayAsync = null)
             {
@@ -1362,7 +1505,7 @@ namespace DriverScanTester.Tests
                     throw new ShopWindowClosedException(
                         "Shop window closed before 'potion buy click for slot 1' (a missed click closed it).");
                 }
-                return Task.CompletedTask;
+                return Task.FromResult(RepotInventoryResult.NoItemsOutsideFirstRow);
             }
         }
 

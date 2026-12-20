@@ -1083,11 +1083,12 @@ namespace DriverScanTester
             public const int InventoryOpen = 0xE8;
             public const int SellerWindow2M = 0xac;
             public const int InventoryWindow2M = 0x60;
-            public const int StorageWindow2M = 0x94;
+            public const int StorageWindow2M = 0x98;
             public const int ShopWindow2 = 0xd8;
             public const int SellerWindow1 = 0xc0;
-            public const int StorageWindow1 = 0xc0;
-            public const int StorageWindow2 = 0xd8;
+            public const int StorageWindow1 = 0xE8;
+            public const int StorageWindow2 = 0x100;
+            public const int StorageWindow3 = 0x104;
             public const int InventoryWindow1 = 0xc0;
             public const int InventoryWindow2 = 0xd8;
             public const int InventoryCurrentTab = 0x110;

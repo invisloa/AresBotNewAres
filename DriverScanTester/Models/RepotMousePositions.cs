@@ -139,6 +139,10 @@ namespace DriverScanTester.Models
         static readonly int storageFirstSlotY = 175;
         static readonly int storageColumns = 7;
 
+        // Storage option in the NPC dialogue, relative to the game window's outer top-left corner.
+        internal const int StorageDialogOptionX = 126;
+        internal const int StorageDialogOptionY = 459;
+
         public static (int X, int Y)[] itemSellPositions = ItemsInvArrPosInit(inventoryFirstSlotX, inventoryFirstSlotY, inventoryColumns, true);
         public static (int X, int Y)[] itemMoveFromStoragePositions = ItemsInvArrPosInit(storageFirstSlotX, storageFirstSlotY, storageColumns, false);
     }

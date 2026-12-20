@@ -1,6 +1,5 @@
 {
   "Name": "3 Hershal Castle LOOT",
-  "HpPotionPercent": 75,
   "FlowSteps": [
     {
       "Type": 1,
@@ -33,7 +32,27 @@
           "ProtectionMapNumber": 17,
           "StartPositionTolerance": 5
         }
-      ]
+      ],
+      "GoToStorageHouse": {
+        "PathFile": "3 Hershal Storage GO.json",
+        "StartDelayMs": 0,
+        "StartMapNumber": 0,
+        "StartCheckEnabled": false,
+        "StartPositionX": 0,
+        "StartPositionY": 0,
+        "ProtectionMapNumber": 0,
+        "StartPositionTolerance": 5
+      },
+      "GoOutFromStorageHouse": {
+        "PathFile": "3 Hershal Storage GO Back.json",
+        "StartDelayMs": 0,
+        "StartMapNumber": 0,
+        "StartCheckEnabled": false,
+        "StartPositionX": 0,
+        "StartPositionY": 0,
+        "ProtectionMapNumber": 0,
+        "StartPositionTolerance": 5
+      }
     },
     {
       "Type": 0,
@@ -66,7 +85,9 @@
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "",
       "SelectRepotRouteByStartPosition": false,
-      "RepotPaths": []
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 0,
@@ -89,7 +110,9 @@
       "ExpectedDestinationMapNumber": 67,
       "OperationName": "",
       "SelectRepotRouteByStartPosition": false,
-      "RepotPaths": []
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 3,
@@ -112,13 +135,18 @@
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "",
       "SelectRepotRouteByStartPosition": false,
-      "RepotPaths": []
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     }
   ],
   "MinHpPotions": 2,
   "MinManaPotions": 2,
   "MaxWeightRatio": 0.9,
   "MinMana": 100,
+  "HpPotionPercent": 75,
+  "ManaPotionPercent": null,
+  "PotionUseByClass": {},
   "HpBuyTarget": 155,
   "ManaBuyTarget": 33,
   "RedBuyTarget": 3,
@@ -202,6 +230,7 @@
     }
   },
   "DryRunRepot": false,
+  "StorageHouseEnabled": false,
   "EnableStartPositionCheck": false,
   "StartPositionX": 0,
   "StartPositionY": 0,

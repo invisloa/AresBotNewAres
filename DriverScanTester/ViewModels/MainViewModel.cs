@@ -3949,6 +3949,7 @@ namespace DriverScanTester.ViewModels
             {
                 PauseController = PauseController,
                 RecoverRuntimeFailures = workflowClient != null,
+                DropItemsToStorageHouseAsync = token => itemSeller.DropItemsToStorageHouseAsync(PauseController, token),
                 // A confirmed death is a recoverable workflow event owned by the coordinator:
                 // it waits five minutes, teleports to town and restarts the whole profile.
                 // It must never be routed into the global connection-failure stop.
@@ -4997,8 +4998,10 @@ namespace DriverScanTester.ViewModels
             });
         }
 
+        internal const string StorageDepositTestName = "DropItemsToStorageHouse";
+
         /// <summary>
-        /// Runs a named custom bot operation (see <see cref="BotOperations"/>) once,
+        /// Runs a named bot operation or a Tools diagnostic once,
         /// outside of the workflow, to test it from the Bot control panel.
         /// Builds the same service stack as <see cref="StartWorkflow"/> and uses the
         /// workflow's active profile when available (falls back to a default profile).
@@ -5014,7 +5017,11 @@ namespace DriverScanTester.ViewModels
                 AppendLog("[Operation Test] No operation selected.");
                 return false;
             }
-            if (!BotOperations.IsKnown(operationName))
+            BotOperations.OperationDelegate? diagnostic = operationName == StorageDepositTestName
+                ? (ctx, token) => Task.Run(
+                    () => ctx.ItemSeller.DropItemsToStorageHouseAsync(new BotPauseController(), token), token)
+                : null;
+            if (diagnostic == null && !BotOperations.IsKnown(operationName))
             {
                 AppendLog($"[Operation Test] Unknown operation '{operationName}'. Check the BotOperations.Operations registry.");
                 return false;
@@ -5090,7 +5097,10 @@ namespace DriverScanTester.ViewModels
             bool ok;
             try
             {
-                ok = await operationRunner.RunOnceAsync(operationName, cts.Token);
+                // Storage uses the scanner's own slow/fine calibration budgets.
+                ok = diagnostic == null
+                    ? await operationRunner.RunOnceAsync(operationName, cts.Token)
+                    : await diagnostic(operationContext, cts.Token);
             }
             finally
             {

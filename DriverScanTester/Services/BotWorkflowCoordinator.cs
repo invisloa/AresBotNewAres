@@ -171,6 +171,7 @@ namespace DriverScanTester.Services
         /// the town and then to the shop once more).
         /// </summary>
         private bool _hasRepotPoint;
+        private BotFlowStep? _repotStepWithStorageVisit;
         private int _repotPointMap;
         private float _repotPointX;
         private float _repotPointY;
@@ -325,6 +326,9 @@ namespace DriverScanTester.Services
         /// <see cref="PositionSyncService"/>. Returns true when the town was reached.
         /// </summary>
         public Func<CancellationToken, Task<bool>>? TownTeleportOverride { get; set; }
+
+        /// <summary>Deposits the items below the first inventory row and reports whether the deposit completed.</summary>
+        public Func<CancellationToken, Task<bool>>? DropItemsToStorageHouseAsync { get; set; }
 
         internal BotOperations.OperationDelegate? OperationOverride { get; set; }
 
@@ -537,6 +541,14 @@ namespace DriverScanTester.Services
                 RepotStartUnconfirmed = false;
                 _positionSync.Reset();
                 ResetDeathRecoveryState(createNewCancellationSource: true);
+
+                if (_profile.StorageHouseEnabled && !_profile.DryRunRepot && DropItemsToStorageHouseAsync == null)
+                {
+                    _log("[Storage House] The profile enables Storage House, but the deposit procedure is not configured.");
+                    StartupEntryFailure = StartupEntryOutcome.Failed;
+                    CurrentPhase = BotPhase.Failed;
+                    return;
+                }
 
                 _focusGameWindow();
                 _log("[Coordinator] Workflow started.");
@@ -915,6 +927,7 @@ namespace DriverScanTester.Services
 
         private void ResetStepExecution()
         {
+            _repotStepWithStorageVisit = null;
             _repotRouteRetry = null;
             _routeStartFailure = null;
             _startupRouteEntry = null;
@@ -1018,6 +1031,7 @@ namespace DriverScanTester.Services
 
                 if (advance)
                 {
+                    _repotStepWithStorageVisit = null;
                     _stepsAwaitingSuccessfulRetry.Remove(_flowIndex);
                     _flowIndex++;
                 }
@@ -1366,9 +1380,34 @@ namespace DriverScanTester.Services
             try
             {
                 ApplyClassRepotSettings();
-                await _repotSystem.RepotAsync(token, PausableDelayAsync);
+                var inventoryAfterRepot = await _repotSystem.RepotAsync(token, PausableDelayAsync);
                 _shopClosedRepotRestartCount = 0;
                 _log("[Repot] Repot completed.");
+                if (_profile.StorageHouseEnabled)
+                    _log($"[Repot] Inventory after repot: {inventoryAfterRepot}.");
+                else
+                    _log("[Repot] Storage House is disabled for this profile.");
+
+                if (_profile.StorageHouseEnabled && _repotStepWithStorageVisit != step &&
+                    inventoryAfterRepot == RepotInventoryResult.ItemsOutsideFirstRowFound && !IsDeathRecoveryRequested)
+                {
+                    using var storageCts = CancellationTokenSource.CreateLinkedTokenSource(
+                        token, DeathRecoveryCancellationToken);
+                    var storageToken = storageCts.Token;
+                    if (!await VisitStorageHouseAsync(step, storageToken))
+                        return false;
+
+                    _repotStepWithStorageVisit = step;
+                    await WaitIfPausedAsync(storageToken);
+                    storageToken.ThrowIfCancellationRequested();
+                    if (!IsStandingAtRecordedRepotPoint())
+                        return FailStorageVisit("The character moved away from the repot point before the second repot.", storageToken);
+
+                    _log("[Storage House] Back at the repot point. Running a full repot.");
+                    await _repotSystem.RepotAsync(storageToken, PausableDelayAsync);
+                    _shopClosedRepotRestartCount = 0;
+                    _log("[Repot] Repot completed after Storage House.");
+                }
             }
             catch (BotStopRequestedException)
             {
@@ -1436,12 +1475,17 @@ namespace DriverScanTester.Services
                 // sequence, instead of merely repeating this step with the repot route that was
                 // already walked. The character still stands at the repot point, so the step
                 // skips its walk and re-opens the shop right away.
-                RedirectToRepotStep("shop window closed mid-repot");
-                return false; // the flow position was set by the redirect; never advance past it
+                if (_repotStepWithStorageVisit != step)
+                    RedirectToRepotStep("shop window closed mid-repot");
+                return false;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (OperationCanceledException) when (IsDeathRecoveryRequested)
+            {
+                return false;
             }
             catch (Exception ex)
             {
@@ -1505,6 +1549,118 @@ namespace DriverScanTester.Services
             _autoBuffController?.OnRepotCompleted();
 
             return true;
+        }
+
+        private async Task<bool> VisitStorageHouseAsync(BotFlowStep step, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var deposit = DropItemsToStorageHouseAsync;
+            if (deposit == null || step.GoToStorageHouse is not { } outbound ||
+                step.GoOutFromStorageHouse is not { } inbound)
+            {
+                return FailStorageVisit("Configure the deposit procedure and both Storage House routes.", token);
+            }
+
+            if (!IsStandingAtRecordedRepotPoint())
+                return FailStorageVisit("The departure position at the repot point could not be confirmed.", token);
+
+            if (_repotSystem.IsShopOpen() || _repotSystem.IsSellConfirmWindowOpen())
+                return FailStorageVisit("The shop or sale confirmation is still open after repot.", token);
+
+            string outboundStage = $"Go to storage house ('{outbound.PathFile}')";
+            string inboundStage = $"Go out from storage house ('{inbound.PathFile}')";
+            string stage = outboundStage;
+            try
+            {
+                var outboundWaypoints = LoadStorageRoute(outbound);
+                if (outboundWaypoints == null)
+                    return FailStorageVisit($"{outboundStage}: the route must have a positional endpoint.", token);
+
+                stage = inboundStage;
+                var inboundWaypoints = LoadStorageRoute(inbound);
+                if (inboundWaypoints == null)
+                    return FailStorageVisit($"{inboundStage}: the route must have a positional endpoint.", token);
+
+                var returnEndpoint = inboundWaypoints[^1];
+                if (GeometryUtils.Distance(returnEndpoint.X, returnEndpoint.Y, _repotPointX, _repotPointY) >
+                    BotConstants.Movement.RouteResyncNearWaypointDistance)
+                {
+                    return FailStorageVisit($"{inboundStage}: the endpoint is outside the recorded repot point.", token);
+                }
+
+                stage = outboundStage;
+                int storageMap = inbound.StartMapNumber > 0 ? inbound.StartMapNumber : _repotPointMap;
+                if (!await RunStorageRouteAsync(outbound, outboundWaypoints, stage, storageMap, token))
+                    return false;
+
+                stage = $"Deposit after '{outbound.PathFile}'";
+                await WaitIfPausedAsync(token);
+                token.ThrowIfCancellationRequested();
+                _log($"[Storage House] {stage}.");
+                if (!await deposit(token))
+                    return FailStorageVisit($"{stage}: the deposit did not complete.", token);
+
+                stage = inboundStage;
+                if (!await RunStorageRouteAsync(inbound, inboundWaypoints, stage, _repotPointMap, token))
+                    return false;
+
+                return IsStandingAtRecordedRepotPoint() ||
+                    FailStorageVisit($"{stage}: the character is outside the recorded repot point.", token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not BotStopRequestedException)
+            {
+                return FailStorageVisit($"{stage}: {ex.Message}", token);
+            }
+        }
+
+        private List<Waypoint>? LoadStorageRoute(BotRouteStep route)
+        {
+            if (string.IsNullOrWhiteSpace(route.PathFile))
+                return null;
+
+            var waypoints = _pathLoader.LoadSegment(route.PathFile);
+            return waypoints is { Count: > 0 } && !waypoints[^1].IsOperationStep ? waypoints : null;
+        }
+
+        private async Task<bool> RunStorageRouteAsync(
+            BotRouteStep route, List<Waypoint> waypoints, string stage, int arrivalMap, CancellationToken token)
+        {
+            await WaitIfPausedAsync(token);
+            token.ThrowIfCancellationRequested();
+            if (route.StartMapNumber > 0 && _memoryService.GetCurrentMap() != route.StartMapNumber)
+                return FailStorageVisit($"{stage}: the configured starting map was not reached.", token);
+
+            if (!await RunRouteStartProtectionAsync(route, stage, token))
+            {
+                // A failed storage leg must not invoke the regular route-start recovery.
+                _routeStartFailure = null;
+                return FailStorageVisit($"{stage}: the route start could not be confirmed.", token);
+            }
+
+            await WaitBeforeStepAsync(route.PathFile, route.StartDelayMs, stage, token);
+            token.ThrowIfCancellationRequested();
+            var endpoint = waypoints[^1];
+            var arrival = DestinationValidationContext.ForPosition(
+                arrivalMap, (int)Math.Round(endpoint.X), (int)Math.Round(endpoint.Y),
+                (int)BotConstants.Movement.RouteResyncNearWaypointDistance, stage);
+            _log($"[Storage House] {stage}: starting route.");
+            var result = await RunLoadedRouteOnceAsync(waypoints, stage, token, arrival);
+            return result == RouteRunResult.Completed || FailStorageVisit($"{stage}: {result}.", token);
+        }
+
+        private bool FailStorageVisit(string reason, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!IsDeathRecoveryRequested)
+            {
+                _log($"[Storage House] {reason}");
+                CurrentPhase = BotPhase.Failed;
+            }
+            return false;
         }
 
         private async Task CheckWhitePotionAfterRepotAsync(CancellationToken token)
@@ -2422,6 +2578,7 @@ namespace DriverScanTester.Services
             WaypointRepotRequested,
             NavigationFailure,
             CityStuck,
+            ArrivalUnconfirmed,
             Incomplete
         }
 
@@ -2530,7 +2687,8 @@ namespace DriverScanTester.Services
         /// Runs one non-loop BotRouteStep (e.g. one repot path): waits the configured
         /// startup delay, loads the segment via SavedPathLoader and runs it once.
         /// </summary>
-        private async Task<RouteRunResult> RunRouteOnceAsync(BotRouteStep step, string stageName, CancellationToken token)
+        private async Task<RouteRunResult> RunRouteOnceAsync(
+            BotRouteStep step, string stageName, CancellationToken token)
         {
             if (step == null || string.IsNullOrWhiteSpace(step.PathFile))
             {
@@ -2549,12 +2707,28 @@ namespace DriverScanTester.Services
                 return RouteRunResult.MissingSegment;
             }
 
+            return await RunLoadedRouteOnceAsync(waypoints, stageName, token);
+        }
+
+        private async Task<RouteRunResult> RunLoadedRouteOnceAsync(
+            List<Waypoint> waypoints, string stageName, CancellationToken token,
+            DestinationValidationContext? arrival = null)
+        {
             bool completed = await _pathRunner.RunPathAsync(
                 waypoints, loop: false, token,
                 disableAllLoot: _profile.DisableAllLoot,
                 ignoreAlliancePlayers: _profile.IgnoreAlliancePlayers,
                 ignoreEmpirePlayers: _profile.IgnoreEmpirePlayers,
                 lootPriority: _profile.LootPriority);
+            if (completed && arrival != null)
+            {
+                var position = await _positionSync.EnsurePositionReadyAsync(stageName, arrival.ExpectedMap, arrival, token);
+                if (!position.IsReady || !arrival.Matches(position.State))
+                {
+                    _log($"[Coordinator] {stageName}: endpoint unconfirmed ({position.Kind}: {position.Message}; {position.State.Describe()}).");
+                    return RouteRunResult.ArrivalUnconfirmed;
+                }
+            }
             if (completed)
                 _log($"[Coordinator] {stageName}: path completed.");
             else

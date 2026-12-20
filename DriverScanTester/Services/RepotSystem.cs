@@ -470,9 +470,7 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// New SellItems implementation that delegates to the ported ItemSellerService.
-        /// This uses the full logic from the old bot: high-value detection, tab switching,
-        /// storage management, and anti-bug handling.
+        /// Runs the inventory sale while the shop window is open.
         /// </summary>
         public void SellItems()
         {
@@ -491,13 +489,9 @@ namespace DriverScanTester.Services
             }
 
             if (IsShopOpen())
-            {
                 _itemSeller.SellItemsByMouseMove();
-            }
             else
-            {
                 _log("Cannot sell — shop window is not open.");
-            }
         }
 
         /// <summary>
@@ -530,7 +524,7 @@ namespace DriverScanTester.Services
             return hwnd;
         }
 
-        public virtual async Task RepotAsync(
+        public virtual async Task<RepotInventoryResult> RepotAsync(
             CancellationToken token,
             Func<int, CancellationToken, Task>? delayAsync = null)
         {
@@ -569,6 +563,8 @@ namespace DriverScanTester.Services
             // Close Shop (Escape key)
             token.ThrowIfCancellationRequested();
             GameInput.PressKey(GameInput.VK_ESCAPE, GameInput.SCAN_ESCAPE);
+            token.ThrowIfCancellationRequested();
+            return _itemSeller.ScanInventoryForDeposit();
         }
 
         #endregion

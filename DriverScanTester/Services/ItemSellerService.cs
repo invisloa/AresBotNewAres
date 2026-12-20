@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using DriverScanTester.Models;
 using DriverScanTester.Utils;
 
@@ -75,6 +76,7 @@ namespace DriverScanTester.Services
         //   realSlot 40 -> tab 2, mousePosition itemSellPositions[40], memorySlot 40
         //
         private const int InventoryColumns = 6;
+        private const int InventoryTabSettleMs = 180;
         private const int VisualSlotsPerInventoryTab = 36;
         private const int TotalVisualInventorySlots = VisualSlotsPerInventoryTab * 2; // 72
 
@@ -164,7 +166,12 @@ namespace DriverScanTester.Services
         public bool ScanAndRightClickNpc(
             int maxFullScans = SellerMaxFullScans,
             bool allowCalibration = true)
+            => ScanAndRightClickNpc(maxFullScans, allowCalibration, CancellationToken.None);
+
+        private bool ScanAndRightClickNpc(
+            int maxFullScans, bool allowCalibration, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
             LastNpcRightClickScreenPosition = null;
 
             if (!TryAcquireSellerCamera(out object? cameraOwner))
@@ -184,7 +191,8 @@ namespace DriverScanTester.Services
                 return TryOpenSellerDialogByScanning(
                     clickShopOption: false,
                     maxFullScans: maxFullScans,
-                    allowCalibration: allowCalibration);
+                    allowCalibration: allowCalibration,
+                    token: token);
             }
             finally
             {
@@ -261,22 +269,7 @@ namespace DriverScanTester.Services
 
             _howManyTries = 0;
             Thread.Sleep(50);
-
-            // ── POST-SELL: high-value items left in inventory ──
-            // If more than 3 inventory slots still hold high-value items after
-            // the sell pass, the bot should make a trip to storage to bank them
-            // so they don't sit in the inventory at risk. The trip itself is
-            // not implemented yet — GoToStorage() is a stub.
-            int highValueSlotCount = CountHighValueItemsInInventory();
-            if (highValueSlotCount > 3)
-            {
-                _log($"ItemSeller: {highValueSlotCount} high-value item slots remain in inventory (> 3). Calling GoToStorage(city={_memory.GetCurrentMap()}).");
-                GoToStorage(_memory.GetCurrentMap());
-            }
-
-            // Note: this method intentionally does NOT touch storage. The bot is
-            // configured to sell only inventory items; storage-to-inventory
-            // transfer is handled elsewhere (or not at all in this version).
+            EnsureShopOpenForClick("end of inventory sale");
         }
 
         /// <summary>
@@ -329,7 +322,7 @@ namespace DriverScanTester.Services
                             OpenInventoryTab2();
 
                         currentOpenedTab = target.Tab;
-                        Thread.Sleep(180);
+                        Thread.Sleep(InventoryTabSettleMs);
                     }
 
                     canLearn &= IsGameWindowForeground();
@@ -402,7 +395,7 @@ namespace DriverScanTester.Services
                 else
                     OpenInventoryTab2();
 
-                Thread.Sleep(180);
+                Thread.Sleep(InventoryTabSettleMs);
 
                 int quantityBefore = _memory.TryGetSellSlotItemCount(target.MemorySlot);
                 SellInventorySlotByMouse(realSlot, target);
@@ -727,6 +720,11 @@ namespace DriverScanTester.Services
                 stat2 = _memory.TryGetStorageItemStat2(slotIndex);
             }
 
+            return HasHighValueStats(stat1, stat2);
+        }
+
+        private static bool HasHighValueStats(int stat1, int stat2)
+        {
             int Mp = 0, Agi = 0, Con = 0, Td = 0;
             int Fire = 0, Earth = 0, Air = 0, Water = 0;
             int Sihon = 0, Luck = 0;
@@ -1023,6 +1021,195 @@ namespace DriverScanTester.Services
         //  STORAGE OPERATIONS
         // ════════════════════════════════════════════════════════════════
 
+        private const int StorageClickSettleMs = 200;
+        private const int StoragePassSettleMs = 400;
+
+        public async Task<bool> DropItemsToStorageHouseAsync(BotPauseController pause, CancellationToken token)
+        {
+            await pause.WaitIfPausedAsync(token);
+            token.ThrowIfCancellationRequested();
+            bool storageWasOpen = _memory.IsStorageOpen();
+            if (_memory.IsDialogOpen())
+                return StorageDepositFailed("An NPC dialogue was already open before the scan.");
+
+            if (!storageWasOpen && !await OpenStorageForDepositAsync(pause, token))
+                return false;
+
+            const int storageOpenTimeoutMs = 3_000;
+            if (!await WaitForStorageConditionAsync(
+                () => _memory.IsStorageOpen() && _memory.IsInventoryOpen(), pause, token, storageOpenTimeoutMs))
+            {
+                return StorageDepositFailed(
+                    $"Storage and inventory did not become ready after {storageOpenTimeoutMs} ms: {_memory.DescribeStorageWindowState()}.");
+            }
+
+            _log($"[Storage House] Storage and inventory confirmed: {_memory.DescribeStorageWindowState()}.");
+            await pause.PausableDelayAsync(StorageClickSettleMs, token);
+
+            bool deposited = await RunStorageDepositPassesAsync(
+                () => TryReadDepositSlots(out var slots, logOccupiedSlots: true) ? slots : null,
+                (slots, ct) => TransferStorageSlotsAsync(slots, pause, ct),
+                token);
+            if (!deposited)
+                return StorageDepositFailed("The transfer was interrupted or eligible inventory remained after the retry.");
+
+            await pause.WaitIfPausedAsync(token);
+            token.ThrowIfCancellationRequested();
+            if (!IsGameWindowForeground())
+                return StorageDepositFailed("Game window lost focus before closing storage.");
+
+            if (_memory.IsStorageOpen())
+                GameInput.PressKey(GameInput.VK_ESCAPE, GameInput.SCAN_ESCAPE);
+
+            if (!await WaitForStorageConditionAsync(() => !_memory.IsStorageOpen(), pause, token))
+                return StorageDepositFailed("The storage window did not close.");
+
+            _log("[Storage House] No eligible items remain in the deposit slots.");
+            return true;
+        }
+
+        private async Task<bool> OpenStorageForDepositAsync(BotPauseController pause, CancellationToken token)
+        {
+            if (!ScanAndRightClickNpc(SellerMaxFullScans, allowCalibration: true, token: token))
+                return StorageDepositFailed("The NPC scan did not open a dialogue.");
+
+            await pause.WaitIfPausedAsync(token);
+            token.ThrowIfCancellationRequested();
+            nint hwnd = FindGameWindowHandle();
+            if (hwnd == nint.Zero || GetForegroundWindow() != hwnd || !_memory.IsDialogOpen() ||
+                !GetWindowRect(hwnd, out RECT window))
+            {
+                return StorageDepositFailed("Could not confirm the NPC dialogue and game window before the storage click.");
+            }
+
+            int dialogX = window.Left + RepotMousePositions.StorageDialogOptionX;
+            int dialogY = window.Top + RepotMousePositions.StorageDialogOptionY;
+            _log($"[Storage House] Before storage click: {_memory.DescribeStorageWindowState()}.");
+            _log($"[Storage House] Clicking the NPC dialogue at screen ({dialogX},{dialogY}) [window-relative ({RepotMousePositions.StorageDialogOptionX},{RepotMousePositions.StorageDialogOptionY})].");
+            if (!MouseOperations.TryMoveAndLeftClickAbsolute(dialogX, dialogY, 0, out string clickFailure,
+                canClick: () =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    return GetForegroundWindow() == hwnd && _memory.IsDialogOpen() &&
+                        GetWindowRect(hwnd, out RECT current) &&
+                        current.Left == window.Left && current.Top == window.Top;
+                }))
+            {
+                return StorageDepositFailed($"Could not click the NPC dialogue: {clickFailure}");
+            }
+
+            return true;
+        }
+
+        internal static async Task<bool> RunStorageDepositPassesAsync(
+            Func<IReadOnlyList<int>?> readPendingSlots,
+            Func<IReadOnlyList<int>, CancellationToken, Task<bool>> transfer,
+            CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var pending = readPendingSlots();
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (pending == null || pending.Count == 0)
+                    break;
+
+                if (!await transfer(pending, token))
+                    return false;
+
+                token.ThrowIfCancellationRequested();
+                pending = readPendingSlots();
+            }
+
+            return pending is { Count: 0 };
+        }
+
+        private async Task<bool> TransferStorageSlotsAsync(
+            IReadOnlyList<int> slots, BotPauseController pause, CancellationToken token)
+        {
+            int currentTab = 0;
+            foreach (int slot in slots)
+            {
+                await pause.WaitIfPausedAsync(token);
+                token.ThrowIfCancellationRequested();
+                if (!CanTransferStorageSlot(slot))
+                    return false;
+
+                var target = MapRealInventorySlotToTarget(slot);
+                if (currentTab != target.Tab)
+                {
+                    if (target.Tab == 1)
+                        OpenInventoryTab1();
+                    else
+                        OpenInventoryTab2();
+
+                    currentTab = target.Tab;
+                    await pause.PausableDelayAsync(2 * InventoryTabSettleMs, token);
+                    token.ThrowIfCancellationRequested();
+                }
+
+                var pos = RepotMousePositions.itemSellPositions[target.MousePositionIndex];
+                var (winX, winY) = GetWindowOrigin();
+                int screenX = pos.X + winX;
+                int screenY = pos.Y + winY;
+                MouseOperations.SetCursorPositionAbsolute(screenX, screenY);
+                await pause.PausableDelayAsync(StorageClickSettleMs, token);
+                token.ThrowIfCancellationRequested();
+
+                if (!_memory.TryGetInventorySnapshot(out var inventory))
+                    return StorageDepositFailed($"Could not read the inventory before transferring slot {slot}.");
+
+                if (inventory.ItemCounts[target.MemorySlot] <= 0)
+                    continue;
+
+                if (!CanTransferStorageSlot(slot))
+                    return false;
+
+                if (!MouseOperations.TryGetCursorPosition(out int x, out int y) || x != screenX || y != screenY)
+                {
+                    return StorageDepositFailed($"Could not confirm the cursor position for inventory slot {slot}.");
+                }
+
+                _log($"[Storage House] Transferring inventory slot {slot} (tab {target.Tab}).");
+                MouseOperations.RightClick();
+                await pause.PausableDelayAsync(StorageClickSettleMs, token);
+            }
+
+            await pause.PausableDelayAsync(StoragePassSettleMs, token);
+            return true;
+        }
+
+        private bool CanTransferStorageSlot(int slot)
+        {
+            if (!IsGameWindowForeground())
+                return StorageDepositFailed($"Game window lost focus before transferring slot {slot}.");
+            if (!_memory.IsStorageOpen())
+                return StorageDepositFailed($"Storage is no longer confirmed before transferring slot {slot}: {_memory.DescribeStorageWindowState()}.");
+            if (!_memory.IsInventoryOpen())
+                return StorageDepositFailed($"Inventory is no longer confirmed before transferring slot {slot}: {_memory.DescribeStorageWindowState()}.");
+            return true;
+        }
+
+        private static async Task<bool> WaitForStorageConditionAsync(
+            Func<bool> condition, BotPauseController pause, CancellationToken token,
+            int timeoutMs = NpcDiscoveryDialogOpenTimeoutMs)
+        {
+            for (int elapsed = 0; elapsed < timeoutMs; elapsed += NpcDiscoveryStatePollMs)
+            {
+                token.ThrowIfCancellationRequested();
+                if (condition())
+                    return true;
+
+                await pause.PausableDelayAsync(Math.Min(NpcDiscoveryStatePollMs, timeoutMs - elapsed), token);
+            }
+            return condition();
+        }
+
+        private bool StorageDepositFailed(string reason)
+        {
+            _log($"[Storage House] {reason}");
+            return false;
+        }
+
         public void MoveItemsFromStorage()
         {
             GameInput.PressKey(GameInput.VK_ESCAPE, GameInput.SCAN_ESCAPE);
@@ -1059,73 +1246,43 @@ namespace DriverScanTester.Services
             return invSlotValue > 2;
         }
 
-        // ════════════════════════════════════════════════════════════════
-        //  POST-SELL HIGH-VALUE CHECK + STORAGE TRIP
-        //  CountHighValueItemsInInventory() — iterates both inventory tabs
-        //  and counts slots that contain at least one item flagged as
-        //  high-value by IsItemHighValue().
-        //
-        //  GoToStorage(int currentCityIntValue) — STUB. Called when more
-        //  than 3 high-value slots remain in inventory after the sell pass.
-        //  Intended to navigate the character to the city storage NPC and
-        //  bank the items. NOT IMPLEMENTED YET.
-        // ════════════════════════════════════════════════════════════════
-
         /// <summary>
-        /// Threshold (exclusive) above which the post-sell logic decides to
-        /// call <see cref="GoToStorage"/>: if the count is strictly greater
-        /// than this, the storage trip is triggered.
+        /// Checks for occupied slots below the first row of either inventory tab.
         /// </summary>
-        private const int HighValueSlotGoToStorageThreshold = 3;
-
-        /// <summary>
-        /// Counts how many inventory slots currently hold at least one item
-        /// that <see cref="IsItemHighValue"/> flags as high-value. Walks both
-        /// inventory tabs (real slots 6..35 and 36..71).
-        /// </summary>
-        private int CountHighValueItemsInInventory()
+        internal RepotInventoryResult ScanInventoryForDeposit()
         {
-            int highValueCount = 0;
+            if (!TryReadDepositSlots(out var slots))
+                return RepotInventoryResult.NotScanned;
 
-            for (int realSlot = FirstSellableRealSlotTab1; realSlot <= LastSellableRealSlotTab1; realSlot++)
-            {
-                int memorySlot = RealInventorySlotToMemorySlot(realSlot);
-                int count = _memory.TryGetSellSlotItemCount(memorySlot);
-                if (count > 0 && IsItemHighValue(realSlot, InventoryType.Inventory))
-                {
-                    highValueCount++;
-                }
-            }
-
-            for (int realSlot = FirstRealSlotTab2; realSlot <= LastRealSlotTab2; realSlot++)
-            {
-                int memorySlot = RealInventorySlotToMemorySlot(realSlot);
-                int count = _memory.TryGetSellSlotItemCount(memorySlot);
-                if (count > 0 && IsItemHighValue(realSlot, InventoryType.Inventory))
-                {
-                    highValueCount++;
-                }
-            }
-
-            return highValueCount;
+            return slots.Count > 0
+                ? RepotInventoryResult.ItemsOutsideFirstRowFound
+                : RepotInventoryResult.NoItemsOutsideFirstRow;
         }
 
-        /// <summary>
-        /// STUB. Intended to navigate the character to the city storage NPC
-        /// and bank the high-value items left in the inventory. Called from
-        /// <see cref="SellItemsByMouseMove"/> when more than
-        /// <see cref="HighValueSlotGoToStorageThreshold"/> high-value slots
-        /// remain after the sell pass. NOT IMPLEMENTED YET.
-        /// </summary>
-        /// <param name="currentCityIntValue">The current city / map id
-        /// (<c>_memory.GetCurrentMap()</c>) — the storage trip is expected
-        /// to use this to pick the right destination.</param>
-        private void GoToStorage(int currentCityIntValue)
+        internal bool TryReadDepositSlots(out List<int> slots, bool logOccupiedSlots = false)
         {
-            _log($"ItemSeller: GoToStorage(currentCityIntValue={currentCityIntValue}) — STUB, not implemented yet.");
-            // TODO: implement the actual trip: path to storage NPC, open storage,
-            // move the high-value inventory slots into storage, return to the
-            // current city.
+            slots = new List<int>();
+            if (!_memory.TryGetInventorySnapshot(out var inventory, includeItemStats: logOccupiedSlots))
+                return false;
+
+            for (int realSlot = LastRealSlotTab2; realSlot >= FirstSellableRealSlotTab1; realSlot--)
+            {
+                if (realSlot % VisualSlotsPerInventoryTab < InventoryColumns)
+                    continue;
+
+                int memorySlot = RealInventorySlotToMemorySlot(realSlot);
+                if (inventory.ItemCounts[memorySlot] <= 0)
+                    continue;
+
+                slots.Add(realSlot);
+                if (logOccupiedSlots && inventory.ItemStats is { } itemStats)
+                {
+                    var (stat1, stat2) = itemStats[memorySlot];
+                    _log($"[Storage House] Slot {realSlot}: type={inventory.ItemTypes[memorySlot]}, stats=({stat1},{stat2}), deposit=true.");
+                }
+            }
+
+            return true;
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -1570,7 +1727,8 @@ namespace DriverScanTester.Services
         private bool TryOpenSellerDialogByScanning(
             bool clickShopOption = true,
             int maxFullScans = SellerMaxFullScans,
-            bool allowCalibration = true)
+            bool allowCalibration = true,
+            CancellationToken token = default)
         {
             int? stableCameraAngleBits = null;
             if (_memory.TryGetCameraAngleBits(out int cameraAngleBits) &&
@@ -1587,7 +1745,7 @@ namespace DriverScanTester.Services
             _sellerScanYawRestoreWarningLogged = false;
             try
             {
-                if (TryOpenSellerDialogByScanningCore(clickShopOption, maxFullScans, stableCameraAngleBits))
+                if (TryOpenSellerDialogByScanningCore(clickShopOption, maxFullScans, stableCameraAngleBits, token))
                     return true;
 
                 // A right-click can open the NPC dialogue after the fast point's
@@ -1610,7 +1768,8 @@ namespace DriverScanTester.Services
                 if (!allowCalibration)
                     return false;
 
-                return TryRunNpcCalibration(clickShopOption, stableCameraAngleBits);
+                token.ThrowIfCancellationRequested();
+                return TryRunNpcCalibration(clickShopOption, stableCameraAngleBits, token);
             }
             finally
             {
@@ -1625,12 +1784,12 @@ namespace DriverScanTester.Services
         /// workflow — the validating right-click already opened the dialog/shop it needs, so
         /// the NPC is never clicked a second time.
         /// </summary>
-        private bool TryRunNpcCalibration(bool clickShopOption, int? stableCameraAngleBits)
+        private bool TryRunNpcCalibration(bool clickShopOption, int? stableCameraAngleBits, CancellationToken token)
         {
             _log($"[NPC Scan] Normal scan finished without a match for {MouseOverValueDiscovery.Describe(SellerPointedValue)}.");
             _log("[NPC Calibration] Starting slow discovery.");
 
-            if (TryDiscoverNpcMouseOverValue(clickShopOption, stableCameraAngleBits, fineScan: false,
+            if (TryDiscoverNpcMouseOverValue(clickShopOption, stableCameraAngleBits, fineScan: false, token,
                 out string failureReason, out bool canRetry))
             {
                 _log("[NPC Scan] Continuing original NPC workflow.");
@@ -1649,7 +1808,7 @@ namespace DriverScanTester.Services
             if (canRetry)
             {
                 _log("[NPC Calibration] Starting fine scan with longer hover waits.");
-                if (TryDiscoverNpcMouseOverValue(clickShopOption, stableCameraAngleBits, fineScan: true,
+                if (TryDiscoverNpcMouseOverValue(clickShopOption, stableCameraAngleBits, fineScan: true, token,
                     out failureReason, out _))
                 {
                     _log("[NPC Scan] Continuing original NPC workflow.");
@@ -1667,7 +1826,8 @@ namespace DriverScanTester.Services
         private bool TryOpenSellerDialogByScanningCore(
             bool clickShopOption,
             int maxFullScans,
-            int? stableCameraAngleBits)
+            int? stableCameraAngleBits,
+            CancellationToken token)
         {
             if (_memory.IsShopOpen())
             {
@@ -1701,7 +1861,7 @@ namespace DriverScanTester.Services
                                             clientOriginX, clientOriginY,
                                             clientWidth, clientHeight,
                                             scanIndex, pointIndex,
-                                            stableCameraAngleBits, clickShopOption)
+                                            stableCameraAngleBits, clickShopOption, token)
                         ? NpcScanSweepState.Found
                         : NpcScanSweepState.Continue);
 
@@ -1881,8 +2041,10 @@ namespace DriverScanTester.Services
                                              int clientWidth, int clientHeight,
                                              int scanIndex, int pointIndex,
                                              int? stableCameraAngleBits,
-                                             bool clickShopOption)
+                                             bool clickShopOption,
+                                             CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
             // Skip points outside the client and the edge band where Ares can rotate
             // the view in response to the cursor. This avoids camera movement caused by
             // the scan itself while still sampling almost the whole game area.
@@ -1901,11 +2063,14 @@ namespace DriverScanTester.Services
             MouseOperations.SetCursorPositionAbsolute(screenX, screenY);
             Thread.Sleep(SellerScanPointDelayMs * (scanIndex + 1));
 
-            int pointed = ReadIsSellerPointed();
-            if (pointed != SellerPointedValue)
+            if (ReadIsSellerPointed() != SellerPointedValue)
                 return false;
 
-            _log($"ItemSeller: S_IsSellerPointed=={SellerPointedValue} (0x{(uint)SellerPointedValue:X8}) detected at client ({clientX},{clientY}) screen ({screenX},{screenY}) [scan {scanIndex + 1}, point {pointIndex}]. Right-clicking to open the NPC dialog.");
+            token.ThrowIfCancellationRequested();
+            if (!IsGameWindowForeground())
+                throw new BotStopRequestedException("Game window lost focus before the NPC click.");
+
+            _log($"ItemSeller: NPC hover detected at client ({clientX},{clientY}) screen ({screenX},{screenY}) [scan {scanIndex + 1}, point {pointIndex}]. Right-clicking to open the NPC dialog.");
             LastNpcRightClickScreenPosition = (screenX, screenY);
 
             // Right-click the seller NPC to open its context menu (Shop / Storage / etc.).
@@ -1920,7 +2085,13 @@ namespace DriverScanTester.Services
             int dialogWaitedMs = 0;
             bool dialogOpened = WaitForNpcDialog(
                 () => _memory.IsDialogOpen(),
-                ms => Thread.Sleep(ms),
+                ms =>
+                {
+                    if (!token.CanBeCanceled)
+                        Thread.Sleep(ms);
+                    else if (token.WaitHandle.WaitOne(ms))
+                        token.ThrowIfCancellationRequested();
+                },
                 dialogTimeoutMs,
                 NpcDiscoveryStatePollMs,
                 out dialogWaitedMs);
@@ -1991,7 +2162,8 @@ namespace DriverScanTester.Services
                 Stopwatch stopwatch,
                 bool clickShopOption,
                 int? stableCameraAngleBits,
-                bool fineScan)
+                bool fineScan,
+                CancellationToken token)
             {
                 PointSettleMs = fineScan ? FineNpcScanPointSettleMs : NpcDiscoveryPointSettleMs;
                 ConfirmSampleMs = fineScan ? FineNpcScanConfirmSampleMs : NpcDiscoveryConfirmSampleMs;
@@ -2000,6 +2172,7 @@ namespace DriverScanTester.Services
                 Stopwatch = stopwatch;
                 ClickShopOption = clickShopOption;
                 StableCameraAngleBits = stableCameraAngleBits;
+                Token = token;
             }
 
             public int PointSettleMs { get; }
@@ -2009,6 +2182,7 @@ namespace DriverScanTester.Services
             public Stopwatch Stopwatch { get; }
             public bool ClickShopOption { get; }
             public int? StableCameraAngleBits { get; }
+            public CancellationToken Token { get; }
 
             /// <summary>Stable sample read at the previous scan point (hover-transition baseline).</summary>
             public MouseOverValueSample? PreviousSample { get; set; }
@@ -2044,9 +2218,11 @@ namespace DriverScanTester.Services
             bool clickShopOption,
             int? stableCameraAngleBits,
             bool fineScan,
+            CancellationToken token,
             out string failureReason,
             out bool canRetry)
         {
+            token.ThrowIfCancellationRequested();
             failureReason = string.Empty;
             canRetry = false;
 
@@ -2091,7 +2267,8 @@ namespace DriverScanTester.Services
                 Stopwatch.StartNew(),
                 clickShopOption,
                 stableCameraAngleBits,
-                fineScan);
+                fineScan,
+                token);
             int stepPx = fineScan ? FineNpcScanStepPx : SellerScanStepPx;
             string scanLabel = fineScan ? "Fine NPC discovery" : "Slow NPC discovery";
 
@@ -2149,6 +2326,7 @@ namespace DriverScanTester.Services
             int clientOriginX, int clientOriginY, int clientWidth, int clientHeight,
             NpcDiscoveryContext context)
         {
+            context.Token.ThrowIfCancellationRequested();
             if (!IsSellerScanPointWithinSafeArea(clientX, clientY, clientWidth, clientHeight))
                 return NpcScanSweepState.Continue;
 
@@ -2294,6 +2472,7 @@ namespace DriverScanTester.Services
         private NpcCandidateTestOutcome TestNpcCandidate(
             int candidateValue, int screenX, int screenY, NpcDiscoveryContext context)
         {
+            context.Token.ThrowIfCancellationRequested();
             MouseOverValueDiscovery discovery = context.Discovery;
 
             if (_memory.IsShopOpen())
@@ -2318,6 +2497,7 @@ namespace DriverScanTester.Services
                 return NpcCandidateTestOutcome.NotConfirmed;
             }
 
+            context.Token.ThrowIfCancellationRequested();
             _log($"[NPC Calibration] Testing candidate {MouseOverValueDiscovery.Describe(candidateValue)} with a right-click.");
             LastNpcRightClickScreenPosition = (screenX, screenY);
 
@@ -2331,6 +2511,7 @@ namespace DriverScanTester.Services
             bool dialogOpened = false;
             while (true)
             {
+                context.Token.ThrowIfCancellationRequested();
                 if (_memory.IsDialogOpen())
                 {
                     dialogOpened = true;

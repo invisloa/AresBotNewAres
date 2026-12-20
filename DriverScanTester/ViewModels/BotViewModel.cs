@@ -1053,6 +1053,7 @@ namespace DriverScanTester.ViewModels
             _availableOperationNames.Clear();
             foreach (var name in BotOperations.KnownNames)
                 _availableOperationNames.Add(name);
+            _availableOperationNames.Add(MainViewModel.StorageDepositTestName);
 
             if (_availableOperationNames.Count > 0)
                 SelectedOperationName = _availableOperationNames[0];
