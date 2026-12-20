@@ -861,6 +861,28 @@ namespace DriverScanTester.Tests
             Assert.Equal(DateTime.MinValue, rig.Memory.LastSpeedPotionInputAt);
         }
 
+        [Theory]
+        [InlineData(1500, 5, 0)]
+        [InlineData(750, 5, 1)]
+        [InlineData(749, 5, 2)]
+        [InlineData(450, 5, 2)]
+        [InlineData(449, 5, 3)]
+        [InlineData(449, 3, 2)]
+        [InlineData(449, 2, 1)]
+        [InlineData(449, 1, 0)]
+        public async Task HealUsesMultiplePotionsBelowEmergencyThresholds(short hp, short stock, int expected)
+        {
+            var heal = new RecordingHealMana(_memory.CreateService(_log.Add), static () => 1500);
+            SetPlayerShort(BotConstants.MemoryOffsets.Hp, hp);
+            SetPlayerShort(BotConstants.MemoryOffsets.Mana, short.MaxValue);
+            SetPlayerShort(BotConstants.MemoryOffsets.InventorySlotHPCount, stock);
+
+            await heal.Update(CancellationToken.None);
+            await heal.Update(CancellationToken.None);
+
+            Assert.Equal(Enumerable.Repeat((byte)GameInput.VK_1, expected), heal.Keys);
+        }
+
         [Fact]
         public async Task LearnsAllFourAvailableBuffsWithFreshSnapshotsAndOneStop()
         {
