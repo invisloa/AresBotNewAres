@@ -5804,6 +5804,11 @@ namespace DriverScanTester.Services
 
                 // ── Normal movement path ──
 
+                // Finish the configured start-angle movement before consuming a waypoint.
+                // Short legs can enter the reach radius before the minimum W hold expires.
+                if (_startCameraLockActive && MaintainStartCameraLock(allowForward: true))
+                    return;
+
                 // Check final-waypoint soft completion
                 if (IsLastWaypoint() && distToTarget <= FINAL_GOAL_SOFT_RADIUS)
                 {

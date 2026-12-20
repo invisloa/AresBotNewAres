@@ -118,7 +118,7 @@
   "MinManaPotions": 4,
   "MaxWeightRatio": 0.85,
   "MinMana": 100,
-  "HpPotionPercent": 75,
+  "HpPotionPercent": 80,
   "ManaPotionPercent": null,
   "PotionUseByClass": {},
   "HpBuyTarget": 100,
