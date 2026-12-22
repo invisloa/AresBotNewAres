@@ -1518,8 +1518,23 @@ namespace DriverScanTester.Services
             // Keep the full repot retry budget for shortages in the other supplies.
             int redPots = _memoryService.GetRedPotionCount();
             int whitePots = _memoryService.GetWhitePotionCount();
-            bool otherSuppliesMissing = RepotSystem.IsPotionTargetMissing(snapshot.HpPotions, _repotSystem.HpBuyTarget) ||
-                RepotSystem.IsPotionTargetMissing(snapshot.ManaPotions, _repotSystem.ManaBuyTarget) ||
+            // Auto-healing remains active during repot. Accept a single consumed HP/MP
+            // potion when stock is still above the configured repot minimum.
+            bool hpMissing = RepotSystem.IsPotionTargetMissing(snapshot.HpPotions, _repotSystem.HpBuyTarget);
+            bool manaMissing = RepotSystem.IsPotionTargetMissing(snapshot.ManaPotions, _repotSystem.ManaBuyTarget);
+            if (hpMissing && snapshot.HpPotions == _repotSystem.HpBuyTarget - 1 &&
+                snapshot.HpPotions > _repotDetector.MinHpPotions)
+            {
+                hpMissing = false;
+                _log("[Repot] HP stock is one below target; accepting normal potion consumption.");
+            }
+            if (manaMissing && snapshot.ManaPotions == _repotSystem.ManaBuyTarget - 1 &&
+                snapshot.ManaPotions > _repotDetector.MinManaPotions)
+            {
+                manaMissing = false;
+                _log("[Repot] Mana stock is one below target; accepting normal potion consumption.");
+            }
+            bool otherSuppliesMissing = hpMissing || manaMissing ||
                 RepotSystem.IsPotionTargetMissing(redPots, _repotSystem.RedBuyTarget);
             if (!otherSuppliesMissing && RepotSystem.IsPotionTargetMissing(whitePots, _repotSystem.WhiteBuyTarget))
             {
