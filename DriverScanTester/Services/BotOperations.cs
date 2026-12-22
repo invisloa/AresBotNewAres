@@ -39,6 +39,7 @@ namespace DriverScanTester.Services
                 ["WaitForInCity"] = WaitForInCity,
                 ["GoInsideCOT"] = GoInsideCOT,
                 ["GoInsideCOT2"] = GoInsideCOT2,
+                ["GoInsideHershalCastle2"] = GoInsideHershalCastle2,
                 ["Enter_COT"] = EnterCOT,
                 ["ScanForNpc"] = ScanForNpc,
                 ["EtanaRepotUnstuck"] = EtanaRepotUnstuck,
@@ -51,6 +52,96 @@ namespace DriverScanTester.Services
         /// <summary>True when an operation with this name is registered.</summary>
         public static bool IsKnown(string name) =>
             !string.IsNullOrWhiteSpace(name) && Operations.ContainsKey(name);
+
+        public static async Task<bool> GoInsideHershalCastle2(OperationContext ctx, CancellationToken token)
+        {
+            const int sourceMap = 67;
+            const int cameraAngleBits = 1099584162;
+            const int portalX = 160;
+            const int portalY = 133;
+            const int pollMs = BotConstants.Delays.MapTransitionPollMs;
+            WKeyCameraController? camera = ctx.WCameraController ?? ctx.PathRunner.WCameraController;
+            token.ThrowIfCancellationRequested();
+            if (camera == null || !ctx.Memory.TryBeginPortalTraversal())
+                return false;
+
+            WKeyCameraOwner? owner = null;
+            try
+            {
+                PlayerStateSnapshot source = ctx.Memory.GetPlayerStateSnapshot();
+                if (!source.HasCoherentState || source.Map != sourceMap ||
+                    source.X < portalX || source.X > 174 || Math.Abs(source.Y - portalY) > 4)
+                {
+                    ctx.Log($"[GoInsideHershalCastle2] Expected the final approach to ({portalX},{portalY}) on map {sourceMap}. {source.Describe()}");
+                    return false;
+                }
+
+                ctx.FocusGameWindow();
+                owner = camera.CreateOwner(nameof(GoInsideHershalCastle2), ctx.SendWKeyEvent);
+                bool walking = false;
+                int candidateMap = 0;
+                int stableReads = 0;
+                for (int elapsed = 0; elapsed < BotConstants.Delays.MapTransitionSettleTimeoutMs; elapsed += pollMs)
+                {
+                    bool paused = ctx.PauseController?.IsPaused == true;
+                    PlayerStateSnapshot current = ctx.Memory.GetPlayerStateSnapshot();
+                    bool onSource = current.HasCoherentState && current.Map == sourceMap;
+                    bool shouldWalk = !paused && onSource && current.X > portalX;
+                    if (walking && !shouldWalk)
+                    {
+                        camera.ReleaseW(owner);
+                        walking = false;
+                    }
+
+                    if (camera.HasUnresolvedPhysicalWRelease)
+                        return false;
+
+                    if (paused)
+                    {
+                        await ctx.PauseController!.WaitIfPausedAsync(token);
+                        elapsed -= pollMs;
+                        continue;
+                    }
+
+                    token.ThrowIfCancellationRequested();
+                    if (onSource)
+                        source = current;
+
+                    int map = current.HasCoherentState && !onSource ? current.Map : 0;
+                    stableReads = map == 0 ? 0 : map == candidateMap ? stableReads + 1 : 1;
+                    candidateMap = map;
+                    if (stableReads >= BotConstants.Delays.MapTransitionStableReadCount)
+                    {
+                        ctx.PositionSync?.BeginTransition(nameof(GoInsideHershalCastle2), source);
+                        ctx.Log($"[GoInsideHershalCastle2] Portal transition from map {sourceMap} to map {map} confirmed.");
+                        return true;
+                    }
+
+                    if (shouldWalk && !walking)
+                    {
+                        walking = camera.CanUseExclusiveMovement(owner) &&
+                            camera.TrySetCameraAngleBits(cameraAngleBits) &&
+                            camera.TryAcquireW(owner, requireExclusive: true);
+                        if (!walking)
+                        {
+                            ctx.Log("[GoInsideHershalCastle2] Could not set the portal heading and start walking.");
+                            return false;
+                        }
+                    }
+
+                    await Task.Delay(pollMs, token);
+                }
+
+                ctx.Log("[GoInsideHershalCastle2] Timed out waiting for the portal map change.");
+                return false;
+            }
+            finally
+            {
+                if (owner != null)
+                    camera.ReleaseW(owner);
+                ctx.Memory.EndPortalTraversal();
+            }
+        }
 
         // ───────────────────────── Example operations ─────────────────────────
 

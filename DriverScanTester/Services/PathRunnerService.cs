@@ -17,6 +17,8 @@ namespace DriverScanTester.Services
         WaypointRepotRequested,
         ReportAndGoBack,
         NavigationFailure,
+        PositionUnavailable,
+        RouteRecoveryFailed,
 
         /// <summary>
         /// A confirmed unexpected map change invalidated the route's map invariant.
@@ -325,6 +327,20 @@ namespace DriverScanTester.Services
                     {
                         LastStopReason = PathRunStopReason.ReportAndGoBack;
                         _log("[PathRunner] ReportAndGoBack teleport requested — aborting path (coordinator will start Repot from scratch).");
+                        return false;
+                    }
+
+                    if (movementSystem.HasRouteRecoveryFailed)
+                    {
+                        LastStopReason = PathRunStopReason.RouteRecoveryFailed;
+                        _log("[PathRunner] Route recovery failed. Stopping the path.");
+                        return false;
+                    }
+
+                    if (movementSystem.IsRoutePositionUnavailable)
+                    {
+                        LastStopReason = PathRunStopReason.PositionUnavailable;
+                        _log("[PathRunner] Route position could not be established or recovered. Stopping the path.");
                         return false;
                     }
 

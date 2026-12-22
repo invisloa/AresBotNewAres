@@ -1616,6 +1616,41 @@ namespace DriverScanTester.Tests
             Assert.DoesNotContain(log, line => line.Contains("reset to its first step") || line.Contains("Phase changed to: Failed"));
         }
 
+        [Fact]
+        public async Task OperationRestartBudgetSurvivesRepotAndResetsOnlyForSuccessfulStep()
+        {
+            var memory = new SyncMemory { Map = 35, X = 214, Y = 211, InCity = true };
+            var service = CreateService(memory, RestartOptions(), _ => Task.CompletedTask, out var log);
+            var coordinator = CreateCoordinator(memory, service, log);
+            var operation = new BotFlowStep { Type = BotFlowStepType.Operation, OperationName = "missing-test-operation" };
+            coordinator.ActiveProfile.FlowSteps = [
+                new BotFlowStep { Type = BotFlowStepType.Repot, RepotPaths = [new BotRouteStep { PathFile = "repot.json" }] },
+                operation, operation
+            ];
+            var index = typeof(BotWorkflowCoordinator).GetField("_flowIndex", PrivateInstance)!;
+            var execute = typeof(BotWorkflowCoordinator).GetMethod("ExecuteOperationStepAsync", PrivateInstance)!;
+            Task<bool> Run(int step)
+            {
+                index.SetValue(coordinator, step);
+                return (Task<bool>)execute.Invoke(coordinator, [operation, CancellationToken.None])!;
+            }
+
+            Assert.False(await Run(1));
+            Assert.False(await Run(1));
+            Assert.Equal(0, index.GetValue(coordinator));
+            Assert.False(await Run(2));
+            coordinator.OperationOverride = (_, _) => Task.FromResult(true);
+            Assert.True(await Run(1));
+            coordinator.OperationOverride = null;
+            Assert.False(await Run(1));
+            Assert.False(await Run(2));
+            Assert.False(coordinator.OperationRestartLimitReached);
+            Assert.False(await Run(2));
+            Assert.True(coordinator.OperationRestartLimitReached);
+            Assert.Equal(BotPhase.Failed, coordinator.CurrentPhase);
+            Assert.Equal(2, index.GetValue(coordinator));
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

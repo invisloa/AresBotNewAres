@@ -3808,7 +3808,7 @@ namespace DriverScanTester.ViewModels
 
         private (BotWorkflowCoordinator Coordinator, Task Workflow)? StartWorkflowCore(
             BotProfile profile, bool fromCrashRecovery,
-            CancellationToken startupToken = default, Action? onStarted = null)
+            CancellationToken startupToken = default, Action? onStarted = null, int? potionRecoveryStep = null)
         {
             // A manual workflow start is authoritative: it must abort an automatic
             // recovery that is still waiting for internet / logging in. The recovery's
@@ -3948,6 +3948,8 @@ namespace DriverScanTester.ViewModels
                 profile, AppendBotLog, FocusGameWindow, positionSync, CreateHpPotionThresholdProvider(memoryService))
             {
                 PauseController = PauseController,
+                RefreshPositionAfterLogin = fromCrashRecovery,
+                PotionRecoveryStep = potionRecoveryStep,
                 RecoverRuntimeFailures = workflowClient != null,
                 DropItemsToStorageHouseAsync = token => itemSeller.DropItemsToStorageHouseAsync(PauseController, token),
                 // A confirmed death is a recoverable workflow event owned by the coordinator:
@@ -4295,7 +4297,7 @@ namespace DriverScanTester.ViewModels
         /// recovery may run at a time; the connection-failure latch already guarantees one
         /// trigger per failure episode. Stop All cancels the active recovery.
         /// </summary>
-        private bool StartGameCrashRecovery(BotProfile? activeProfile, string reason)
+        private bool StartGameCrashRecovery(BotProfile? activeProfile, string reason, int? potionRecoveryStep = null)
         {
             CancellationTokenSource? recoveryCts = TryBeginGameOperation(fromWatchdog: true);
             if (recoveryCts == null)
@@ -4307,7 +4309,7 @@ namespace DriverScanTester.ViewModels
                 AresProcessDetector.Instance.TryGetClient((int)failedPid, out failedClient, out _);
             LoginCharacter loginCharacter = SelectedLoginCharacter;
             _ = Task.Run(() => RunGameCrashRecoveryAsync(
-                activeProfile, loginCharacter, recoveryCts, reason, failedPid, failedClient));
+                activeProfile, loginCharacter, recoveryCts, reason, failedPid, failedClient, potionRecoveryStep));
             return true;
         }
 
@@ -4387,7 +4389,8 @@ namespace DriverScanTester.ViewModels
             CancellationTokenSource recoveryCts,
             string? crashReason = null,
             uint failedPid = 0,
-            AresProcessIdentity? failedClient = null)
+            AresProcessIdentity? failedClient = null,
+            int? potionRecoveryStep = null)
         {
             CancellationToken token = recoveryCts.Token;
             BotWorkflowCoordinator? recoveredCoordinator = null;
@@ -4424,7 +4427,7 @@ namespace DriverScanTester.ViewModels
                     AttachToGameForRecoveryAsync,
                     WaitForGameMapLoadedForRecoveryAsync,
                     TeleportToCityForRecoveryAsync,
-                    StartMainProfileForRecoveryAsync,
+                    (selected, ct) => StartMainProfileForRecoveryAsync(selected, ct, potionRecoveryStep),
                     ReleaseAttachmentForRecoveryAsync);
 
                 GameCrashRecoveryOutcome outcome = crashReason == null
@@ -4497,7 +4500,9 @@ namespace DriverScanTester.ViewModels
             try
             {
                 await workflow;
-                if (coordinator.CurrentPhase != BotPhase.Failed)
+                if (coordinator.CurrentPhase == BotPhase.RestartingForRepot)
+                    reason = $"Potion stock insufficient for '{coordinator.ActiveProfile.Name}'. Restarting from Repot.";
+                else if (coordinator.CurrentPhase != BotPhase.Failed)
                     return;
             }
             catch (OperationCanceledException) when (workflow.IsCanceled)
@@ -4509,14 +4514,10 @@ namespace DriverScanTester.ViewModels
                 reason += $" {ex.Message}";
             }
 
-            if (coordinator.StartupEntryFailure.HasValue || coordinator.RepotStartUnconfirmed)
+            if (coordinator.StartupEntryFailure.HasValue || coordinator.RepotStartUnconfirmed ||
+                coordinator.OperationRestartLimitReached || coordinator.PotionRecoveryExhausted)
                 return;
 
-            if (coordinator.StorageDepositFailed)
-            {
-                AppendBotLog("[ConnectionWatchdog] Workflow stopped after an incomplete deposit. Leaving the client open.");
-                return;
-            }
 
             try
             {
@@ -4526,7 +4527,7 @@ namespace DriverScanTester.ViewModels
                         ReferenceEquals(_workflowTask, workflow) &&
                         _attachedGameClient == client &&
                         coordinator.CurrentPhase != BotPhase.Stopping)
-                        StartGameCrashRecovery(coordinator.ActiveProfile, reason);
+                        StartGameCrashRecovery(coordinator.ActiveProfile, reason, coordinator.PotionRecoveryStep);
                 });
             }
             catch (Exception ex)
@@ -4827,7 +4828,8 @@ namespace DriverScanTester.ViewModels
         /// <summary>Starts the resolved main profile once the world/town is ready.</summary>
         private async Task<ProfileStartupOutcome> StartMainProfileForRecoveryAsync(
             BotProfile profile,
-            CancellationToken token)
+            CancellationToken token,
+            int? potionRecoveryStep)
         {
             if (!_isAttached || _attachedGameClient is not { } client)
             {
@@ -4863,7 +4865,7 @@ namespace DriverScanTester.ViewModels
                     return noWorkflow;
                 }
 
-                return Task.FromResult(StartWorkflowCore(profile, fromCrashRecovery: true, token, () => started.TrySetResult()));
+                return Task.FromResult(StartWorkflowCore(profile, fromCrashRecovery: true, token, () => started.TrySetResult(), potionRecoveryStep));
             });
             if (startup is not { } run)
                 return ProfileStartupOutcome.RetryableFailure;
@@ -4872,6 +4874,8 @@ namespace DriverScanTester.ViewModels
             await Task.WhenAny(started.Task, workflow).WaitAsync(token);
             if (workflow.IsCompleted)
             {
+                if (coordinator.PotionRecoveryExhausted)
+                    return ProfileStartupOutcome.Rejected;
                 if (coordinator.RepotStartUnconfirmed)
                 {
                     AppendBotLog("[GameRecovery] The workflow stopped at repot position validation. Check the configured repot starts before restarting the workflow.");

@@ -126,7 +126,6 @@ namespace DriverScanTester.Services
 
         internal StartupEntryOutcome? StartupEntryFailure { get; private set; }
         internal bool RepotStartUnconfirmed { get; private set; }
-        internal bool StorageDepositFailed { get; private set; }
 
         /// <summary>
         /// The one flow step / route selected by the map-based startup detection.
@@ -180,6 +179,9 @@ namespace DriverScanTester.Services
         private int _teleportRetryCount;
         private bool _repotRequiresTeleport;
         private readonly HashSet<int> _stepsAwaitingSuccessfulRetry = new();
+        private const int MaxOperationRepotRestarts = 2;
+        private readonly Dictionary<int, int> _operationRestarts = new();
+        internal bool OperationRestartLimitReached { get; private set; }
         private bool _waitInTownBeforeRepot;
 
         /// <summary>
@@ -188,6 +190,9 @@ namespace DriverScanTester.Services
         /// fails visibly instead of retrying forever.
         /// </summary>
         private int _postRepotVerifyRetryCount;
+        internal int PotionRetryDelayMs { get; set; } = BotConstants.Repot.PostRepotVerifyRetryDelayMs;
+        internal int? PotionRecoveryStep { get; set; }
+        internal bool PotionRecoveryExhausted { get; private set; }
 
         private (string Reason, DestinationValidationContext Destination, PositionSyncResult Position)? _routeStartFailure;
 
@@ -257,6 +262,7 @@ namespace DriverScanTester.Services
         public Action? OnStopped { get; set; }
 
         internal bool RecoverRuntimeFailures { get; init; }
+        internal bool RefreshPositionAfterLogin { get; init; }
 
         /// <summary>Called when the heal monitor confirms that the player has died.</summary>
         public Action? OnPlayerDeathDetected { get; set; }
@@ -539,9 +545,11 @@ namespace DriverScanTester.Services
             {
                 token.ThrowIfCancellationRequested();
                 ResetWorkflowExecution();
+                _operationRestarts.Clear();
+                OperationRestartLimitReached = false;
+                PotionRecoveryExhausted = false;
                 StartupSelectionText = "";
                 StartupEntryFailure = null;
-                StorageDepositFailed = false;
                 RepotStartUnconfirmed = false;
                 _positionSync.Reset();
                 ResetDeathRecoveryState(createNewCancellationSource: true);
@@ -575,7 +583,24 @@ namespace DriverScanTester.Services
                 // ── Map-based startup action detection (exactly once per explicit start) ──
                 // Only this StartAsync path runs the detection: normal loop iterations,
                 // repot, recovery, pause/resume and flow wrapping never do.
-                StartupEntryOutcome startupEntry = await ApplyStartupSelectionAsync(token);
+                StartupEntryOutcome startupEntry;
+                if (PotionRecoveryStep is int repotIndex)
+                {
+                    if (repotIndex < 0 || repotIndex >= _profile.FlowSteps.Count ||
+                        _profile.FlowSteps[repotIndex].Type != BotFlowStepType.Repot)
+                    {
+                        _log("[Repot] The recovery Repot step is missing from the profile.");
+                        StartupEntryFailure = StartupEntryOutcome.Failed;
+                        CurrentPhase = BotPhase.Failed;
+                        return;
+                    }
+                    _flowIndex = repotIndex;
+                    StartupSelectionText = $"Repot after game restart at step {repotIndex + 1}";
+                    _log($"[Repot] {StartupSelectionText}. Starting a fresh purchase cycle.");
+                    startupEntry = StartupEntryOutcome.Selected;
+                }
+                else
+                    startupEntry = await ApplyStartupSelectionAsync(token);
                 if (startupEntry != StartupEntryOutcome.Selected)
                 {
                     if (!token.IsCancellationRequested && !_stopRequested)
@@ -587,7 +612,7 @@ namespace DriverScanTester.Services
                     return;
                 }
 
-                if (!_repotRequiresTeleport)
+                if (!_repotRequiresTeleport && !PotionRecoveryStep.HasValue)
                     _log("[StartProtection] Map-based startup entry in effect — the selected action's map and position were validated. Normal route protection stays active.");
 
                 healTask = Task.Run(async () =>
@@ -674,7 +699,7 @@ namespace DriverScanTester.Services
                     }
                     if (_stopRequested)
                         CurrentPhase = BotPhase.Stopping;
-                    else if (CurrentPhase != BotPhase.Failed && CurrentPhase != BotPhase.Stopping)
+                    else if (CurrentPhase is not (BotPhase.Failed or BotPhase.Stopping or BotPhase.RestartingForRepot))
                         CurrentPhase = BotPhase.Idle;
                     _log("[Coordinator] Workflow stopped.");
                     OnStopped?.Invoke();
@@ -953,7 +978,7 @@ namespace DriverScanTester.Services
             _playerMarkerInterruptionsSinceFullExpCycle = 0;
         }
 
-        private bool RestartFromRepot(string reason, bool duringStartup = false)
+        private bool RestartFromRepot(string reason, bool duringStartup = false, bool skipRepeatCooldown = false)
         {
             if (_stopRequested || IsDeathRecoveryRequested)
                 return false;
@@ -969,7 +994,8 @@ namespace DriverScanTester.Services
             }
 
             ResetStepExecution();
-            _waitInTownBeforeRepot = !duringStartup && !_stepsAwaitingSuccessfulRetry.Add(_flowIndex);
+            bool repeatedFailure = !duringStartup && !_stepsAwaitingSuccessfulRetry.Add(_flowIndex);
+            _waitInTownBeforeRepot = repeatedFailure && !skipRepeatCooldown;
             if (_waitInTownBeforeRepot)
                 _log($"[Recovery] Step {_flowIndex + 1} failed again before completing. A cooldown will start after town arrival.");
             _hasRepotPoint = false;
@@ -1003,7 +1029,7 @@ namespace DriverScanTester.Services
                     continue;
                 }
 
-                if (CurrentPhase == BotPhase.Failed)
+                if (CurrentPhase is BotPhase.Failed or BotPhase.RestartingForRepot)
                     return;
 
                 var steps = _profile.FlowSteps;
@@ -1113,7 +1139,7 @@ namespace DriverScanTester.Services
                 if (!await EnsureStartupRouteEntryValidatedAsync(route, startupEntry.StartMapNumber, "Path", token))
                 {
                     if (!token.IsCancellationRequested)
-                        RestartFromRepot("The starting location for the travel route could not be validated");
+                        RestartFromRepot("The starting location for the travel route could not be validated", skipRepeatCooldown: true);
                     return false;
                 }
                 ConsumeStartupRouteEntry(step, routeIndex);
@@ -1172,7 +1198,7 @@ namespace DriverScanTester.Services
                 case TravelRouteRunResult.ExpectedMapNotReached:
                 case TravelRouteRunResult.UnexpectedMapReached:
                 case TravelRouteRunResult.InvalidMapState:
-                    RestartFromRepot($"Travel ended without a usable destination ({result})");
+                    RestartFromRepot($"Travel ended without a usable destination ({result})", skipRepeatCooldown: true);
                     return false;
 
                 default:
@@ -1305,7 +1331,7 @@ namespace DriverScanTester.Services
                     if (!position.IsReady)
                     {
                         _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Position validation: {position.Kind} ({position.Message}).");
-                        RestartFromRepot("Repot route selection could not validate the current location");
+                        RestartFromRepot("Repot route selection could not validate the current location", skipRepeatCooldown: true);
                         return false;
                     }
 
@@ -1322,7 +1348,7 @@ namespace DriverScanTester.Services
                     if (routeIndex < 0)
                     {
                         _log($"[Repot] No route start matches the current position. {position.State.Describe()}. Check Start map, Start X, Start Y and Tolerance.");
-                        RestartFromRepot("No Repot route starts at this location");
+                        RestartFromRepot("No Repot route starts at this location", skipRepeatCooldown: true);
                         return false;
                     }
                 }
@@ -1336,6 +1362,12 @@ namespace DriverScanTester.Services
                 var result = await RunRouteOnceAsync(repotPath, "Repot path", token);
                 if (token.IsCancellationRequested) return false;
                 if (IsDeathRecoveryRequested) return false;
+
+                if (result is RouteRunResult.PositionUnavailable or RouteRunResult.RecoveryFailed)
+                {
+                    RestartFromRepot($"Repot path could not continue ({result})", skipRepeatCooldown: true);
+                    return false;
+                }
 
                 if (result == RouteRunResult.WaypointRepotRequested)
                 {
@@ -1415,7 +1447,7 @@ namespace DriverScanTester.Services
                     await WaitIfPausedAsync(storageToken);
                     storageToken.ThrowIfCancellationRequested();
                     if (!IsStandingAtRecordedRepotPoint())
-                        return FailStorageVisit("The character moved away from the repot point before the second repot.", storageToken);
+                        return RestartAfterStorageFailure("The character moved away from the repot point before the second repot.", storageToken);
 
                     _log("[Storage House] Back at the repot point. Running a full repot.");
                     await RunShopRepotAsync(storageToken);
@@ -1514,8 +1546,6 @@ namespace DriverScanTester.Services
             var snapshot = _memoryService.GetSnapshot();
             _log($"[Repot] Post-repot: HP Pots: {snapshot.HpPotions}, Mana Pots: {snapshot.ManaPotions}");
 
-            // White already has its own retry budget while the shop is open.
-            // Keep the full repot retry budget for shortages in the other supplies.
             int redPots = _memoryService.GetRedPotionCount();
             int whitePots = _memoryService.GetWhitePotionCount();
             // Auto-healing remains active during repot. Accept a single consumed HP/MP
@@ -1534,36 +1564,41 @@ namespace DriverScanTester.Services
                 manaMissing = false;
                 _log("[Repot] Mana stock is one below target; accepting normal potion consumption.");
             }
-            bool otherSuppliesMissing = hpMissing || manaMissing ||
-                RepotSystem.IsPotionTargetMissing(redPots, _repotSystem.RedBuyTarget);
-            if (!otherSuppliesMissing && RepotSystem.IsPotionTargetMissing(whitePots, _repotSystem.WhiteBuyTarget))
-            {
-                _log($"[Repot] White potion stock is still {whitePots}/{_repotSystem.WhiteBuyTarget} after the shop purchase attempts. Check the shop and restart the workflow.");
-                _postRepotVerifyRetryCount = 0;
-                CurrentPhase = BotPhase.Failed;
-                return false;
-            }
-
-            if (otherSuppliesMissing)
+            if (hpMissing || manaMissing ||
+                RepotSystem.IsPotionTargetMissing(redPots, _repotSystem.RedBuyTarget) ||
+                RepotSystem.IsPotionTargetMissing(whitePots, _repotSystem.WhiteBuyTarget))
             {
                 _postRepotVerifyRetryCount++;
                 if (_postRepotVerifyRetryCount >= BotConstants.Repot.MaxPostRepotVerifyRetries)
                 {
                     _log($"[Repot] Potion targets still not met after {_postRepotVerifyRetryCount} tries " +
                          $"(HP {snapshot.HpPotions}/{_repotSystem.HpBuyTarget}, Mana {snapshot.ManaPotions}/{_repotSystem.ManaBuyTarget}, " +
-                         $"Red {redPots}/{_repotSystem.RedBuyTarget}, White {whitePots}/{_repotSystem.WhiteBuyTarget}). Giving up.");
+                         $"Red {redPots}/{_repotSystem.RedBuyTarget}, White {whitePots}/{_repotSystem.WhiteBuyTarget}).");
                     _postRepotVerifyRetryCount = 0;
-                    CurrentPhase = BotPhase.Failed;
+                    if (PotionRecoveryStep.HasValue || !RecoverRuntimeFailures)
+                    {
+                        PotionRecoveryExhausted = true;
+                        _log(PotionRecoveryStep.HasValue
+                            ? "[Repot] Potion stock still insufficient after game restart. Stopping the profile."
+                            : "[Repot] No game client available for automatic restart.");
+                        CurrentPhase = BotPhase.Failed;
+                    }
+                    else
+                    {
+                        PotionRecoveryStep = _flowIndex;
+                        _log("[Repot] Requesting a full game restart and one fresh Repot cycle.");
+                        CurrentPhase = BotPhase.RestartingForRepot;
+                    }
                     return false;
                 }
                 _log($"[Repot] Potion targets not met " +
                      $"(HP {snapshot.HpPotions}/{_repotSystem.HpBuyTarget}, Mana {snapshot.ManaPotions}/{_repotSystem.ManaBuyTarget}, " +
                      $"Red {redPots}/{_repotSystem.RedBuyTarget}, White {whitePots}/{_repotSystem.WhiteBuyTarget}) — " +
-                     $"waiting {BotConstants.Repot.PostRepotVerifyRetryDelayMs / 60000} min before redoing the full repot " +
+                     $"waiting {PotionRetryDelayMs / 60000} min before redoing the full repot " +
                      $"(attempt {_postRepotVerifyRetryCount}/{BotConstants.Repot.MaxPostRepotVerifyRetries}).");
                 try
                 {
-                    await PausableDelayAsync(BotConstants.Repot.PostRepotVerifyRetryDelayMs, token);
+                    await PausableDelayAsync(PotionRetryDelayMs, token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1574,6 +1609,7 @@ namespace DriverScanTester.Services
                 return false; // stay on this step: next run starts from the top (teleport check + walk + shop + buy)
             }
             _postRepotVerifyRetryCount = 0;
+            PotionRecoveryStep = null;
             await CheckWhitePotionAfterRepotAsync(token);
             _autoBuffController?.OnRepotCompleted();
 
@@ -1604,10 +1640,10 @@ namespace DriverScanTester.Services
             }
 
             if (!IsStandingAtRecordedRepotPoint())
-                return FailStorageVisit("The departure position at the repot point could not be confirmed.", token);
+                return RestartAfterStorageFailure("The departure position at the repot point could not be confirmed.", token);
 
             if (_repotSystem.IsShopOpen() || _repotSystem.IsSellConfirmWindowOpen())
-                return FailStorageVisit("The shop or sale confirmation is still open after repot.", token);
+                return RestartAfterStorageFailure("The shop or sale confirmation is still open after repot.", token);
 
             string outboundStage = $"Go to storage house ('{outbound.PathFile}')";
             string inboundStage = $"Go out from storage house ('{inbound.PathFile}')";
@@ -1641,8 +1677,7 @@ namespace DriverScanTester.Services
                 _log($"[Storage House] {stage}.");
                 if (!await deposit(token))
                 {
-                    StorageDepositFailed = true;
-                    return FailStorageVisit($"{stage}: the deposit did not complete.", token);
+                    return RestartAfterStorageFailure($"{stage}: the deposit did not complete.", token);
                 }
 
                 stage = inboundStage;
@@ -1650,7 +1685,7 @@ namespace DriverScanTester.Services
                     return false;
 
                 return IsStandingAtRecordedRepotPoint() ||
-                    FailStorageVisit($"{stage}: the character is outside the recorded repot point.", token);
+                    RestartAfterStorageFailure($"{stage}: the character is outside the recorded repot point.", token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -1658,7 +1693,7 @@ namespace DriverScanTester.Services
             }
             catch (Exception ex) when (ex is not BotStopRequestedException)
             {
-                return FailStorageVisit($"{stage}: {ex.Message}", token);
+                return RestartAfterStorageFailure($"{stage}: {ex.Message}", token);
             }
         }
 
@@ -1677,13 +1712,13 @@ namespace DriverScanTester.Services
             await WaitIfPausedAsync(token);
             token.ThrowIfCancellationRequested();
             if (route.StartMapNumber > 0 && _memoryService.GetCurrentMap() != route.StartMapNumber)
-                return FailStorageVisit($"{stage}: the configured starting map was not reached.", token);
+                return RestartAfterStorageFailure($"{stage}: the configured starting map was not reached.", token);
 
             if (!await RunRouteStartProtectionAsync(route, stage, token))
             {
                 // A failed storage leg must not invoke the regular route-start recovery.
                 _routeStartFailure = null;
-                return FailStorageVisit($"{stage}: the route start could not be confirmed.", token);
+                return RestartAfterStorageFailure($"{stage}: the route start could not be confirmed.", token);
             }
 
             await WaitBeforeStepAsync(route.PathFile, route.StartDelayMs, stage, token);
@@ -1694,7 +1729,20 @@ namespace DriverScanTester.Services
                 (int)BotConstants.Movement.RouteResyncNearWaypointDistance, stage);
             _log($"[Storage House] {stage}: starting route.");
             var result = await RunLoadedRouteOnceAsync(waypoints, stage, token, arrival);
-            return result == RouteRunResult.Completed || FailStorageVisit($"{stage}: {result}.", token);
+            if (result is RouteRunResult.PositionUnavailable or RouteRunResult.ArrivalUnconfirmed or RouteRunResult.RecoveryFailed)
+            {
+                token.ThrowIfCancellationRequested();
+                RestartFromRepot($"{stage}: position unconfirmed ({result})", skipRepeatCooldown: true);
+                return false;
+            }
+            return result == RouteRunResult.Completed || RestartAfterStorageFailure($"{stage}: {result}.", token);
+        }
+
+        private bool RestartAfterStorageFailure(string reason, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            RestartFromRepot($"[Storage House] {reason}", skipRepeatCooldown: true);
+            return false;
         }
 
         private bool FailStorageVisit(string reason, CancellationToken token)
@@ -1800,11 +1848,28 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Operation step: runs the named custom operation with the runner's retry policy.
-        /// When the operation ultimately fails (returns false, e.g. Enter_COT could not
-        /// find the NPC), the flow restarts from the beginning — i.e. the bot goes back
-        /// to the Repot step and starts the whole flow over instead of failing hard.
+        /// Each operation step keeps its restart budget across Repot and recovery.
+        /// Only a fully validated success or a new workflow clears that budget.
         /// </summary>
+        private void HandleOperationFailure(string reason, CancellationToken token)
+        {
+            if (token.IsCancellationRequested || _stopRequested || IsDeathRecoveryRequested)
+                return;
+
+            int stepIndex = _flowIndex;
+            int restarts = _operationRestarts.GetValueOrDefault(stepIndex);
+            if (restarts >= MaxOperationRepotRestarts)
+            {
+                OperationRestartLimitReached = true;
+                _log($"[Operation] Step {stepIndex + 1}: {reason}. Repot restart limit reached ({restarts}/{MaxOperationRepotRestarts}). Stopping the profile.");
+                CurrentPhase = BotPhase.Failed;
+                return;
+            }
+
+            if (RestartFromRepot($"Step {stepIndex + 1}: {reason}. Operation restart {restarts + 1}/{MaxOperationRepotRestarts}", skipRepeatCooldown: true))
+                _operationRestarts[stepIndex] = restarts + 1;
+        }
+
         private async Task<bool> ExecuteOperationStepAsync(BotFlowStep step, CancellationToken token)
         {
             if (string.IsNullOrWhiteSpace(step.OperationName))
@@ -1837,8 +1902,7 @@ namespace DriverScanTester.Services
                         $"Operation '{step.OperationName}' failed without a map change");
                 }
 
-                _log($"[Operation] Operation '{step.OperationName}' failed after retries. Restarting the flow from the start (repot + start over).");
-                _flowIndex = 0;
+                HandleOperationFailure($"Operation '{step.OperationName}' failed after retries", token);
                 return false;
             }
 
@@ -1876,7 +1940,7 @@ namespace DriverScanTester.Services
                 if (!sync.IsReady)
                 {
                     string observedMap = sync.State.MapReadSucceeded ? sync.State.Map.ToString() : "unreadable";
-                    RestartFromRepot($"Operation '{step.OperationName}' ended at an unconfirmed location ({sync.Kind}, map {observedMap})");
+                    HandleOperationFailure($"Operation '{step.OperationName}' ended at an unconfirmed location ({sync.Kind}, map {observedMap})", token);
                     return false;
                 }
 
@@ -1888,6 +1952,9 @@ namespace DriverScanTester.Services
                     $"Operation '{step.OperationName}' completed without a map change");
             }
 
+            if (token.IsCancellationRequested || IsDeathRecoveryRequested)
+                return false;
+            _operationRestarts.Remove(_flowIndex);
             return true;
         }
 
@@ -1920,7 +1987,7 @@ namespace DriverScanTester.Services
                 if (!await EnsureStartupRouteEntryValidatedAsync(route, startupEntry.StartMapNumber, "ExpLoop", token))
                 {
                     if (!token.IsCancellationRequested)
-                        RestartFromRepot("The starting location for the EXP route could not be validated");
+                        RestartFromRepot("The starting location for the EXP route could not be validated", skipRepeatCooldown: true);
                     return false;
                 }
                 ConsumeStartupRouteEntry(step, routeIndex);
@@ -1937,7 +2004,7 @@ namespace DriverScanTester.Services
                 if (!await EnsureRouteEntryValidatedAsync(route, "ExpLoop", token))
                 {
                     if (!route.StartCheckEnabled && !token.IsCancellationRequested)
-                        RestartFromRepot("The EXP route entry could not be validated");
+                        RestartFromRepot("The EXP route entry could not be validated", skipRepeatCooldown: true);
                     return false;
                 }
             }
@@ -1960,6 +2027,12 @@ namespace DriverScanTester.Services
             // token stays alive and the profile can be recovered.
             using var expCts = CancellationTokenSource.CreateLinkedTokenSource(token, DeathRecoveryCancellationToken);
             var expToken = expCts.Token;
+            if (ExpPathOverride == null && !await WaitForPreciseRouteEntryAsync(waypoints, route.PathFile, token))
+            {
+                RestartFromRepot("EXP route could not establish the player position", skipRepeatCooldown: true);
+                return false;
+            }
+
             int otherPlayerMarkerDetected = 0;
 
             var pathTask = ExpPathOverride?.Invoke(expToken) ?? _pathRunner.RunPathAsync(
@@ -2169,7 +2242,13 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            // ── Confirmed unexpected map transition (highest workflow priority) ──
+            if (_pathRunner.LastStopReason is PathRunStopReason.PositionUnavailable or PathRunStopReason.RouteRecoveryFailed)
+            {
+                RestartFromRepot($"EXP route could not continue ({_pathRunner.LastStopReason})", skipRepeatCooldown: true);
+                return false;
+            }
+
+            // ── Confirmed unexpected map transition ──
             // The obsolete route is already dead. The position is synchronized through
             // the existing PositionSync lifecycle before ANY new position-dependent
             // action. An unresolved position restarts Repot with a town teleport.
@@ -2310,7 +2389,7 @@ namespace DriverScanTester.Services
             if (!sync.IsReady)
             {
                 _log($"[PositionSync] {stepDescription} blocked: position not ready ({sync.Kind}: {sync.Message}; {sync.State.Describe()}).");
-                RestartFromRepot($"{stepDescription} has an unresolved position transition");
+                RestartFromRepot($"{stepDescription} has an unresolved position transition", skipRepeatCooldown: true);
                 return false;
             }
 
@@ -2389,7 +2468,7 @@ namespace DriverScanTester.Services
 
             if (!sync.IsReady)
             {
-                RestartFromRepot($"Post-transition EXP position is unresolved ({sync.Kind}: {sync.Message})");
+                RestartFromRepot($"Post-transition EXP position is unresolved ({sync.Kind}: {sync.Message})", skipRepeatCooldown: true);
                 return false;
             }
 
@@ -2624,6 +2703,8 @@ namespace DriverScanTester.Services
             NavigationFailure,
             CityStuck,
             ArrivalUnconfirmed,
+            PositionUnavailable,
+            RecoveryFailed,
             Incomplete
         }
 
@@ -2759,6 +2840,9 @@ namespace DriverScanTester.Services
             List<Waypoint> waypoints, string stageName, CancellationToken token,
             DestinationValidationContext? arrival = null)
         {
+            if (!await WaitForPreciseRouteEntryAsync(waypoints, stageName, token))
+                return RouteRunResult.PositionUnavailable;
+
             bool completed = await _pathRunner.RunPathAsync(
                 waypoints, loop: false, token,
                 disableAllLoot: _profile.DisableAllLoot,
@@ -2785,6 +2869,10 @@ namespace DriverScanTester.Services
                 return RouteRunResult.NavigationFailure;
             if (!completed && _pathRunner.LastStopReason == PathRunStopReason.CityStuck)
                 return RouteRunResult.CityStuck;
+            if (!completed && _pathRunner.LastStopReason == PathRunStopReason.PositionUnavailable)
+                return RouteRunResult.PositionUnavailable;
+            if (!completed && _pathRunner.LastStopReason == PathRunStopReason.RouteRecoveryFailed)
+                return RouteRunResult.RecoveryFailed;
 
             return completed ? RouteRunResult.Completed : RouteRunResult.Incomplete;
         }
@@ -2927,6 +3015,9 @@ namespace DriverScanTester.Services
 
             if (step.CompletionMode != TravelRouteCompletionMode.ExpectedMapReached)
             {
+                if (!await WaitForPreciseRouteEntryAsync(waypoints, route.PathFile, token))
+                    return TravelRouteRunResult.InvalidMapState;
+
                 // FinalWaypoint: normal non-loop execution.
                 bool completed = await _pathRunner.RunPathAsync(
                     waypoints, loop: false, token,
@@ -2948,12 +3039,44 @@ namespace DriverScanTester.Services
                     return TravelRouteRunResult.WaypointRepotRequested;
                 if (!completed && _pathRunner.LastStopReason == PathRunStopReason.NavigationFailure)
                     return TravelRouteRunResult.NavigationFailure;
+                if (!completed && _pathRunner.LastStopReason is PathRunStopReason.PositionUnavailable or PathRunStopReason.RouteRecoveryFailed)
+                    return TravelRouteRunResult.InvalidMapState;
 
                 return completed ? TravelRouteRunResult.Completed : TravelRouteRunResult.Incomplete;
             }
 
             // ExpectedMapReached: portal-aware execution.
             return await RunMapTransitionRouteAsync(step, stepIndex, stepCount, waypoints, token);
+        }
+
+        private async Task<bool> WaitForPreciseRouteEntryAsync(
+            List<Waypoint> waypoints, string routeLabel, CancellationToken token)
+        {
+            if (!waypoints.Any(waypoint => waypoint.UsesPrecisePosition))
+                return true;
+
+            PlayerStateSnapshot state = _memoryService.GetPlayerStateSnapshot();
+            int map = state.Map;
+            int remainingMs = BotConstants.Delays.PreciseRoutePositionTimeoutMs;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (_memoryService.ReadPrecisePlayerPosition(state, map).HasValue)
+                    return true;
+
+                if (remainingMs <= 0 || (state.MapReadSucceeded && state.Map > 0 && state.Map != map))
+                    break;
+
+                int delayMs = Math.Min(remainingMs, BotConstants.Delays.MapTransitionPollMs);
+                await PausableDelayAsync(delayMs, token);
+                remainingMs -= delayMs;
+                state = _memoryService.GetPlayerStateSnapshot();
+                if (map == 0 && state.MapReadSucceeded)
+                    map = state.Map;
+            }
+
+            _log($"[Path] Route '{routeLabel}' cannot start: Precise X/Y unavailable on map {map}. Last read: {state.Describe()}.");
+            return false;
         }
 
         /// <summary>
@@ -2995,6 +3118,9 @@ namespace DriverScanTester.Services
                     token);
             }
 
+            if (!await WaitForPreciseRouteEntryAsync(waypoints, $"step {stepIndex}/{stepCount}", token))
+                return TravelRouteRunResult.InvalidMapState;
+
             using var routeCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             var routeToken = routeCts.Token;
 
@@ -3002,7 +3128,6 @@ namespace DriverScanTester.Services
             // baseline for the destination position; it is refreshed while walking so
             // it reflects the player's position just before the portal is crossed.
             PlayerStateSnapshot? lastSourceState = _positionSync.CaptureCurrentState();
-            long transitionBeforePath = _positionSync.TransitionId;
 
             var pathTask = _pathRunner.RunPathAsync(
                 waypoints, loop: false, routeToken,
@@ -3075,7 +3200,10 @@ namespace DriverScanTester.Services
 
             if (destinationConfirmed)
                 return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token,
-                    _positionSync.HasValidatedTransitionSince(transitionBeforePath, expectedMap) ? null : lastSourceState);
+                    lastSourceState);
+
+            if (_pathRunner.LastStopReason is PathRunStopReason.PositionUnavailable or PathRunStopReason.RouteRecoveryFailed)
+                return TravelRouteRunResult.InvalidMapState;
 
             // The path finished before the expected destination map was confirmed:
             // give the portal a bounded grace period to activate.
@@ -3119,7 +3247,7 @@ namespace DriverScanTester.Services
                     {
                         _log($"[Path] Step {stepIndex}/{stepCount}: destination map {expectedMap} confirmed during grace period.");
                         return await WaitForMapSettlementAsync(expectedMap, stepIndex, stepCount, token,
-                            _positionSync.HasValidatedTransitionSince(transitionBeforePath, expectedMap) ? null : graceSourceState);
+                            graceSourceState);
                     }
                 }
                 else if (map != sourceMap)
@@ -3189,12 +3317,10 @@ namespace DriverScanTester.Services
                     {
                         if (transitionSource.HasValue)
                         {
-                            if (!_positionSync.HasPendingTransition)
-                            {
-                                _positionSync.BeginTransition(
-                                    $"Path step {stepIndex}/{stepCount} destination map {expectedMap}",
-                                    transitionSource);
-                            }
+                            _positionSync.BeginTransition(
+                                $"Path step {stepIndex}/{stepCount} destination map {expectedMap}",
+                                transitionSource,
+                                requireWRefresh: true);
 
                             PositionSyncResult sync = await _positionSync.SynchronizeAsync(expectedMap, token);
                             if (token.IsCancellationRequested)
@@ -3605,6 +3731,9 @@ namespace DriverScanTester.Services
             DestinationValidationContext? shopDestination = null;
 
             bool repotByPosition = SelectsRepotRouteByPosition(selection.Step);
+            if (RefreshPositionAfterLogin)
+                _positionSync.BeginTransition($"login world entry on map {snapshot.Map}", snapshot, requireWRefresh: true);
+
             if (repotByPosition)
             {
                 var shopDestinations = GetRepotShopDestinations(selection.Step!, snapshot.Map).ToArray();
@@ -3616,6 +3745,11 @@ namespace DriverScanTester.Services
 
                 if (sync.IsReady && FindRepotRouteAtPosition(selection.Step!, sync.State) < 0)
                     shopDestination = shopDestinations.FirstOrDefault(destination => destination.Matches(sync.State));
+            }
+            else if (RefreshPositionAfterLogin)
+            {
+                var loginDestination = DestinationValidationContext.ForMap(snapshot.Map, "login world entry");
+                sync = await _positionSync.SynchronizeAsync(snapshot.Map, loginDestination, token);
             }
             else if (_positionSync.HasPendingTransition)
             {

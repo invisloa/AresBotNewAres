@@ -20,9 +20,10 @@ public sealed class MovementDesyncRouteTests
         path[2].OnArrivalOperation = "some operation";
         path[2].StartCameraAngleBits = 123;
 
-        int entry = MovementDesyncRoute.FindNearest(path, 40, 11, false, 4);
-        int exit = MovementDesyncRoute.FindNearest(path, 11, 0, false, entry);
-        var route = MovementDesyncRoute.Create(path, entry, exit, false, false, 11, 0)!;
+        var (route, entry, exit, _) = MovementDesyncRoute.Create(path, 40, 11, 4, false, false, 11, 0);
+        Assert.Equal(4, entry);
+        Assert.Equal(0, exit);
+        Assert.NotNull(route);
 
         Assert.Equal(new[] { (40f, 10f), (30f, 0f), (20f, 10f), (10f, 0f), (11f, 0f) },
             route.Select(point => (point.X, point.Y)));
@@ -41,7 +42,8 @@ public sealed class MovementDesyncRouteTests
     public void ClosedRouteCanUseTheAdjacentEndpointWithoutCuttingAcrossTheLoop()
     {
         Waypoint[] path = [Point(0, 0), Point(30, 30), Point(30, 0), Point(0, 1)];
-        var route = MovementDesyncRoute.Create(path, 0, 3, true, false, 0, 2)!;
+        var route = MovementDesyncRoute.Create(path, 0, 0, 0, true, false, 0, 2).Points;
+        Assert.NotNull(route);
         Assert.Equal(new[] { (0f, 0f), (0f, 1f), (0f, 2f) }, route.Select(point => (point.X, point.Y)));
     }
 
@@ -51,7 +53,7 @@ public sealed class MovementDesyncRouteTests
         var blocked = Point(20, 0);
         blocked.ZoneRestriction = ZoneRestriction.InCityOnly;
         Waypoint[] path = [Point(10, 0), blocked, Point(30, 0)];
-        Assert.Null(MovementDesyncRoute.Create(path, 0, 2, false, false, 31, 0));
+        Assert.Null(MovementDesyncRoute.Create(path, 10, 0, 0, false, false, 31, 0).Points);
     }
 
     [Theory]
@@ -182,6 +184,7 @@ public sealed class MovementDesyncRouteTests
         await Tick();
         await ExhaustRecovery();
         Assert.Single(logs, line => line.Contains("Return failed"));
+        Assert.True(movement.HasRouteRecoveryFailed);
         int pressesAfterFailure = movement.ForwardPresses;
         for (int i = 0; i < 3; i++)
         {
@@ -195,7 +198,38 @@ public sealed class MovementDesyncRouteTests
 
         Warn(13);
         await Tick();
-        Assert.Contains(logs, line => line.Contains("then (13,2)"));
+        Assert.True(movement.HasRouteRecoveryFailed);
+        Assert.Equal(pressesAfterFailure, movement.ForwardPresses);
+        Assert.Single(logs, line => line.Contains("OnlyMove return"));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(36)]
+    public async Task ChangingWarningsCannotExtendAStalledReturnAcrossActiveTimeout(int map)
+    {
+        var clock = new ManualTimeProvider();
+        var pause = new BotPauseController(clock);
+        var player = new SimulatedPlayer { X = 45, Y = 7, Map = map };
+        var warnings = new Queue<MovementDesyncInfo>();
+        var movement = new TestMovement(player.Create(), [Point(10, 0), Point(30, 0), Point(50, 0)], _ => { })
+        {
+            PauseController = pause,
+            DequeueMovementDesync = (out MovementDesyncInfo result) => warnings.TryDequeue(out result!)
+        };
+        for (int second = 0; second <= 30; second++)
+        {
+            warnings.Enqueue(new MovementDesyncInfo((short)(12 + second % 2), 2, "warning", DateTime.UtcNow));
+            await movement.Update(CancellationToken.None);
+            Assert.Equal(second == 30, movement.HasRouteRecoveryFailed);
+            if (second == 10)
+            {
+                pause.Pause();
+                clock.Advance(TimeSpan.FromMinutes(1));
+                pause.Resume();
+            }
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
     }
 
     private static FieldInfo Field(string name) =>

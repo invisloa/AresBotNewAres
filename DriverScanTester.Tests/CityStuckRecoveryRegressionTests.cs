@@ -1449,7 +1449,7 @@ namespace DriverScanTester.Tests
                 if (wrongReturnEndpoint)
                     Assert.DoesNotContain(lines, line => line.Contains("starting route"));
                 if (!expectedAdvance)
-                    Assert.Equal(BotPhase.Failed, coordinator.CurrentPhase);
+                    Assert.Equal(wrongReturnEndpoint ? BotPhase.Failed : BotPhase.Repot, coordinator.CurrentPhase);
             }
             finally
             {
@@ -1753,7 +1753,9 @@ namespace DriverScanTester.Tests
                     memory, repotSystem, repotDetector, pathLoader, pathRunner, operationRunner,
                     profile, lines.Add, () => { }, positionSync)
                 {
-                    ShopClosedRestartDelayMs = 5
+                    ShopClosedRestartDelayMs = 5,
+                    PotionRetryDelayMs = 1,
+                    RecoverRuntimeFailures = true
                 };
 
                 var repotStep = new BotFlowStep
@@ -1791,9 +1793,17 @@ namespace DriverScanTester.Tests
                 Assert.Contains(lines, line => line.Contains("[Repot] Repot completed."));
                 if (whiteTarget > 0)
                 {
+                    Assert.Contains(lines, line => line.Contains("before redoing the full repot"));
+                    for (int attempt = 1; attempt < BotConstants.Repot.MaxPostRepotVerifyRetries; attempt++)
+                        Assert.False(await RunRepotStepAsync(coordinator, repotStep, timeout.Token));
+                    Assert.Equal(BotPhase.RestartingForRepot, coordinator.CurrentPhase);
+                    Assert.Equal(0, coordinator.PotionRecoveryStep);
+                    Assert.False(coordinator.PotionRecoveryExhausted);
+                    for (int attempt = 0; attempt < BotConstants.Repot.MaxPostRepotVerifyRetries; attempt++)
+                        Assert.False(await RunRepotStepAsync(coordinator, repotStep, timeout.Token));
                     Assert.Equal(BotPhase.Failed, coordinator.CurrentPhase);
-                    Assert.Contains(lines, line => line.Contains("White potion stock is still 0/4"));
-                    Assert.DoesNotContain(lines, line => line.Contains("before redoing the full repot"));
+                    Assert.True(coordinator.PotionRecoveryExhausted);
+                    Assert.Single(lines, line => line.Contains("Requesting a full game restart"));
                 }
             }
             finally

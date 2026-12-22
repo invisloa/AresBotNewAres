@@ -4,7 +4,8 @@ namespace DriverScanTester.Services
     {
         private bool _routeHasPreciseWaypoints;
         private (float X, float Y)? _preciseRoutePosition;
-        private bool _waitingForPreciseRoutePosition;
+        private System.TimeSpan? _preciseRoutePositionMissingSince;
+        internal bool IsRoutePositionUnavailable { get; private set; }
         private bool _resampleRoutePositionAfterOperation;
 
         private (float X, float Y) PositionForWaypoint(Waypoint waypoint, float legacyX, float legacyY)
@@ -16,16 +17,22 @@ namespace DriverScanTester.Services
         {
             if (!waypoint.UsesPrecisePosition || _preciseRoutePosition.HasValue)
             {
-                _waitingForPreciseRoutePosition = false;
+                _preciseRoutePositionMissingSince = null;
                 return true;
             }
 
             StopMoving();
-            if (!_waitingForPreciseRoutePosition)
+            System.TimeSpan? now = PauseController is { } pause
+                ? pause.GetActiveElapsedTime()
+                : System.TimeSpan.FromMilliseconds(System.Environment.TickCount64);
+            if (_preciseRoutePositionMissingSince is not { } missingSince)
             {
+                _preciseRoutePositionMissingSince = now;
                 _log($"[Path] Waiting for valid Precise X/Y before moving to ({waypoint.X}, {waypoint.Y}).");
-                _waitingForPreciseRoutePosition = true;
             }
+            else if ((now - missingSince)?.TotalMilliseconds >= BotConstants.Delays.PreciseRoutePositionTimeoutMs)
+                IsRoutePositionUnavailable = true;
+
             return false;
         }
 

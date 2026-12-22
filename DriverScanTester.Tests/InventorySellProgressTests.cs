@@ -13,7 +13,8 @@ namespace DriverScanTester.Tests
         [InlineData(0, 0, true)]
         [InlineData(1, 1, true)]
         [InlineData(2, 2, true)]
-        [InlineData(3, 2, false)]
+        [InlineData(3, 3, true)]
+        [InlineData(4, 3, false)]
         public async Task StorageDepositRetriesOnlyTheRemainingSlots(int itemCount, int expectedPasses, bool expectedSuccess)
         {
             var pending = new List<int>(Enumerable.Range(6, itemCount));

@@ -1740,6 +1740,7 @@ namespace DriverScanTester
 
             /// <summary>Timeout in ms for destination-map / player-position settlement after a map change.</summary>
             public const int MapTransitionSettleTimeoutMs = 5000;
+            public const int PreciseRoutePositionTimeoutMs = 30000;
 
             /// <summary>Timeout in ms for reading a valid (nonzero) map number before starting a map route.</summary>
             public const int ValidMapReadTimeoutMs = 5000;
@@ -2195,6 +2196,7 @@ namespace DriverScanTester
             /// never released without a completed loot pass.
             /// </summary>
             public const int PostKillOrphanedObligationGraceMs = 3000;
+            public const int PostKillOrphanedObligationTimeoutMs = 30000;
 
             /// <summary>Minimum time (ms) between two "orphaned post-kill obligation" rescue
             /// log lines for the same episode, so a genuinely broken loot service cannot spam

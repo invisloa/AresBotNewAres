@@ -12,10 +12,13 @@ namespace DriverScanTester.Services
         private readonly DateTime _movementRouteStartedAtUtc = DateTime.UtcNow;
         private const int DesyncLegTimeoutSeconds = 5;
         private volatile bool _movementDesyncActive;
+        private bool _movementDesyncReturnFailed;
         private MovementDesyncInfo? _movementDesync;
         private Queue<Waypoint>? _movementDesyncRoute;
         private int _movementDesyncMap;
-        private bool _movementDesyncFailed;
+        private TimeSpan? _desyncBlockedSince;
+        private TimeSpan? _desyncStationarySince;
+        private (int X, int Y) _desyncLastTile;
         private bool _movementDesyncForward;
         private bool _movementDesyncUnstuckUsed;
         private int _movementDesyncResumeHint;
@@ -26,6 +29,9 @@ namespace DriverScanTester.Services
         {
             if (DequeueMovementDesync == null || _initialPath.Count == 0)
                 return false;
+
+            if (_movementDesyncReturnFailed)
+                return true;
 
             if (PauseController?.IsPaused == true)
             {
@@ -48,27 +54,35 @@ namespace DriverScanTester.Services
 
             if (!_movementDesyncActive || _movementDesync == null)
                 return false;
-            if (_movementDesyncFailed)
-                return true;
-
             var player = _memoryService.GetPlayerStateSnapshot();
             if (player.MapReadSucceeded && player.Map > 0 && _movementDesyncMap > 0 && player.Map != _movementDesyncMap)
-                return HoldMovementDesync("map changed during the return");
-
-            if (!player.HasCoherentState || _memoryService.ReadHpForPlayer(player.PlayerBase) is not > 0
-                || !_memoryService.TryGetIsInCity(out bool inCity) || !IsAutoBuffGameForeground()
-                || LootSystemRef?.IsInputQuiescentForMovementDesync == false)
-            {
-                SuspendMovementDesyncInput();
-                return true;
-            }
+                return FailMovementDesyncReturn("map changed during the return");
 
             var precise = _routeHasPreciseWaypoints ? _memoryService.ReadPrecisePlayerPosition(player, player.Map) : null;
-            if (_routeHasPreciseWaypoints && !precise.HasValue)
+            var hp = player.HasCoherentState ? _memoryService.ReadHpForPlayer(player.PlayerBase) : null;
+            TimeSpan? activeTime = PauseController is { } controller
+                ? controller.GetActiveElapsedTime()
+                : Stopwatch.GetElapsedTime(0);
+            if (hp is <= 0 || !IsAutoBuffGameForeground() || !activeTime.HasValue)
             {
+                _desyncBlockedSince = null;
+                _desyncStationarySince = null;
                 SuspendMovementDesyncInput();
                 return true;
             }
+
+            if (!player.HasCoherentState || !_memoryService.TryGetIsInCity(out bool inCity)
+                || !hp.HasValue || (_routeHasPreciseWaypoints && !precise.HasValue)
+                || LootSystemRef?.IsInputQuiescentForMovementDesync == false)
+            {
+                _desyncBlockedSince ??= activeTime;
+                if ((activeTime.Value - _desyncBlockedSince.Value).TotalMilliseconds >=
+                    BotConstants.Delays.PreciseRoutePositionTimeoutMs)
+                    return FailMovementDesyncReturn("player state or input unavailable for 30 seconds");
+                SuspendMovementDesyncInput();
+                return true;
+            }
+            _desyncBlockedSince = null;
 
             var position = precise ?? ((float)player.X, (float)player.Y);
             if (player.X == _movementDesync.TargetX && player.Y == _movementDesync.TargetY)
@@ -77,6 +91,16 @@ namespace DriverScanTester.Services
                 return true;
             }
 
+            // Alternating destinations can keep resetting the individual leg timer.
+            if (_desyncStationarySince == null || _desyncLastTile != (player.X, player.Y))
+            {
+                _desyncLastTile = (player.X, player.Y);
+                _desyncStationarySince = activeTime;
+            }
+            else if ((activeTime.Value - _desyncStationarySince.Value).TotalMilliseconds >=
+                     BotConstants.Delays.PreciseRoutePositionTimeoutMs)
+                return FailMovementDesyncReturn("no tile change for 30 seconds during return");
+
             if (_movementDesyncRoute == null)
             {
                 _movementDesyncMap = player.Map;
@@ -84,7 +108,7 @@ namespace DriverScanTester.Services
                     _initialPath, position.Item1, position.Item2, _movementDesyncResumeHint,
                     LoopPath && IsClosedLoop(), inCity, _movementDesync.TargetX, _movementDesync.TargetY);
                 if (route == null)
-                    return HoldMovementDesync("no usable section of the current route");
+                    return FailMovementDesyncReturn("no usable section of the current route");
                 _movementDesyncRoute = route;
                 _movementDesyncResumeHint = exit;
                 var entryPoint = _initialPath[entry];
@@ -94,7 +118,7 @@ namespace DriverScanTester.Services
 
             var target = _movementDesyncRoute.Peek();
             if (!MovementDesyncRoute.AllowsZone(target, inCity))
-                return HoldMovementDesync("the next waypoint is outside the current zone");
+                return FailMovementDesyncReturn("the next waypoint is outside the current zone");
 
             var (x, y) = target.UsesPrecisePosition && precise.HasValue ? precise.Value : ((float)player.X, (float)player.Y);
             float distance = GeometryUtils.Distance(x, y, target.X, target.Y);
@@ -172,7 +196,7 @@ namespace DriverScanTester.Services
         private bool TryMovementDesyncFallback(string reason)
         {
             if (_movementDesyncRoute is not { Count: > 1 } route)
-                return HoldMovementDesync(reason);
+                return FailMovementDesyncReturn(reason);
 
             // The final tile is already part of the return route. If the detour is blocked,
             // give that tile one direct approach, with its own progress and recovery budget.
@@ -196,7 +220,6 @@ namespace DriverScanTester.Services
 
             _movementDesync = request;
             _movementDesyncRoute = null;
-            _movementDesyncFailed = false;
             _movementDesyncActive = true;
             _finalStandbyActive = false;
             _zoneBlockedSince = DateTime.MinValue;
@@ -225,12 +248,12 @@ namespace DriverScanTester.Services
             RearmInitialHeadingAlignment("movement desync return");
         }
 
-        private bool HoldMovementDesync(string reason)
+        private bool FailMovementDesyncReturn(string reason)
         {
             _reverseDiagonalRecovery.Stop();
             StopMoving();
-            _movementDesyncFailed = true;
-            _log($"[MovementDesync] Return failed ({reason}). Route held.");
+            _movementDesyncReturnFailed = true;
+            _log($"[MovementDesync] Return failed ({reason}). Stopping the route for recovery.");
             return true;
         }
 
@@ -239,7 +262,7 @@ namespace DriverScanTester.Services
             int resume = MovementDesyncRoute.FindNearest(_initialPath, x, y, inCity, _movementDesyncResumeHint);
             if (resume < 0)
             {
-                HoldMovementDesync("no waypoint to resume");
+                FailMovementDesyncReturn("no waypoint to resume");
                 return;
             }
 
@@ -255,6 +278,7 @@ namespace DriverScanTester.Services
             _movementDesyncRoute = null;
             _movementDesync = null;
             _movementDesyncActive = false;
+            _desyncStationarySince = null;
             SynchronizeAutomaticLootPolicy();
         }
     }

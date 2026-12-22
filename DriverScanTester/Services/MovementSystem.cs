@@ -406,6 +406,7 @@ namespace DriverScanTester.Services
 
         /// <summary>True when repeated navigation failures require the workflow coordinator to return to town.</summary>
         public bool IsNavigationFailureEscalationRequested => _navigationFailureEscalationRequested;
+        internal bool HasRouteRecoveryFailed => _movementDesyncReturnFailed || _lootBarrier.HasTerminalFailure;
         internal bool StopOnNavigationStuck { get; set; }
         internal bool IsNavigationStuck { get; private set; }
 
@@ -1575,6 +1576,7 @@ namespace DriverScanTester.Services
         // route once a different valid map is confirmed. ExpectedMap = 0 disables the
         // invariant so multi-map travel paths keep their existing behavior.
         private bool _mapTransitionGuardActive;
+        private TimeSpan? _mapTransitionGuardStartedAt;
         private bool _mapTransitionConfirmed;
         private int _mapTransitionObservedMap;
         private int _mapTransitionConsecutiveReads;
@@ -4971,7 +4973,7 @@ namespace DriverScanTester.Services
                     var result = RouteResyncFromCurrentPosition(currX, currY, isInitialResync: true);
                     _log($"[Tick {_tickCount}] Initial waypoint optimisation result={result} queue={_waypoints.Count}");
                 }
-                _initialResyncDone = true;
+                _initialResyncDone = !_routeHasPreciseWaypoints || _preciseRoutePosition.HasValue;
             }
             else if (!_initialResyncDone)
             {
@@ -8346,12 +8348,20 @@ namespace DriverScanTester.Services
                 return false;
 
             PlayerStateSnapshot snapshot = _memoryService.GetPlayerStateSnapshot();
+            TimeSpan? activeTime = PauseController is { } pause
+                ? pause.GetActiveElapsedTime()
+                : TimeSpan.FromMilliseconds(Environment.TickCount64);
 
             if (!snapshot.HasCoherentState)
             {
                 // Transient invalid/zero map or position read — never evidence of a
                 // destination. A suspended route stays suspended until a coherent read.
-                return !_mapTransitionGuardActive;
+                if (!_mapTransitionGuardActive)
+                    return true;
+
+                _mapTransitionConsecutiveReads = 0;
+                CheckRouteMapGuardTimeout(activeTime);
+                return false;
             }
 
             if (snapshot.Map == ExpectedMap)
@@ -8368,6 +8378,7 @@ namespace DriverScanTester.Services
                 if (_mapTransitionGuardActive)
                 {
                     _mapTransitionGuardActive = false;
+                    _mapTransitionGuardStartedAt = null;
                     _mapTransitionObservedMap = 0;
                     _mapTransitionConsecutiveReads = 0;
                     // Back on the expected map: discard every baseline tied to the
@@ -8412,7 +8423,19 @@ namespace DriverScanTester.Services
                 return false;
             }
 
+            CheckRouteMapGuardTimeout(activeTime);
             return false;
+        }
+
+        private void CheckRouteMapGuardTimeout(TimeSpan? activeTime)
+        {
+            _mapTransitionGuardStartedAt ??= activeTime;
+            if (!IsRoutePositionUnavailable && (activeTime - _mapTransitionGuardStartedAt)?.TotalMilliseconds >=
+                BotConstants.Delays.PreciseRoutePositionTimeoutMs)
+            {
+                IsRoutePositionUnavailable = true;
+                _log($"[ExpMapGuard] Map could not be confirmed for route '{RouteLabel}' within the position timeout.");
+            }
         }
 
         /// <summary>
@@ -10844,13 +10867,19 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            if ((now - _postKillLootOrphanSinceUtc).TotalMilliseconds <
-                BotConstants.Loot.PostKillOrphanedObligationGraceMs)
+            double orphanedMs = (now - _postKillLootOrphanSinceUtc).TotalMilliseconds;
+            if (orphanedMs >= BotConstants.Loot.PostKillOrphanedObligationTimeoutMs)
+            {
+                _lootBarrier.Fail($"Post-kill request {requestId} still has no owner after recovery attempts: {detail}");
+                _log($"[LootBarrier] Post-kill request {requestId} recovery timed out ({detail}).");
+                return;
+            }
+
+            if (orphanedMs < BotConstants.Loot.PostKillOrphanedObligationGraceMs * (_postKillLootOrphanRescues + 1))
                 return;
 
             bool releasedWithholding = _postKillNormalLootWithheld;
             _postKillNormalLootWithheld = false;
-            _postKillLootOrphanSinceUtc = now;
             _postKillLootOrphanRescues++;
             LootSystemRef?.RequestPostKillLootResume(requestId, detail);
 

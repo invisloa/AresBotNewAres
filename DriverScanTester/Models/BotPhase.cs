@@ -40,6 +40,7 @@ namespace DriverScanTester.Models
         Failed,
 
         /// <summary>Recovering position and returning to town after a protected route start failed.</summary>
-        StartProtectionRecovery
+        StartProtectionRecovery,
+        RestartingForRepot
     }
 }

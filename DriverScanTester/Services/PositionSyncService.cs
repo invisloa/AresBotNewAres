@@ -1256,7 +1256,7 @@ namespace DriverScanTester.Services
             int requiredStableReads = Math.Max(1, _options.WRefreshStableReadCount);
 
             _log($"[PositionSync] {reason} detected.");
-            _log($"[PositionSync] Initial post-teleport position: {(initial.MapReadSucceeded ? $"Map={initial.Map}" : "Map=unreadable")} {(initial.PositionReadSucceeded ? $"({initial.X},{initial.Y})" : "(unreadable)")} — not accepted before the mandatory W refresh.");
+            _log($"[PositionSync] Initial post-transition position: {(initial.MapReadSucceeded ? $"Map={initial.Map}" : "Map=unreadable")} {(initial.PositionReadSucceeded ? $"({initial.X},{initial.Y})" : "(unreadable)")} — not accepted before the mandatory W refresh.");
             _log($"[PositionSync] Mandatory W refresh plan: Reason={reason} MaxAttempts={_options.MaxWRefreshAttempts} HoldMs={_options.NudgeKeyDownMs} StableReads={requiredStableReads} Source={(source.HasValue ? source.Value.Describe() : "unknown")} InitialSuspicious={initialPositionSuspicious} Destination={(destination != null ? destination.Describe() : "none")}.");
 
             string lastFailure = "the mandatory W refresh did not run";

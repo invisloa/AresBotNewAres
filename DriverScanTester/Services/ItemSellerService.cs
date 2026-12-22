@@ -1011,7 +1011,7 @@ namespace DriverScanTester.Services
             await pause.WaitIfPausedAsync(token);
             token.ThrowIfCancellationRequested();
             bool storageWasOpen = _memory.IsStorageOpen();
-            if (_memory.IsDialogOpen())
+            if (!storageWasOpen && _memory.IsDialogOpen())
                 return StorageDepositFailed("An NPC dialogue was already open before the scan.");
 
             if (!storageWasOpen && !await OpenStorageForDepositAsync(pause, token))
@@ -1032,9 +1032,6 @@ namespace DriverScanTester.Services
                 () => TryReadDepositSlots(out var slots, logOccupiedSlots: true) ? slots : null,
                 (slots, ct) => TransferStorageSlotsAsync(slots, pause, ct),
                 token);
-            if (!deposited)
-                return StorageDepositFailed("The transfer was interrupted or eligible inventory remained after the retry.");
-
             await pause.WaitIfPausedAsync(token);
             token.ThrowIfCancellationRequested();
             if (!IsGameWindowForeground())
@@ -1045,6 +1042,9 @@ namespace DriverScanTester.Services
 
             if (!await WaitForStorageConditionAsync(() => !_memory.IsStorageOpen(), pause, token))
                 return StorageDepositFailed("The storage window did not close.");
+
+            if (!deposited)
+                return StorageDepositFailed("The transfer was interrupted or eligible inventory remained after the retries.");
 
             _log("[Storage House] No eligible items remain in the deposit slots.");
             return true;
@@ -1090,7 +1090,7 @@ namespace DriverScanTester.Services
         {
             token.ThrowIfCancellationRequested();
             var pending = readPendingSlots();
-            for (int attempt = 0; attempt < 2; attempt++)
+            for (int attempt = 0; attempt < 3; attempt++)
             {
                 if (pending == null || pending.Count == 0)
                     break;
@@ -1132,12 +1132,31 @@ namespace DriverScanTester.Services
                 if (count <= 0)
                     continue;
 
-                if (!CanTransferStorageSlot(slot))
-                    return false;
+                int itemType = inventory.ItemTypes[target.MemorySlot];
+                const int clicksPerPass = 3;
+                for (int click = 1; click <= clicksPerPass; click++)
+                {
+                    await pause.WaitIfPausedAsync(token);
+                    token.ThrowIfCancellationRequested();
+                    if (!CanTransferStorageSlot(slot))
+                        return false;
+                    if (!_memory.TryGetInventorySnapshot(out var current))
+                        return StorageDepositFailed($"Could not verify slot {slot} before click {click}.");
+                    if (current.ItemTypes[target.MemorySlot] != itemType || current.ItemCounts[target.MemorySlot] != count)
+                        break;
 
-                _log($"[Storage House] Right-clicking inventory slot {slot} (requested tab {target.Tab}, count={count}).");
-                RightClickInventorySlot(target);
-                await pause.PausableDelayAsync(80, token);
+                    _log($"[Storage House] Right-clicking inventory slot {slot} (requested tab {target.Tab}, type={itemType}, count={count}, click={click}/{clicksPerPass}).");
+                    RightClickInventorySlot(target);
+                    bool changed = await WaitForStorageConditionAsync(
+                        () => _memory.TryGetInventorySnapshot(out var after) &&
+                              (after.ItemTypes[target.MemorySlot] != itemType ||
+                               after.ItemCounts[target.MemorySlot] != count),
+                        pause, token, timeoutMs: 2000);
+                    if (changed)
+                        break;
+
+                    _log($"[Storage House] Slot {slot} unchanged after click {click}/{clicksPerPass} and 2 seconds.");
+                }
             }
 
             await pause.PausableDelayAsync(200, token);
