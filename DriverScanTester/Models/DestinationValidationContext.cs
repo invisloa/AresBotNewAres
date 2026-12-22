@@ -22,6 +22,7 @@ namespace DriverScanTester.Models
     public sealed class DestinationValidationContext
     {
         private readonly DestinationValidationContext[]? _alternatives;
+        private bool UseCircularRadius { get; init; }
 
         public DestinationValidationContext(
             int expectedMap,
@@ -96,6 +97,10 @@ namespace DriverScanTester.Models
             string label)
             => new(mapNumber, expectedX, expectedY, radiusTiles, label);
 
+        internal static DestinationValidationContext ForPositionWithinDistance(
+            int expectedMap, int expectedX, int expectedY, int radiusTiles, string label)
+            => new(expectedMap, expectedX, expectedY, radiusTiles, label) { UseCircularRadius = true };
+
         /// <summary>
         /// True when the snapshot satisfies the destination expectation: coherent read,
         /// the expected map (when constrained) and the expected coordinates within the
@@ -116,8 +121,11 @@ namespace DriverScanTester.Models
             if (!HasPositionExpectation)
                 return true;
 
-            return Math.Abs((int)state.X - ExpectedX!.Value) <= RadiusTiles &&
-                   Math.Abs((int)state.Y - ExpectedY!.Value) <= RadiusTiles;
+            double dx = (double)state.X - ExpectedX!.Value;
+            double dy = (double)state.Y - ExpectedY!.Value;
+            return UseCircularRadius
+                ? dx * dx + dy * dy <= (double)RadiusTiles * RadiusTiles
+                : Math.Abs(dx) <= RadiusTiles && Math.Abs(dy) <= RadiusTiles;
         }
 
         /// <summary>X offset of the snapshot from the expected position (0 when unknown/unreadable).</summary>

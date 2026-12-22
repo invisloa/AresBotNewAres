@@ -1484,6 +1484,9 @@ namespace DriverScanTester
             /// <summary>Delay after pressing TAB while in combat retarget.</summary>
             public const int CombatRetargetTabMs = 100;
 
+            public const int CombatRetargetCameraSettleMs = 50;
+            public const int CombatRetargetTickMs = 25;
+
             /// <summary>Short wait during combat attack loop.</summary>
             public const int CombatAttackWaitMs = 30;
 

@@ -126,6 +126,7 @@ namespace DriverScanTester.Services
 
         internal StartupEntryOutcome? StartupEntryFailure { get; private set; }
         internal bool RepotStartUnconfirmed { get; private set; }
+        internal bool StorageDepositFailed { get; private set; }
 
         /// <summary>
         /// The one flow step / route selected by the map-based startup detection.
@@ -206,6 +207,8 @@ namespace DriverScanTester.Services
         /// the shorter cooldown; repeated incidents before natural repot get 30 minutes.
         /// </summary>
         private int _playerMarkerInterruptionsSinceFullExpCycle;
+
+        private readonly SemaphoreSlim _potionInput = new(1, 1);
 
         /// <summary>Current phase of the bot workflow.</summary>
         public BotPhase CurrentPhase
@@ -538,6 +541,7 @@ namespace DriverScanTester.Services
                 ResetWorkflowExecution();
                 StartupSelectionText = "";
                 StartupEntryFailure = null;
+                StorageDepositFailed = false;
                 RepotStartUnconfirmed = false;
                 _positionSync.Reset();
                 ResetDeathRecoveryState(createNewCancellationSource: true);
@@ -598,7 +602,16 @@ namespace DriverScanTester.Services
                                 if (token.IsCancellationRequested) break;
                                 continue;
                             }
-                            await healSystem.Update(token);
+                            bool allowPotionInput = _potionInput.Wait(0);
+                            try
+                            {
+                                await healSystem.Update(token, allowPotionInput);
+                            }
+                            finally
+                            {
+                                if (allowPotionInput)
+                                    _potionInput.Release();
+                            }
                             await PausableDelayAsync(100, token); // Update rate for heal/mana
                         }
                     }
@@ -1380,8 +1393,9 @@ namespace DriverScanTester.Services
             try
             {
                 ApplyClassRepotSettings();
-                var inventoryAfterRepot = await _repotSystem.RepotAsync(token, PausableDelayAsync);
-                _shopClosedRepotRestartCount = 0;
+                using var repotCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    token, DeathRecoveryCancellationToken);
+                var inventoryAfterRepot = await RunShopRepotAsync(repotCts.Token);
                 _log("[Repot] Repot completed.");
                 if (_profile.StorageHouseEnabled)
                     _log($"[Repot] Inventory after repot: {inventoryAfterRepot}.");
@@ -1404,10 +1418,10 @@ namespace DriverScanTester.Services
                         return FailStorageVisit("The character moved away from the repot point before the second repot.", storageToken);
 
                     _log("[Storage House] Back at the repot point. Running a full repot.");
-                    await _repotSystem.RepotAsync(storageToken, PausableDelayAsync);
-                    _shopClosedRepotRestartCount = 0;
+                    await RunShopRepotAsync(storageToken);
                     _log("[Repot] Repot completed after Storage House.");
                 }
+                _shopClosedRepotRestartCount = 0;
             }
             catch (BotStopRequestedException)
             {
@@ -1551,6 +1565,19 @@ namespace DriverScanTester.Services
             return true;
         }
 
+        private async Task<RepotInventoryResult> RunShopRepotAsync(CancellationToken token)
+        {
+            await _potionInput.WaitAsync(token);
+            try
+            {
+                return await _repotSystem.RepotAsync(token, PausableDelayAsync);
+            }
+            finally
+            {
+                _potionInput.Release();
+            }
+        }
+
         private async Task<bool> VisitStorageHouseAsync(BotFlowStep step, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -1598,7 +1625,10 @@ namespace DriverScanTester.Services
                 token.ThrowIfCancellationRequested();
                 _log($"[Storage House] {stage}.");
                 if (!await deposit(token))
+                {
+                    StorageDepositFailed = true;
                     return FailStorageVisit($"{stage}: the deposit did not complete.", token);
+                }
 
                 stage = inboundStage;
                 if (!await RunStorageRouteAsync(inbound, inboundWaypoints, stage, _repotPointMap, token))
@@ -1746,11 +1776,11 @@ namespace DriverScanTester.Services
             if (!_hasRepotPoint)
                 return false;
 
-            var (x, y, success) = _memoryService.GetPlayerPosition();
-            if (!success || _memoryService.GetCurrentMap() != _repotPointMap)
+            var state = _memoryService.GetPlayerStateSnapshot();
+            if (!state.HasCoherentState || state.Map != _repotPointMap)
                 return false;
 
-            return GeometryUtils.Distance(x, y, _repotPointX, _repotPointY) <=
+            return GeometryUtils.Distance(state.X, state.Y, _repotPointX, _repotPointY) <=
                    BotConstants.Movement.RouteResyncNearWaypointDistance;
         }
 
@@ -3557,14 +3587,20 @@ namespace DriverScanTester.Services
 
             // ── 3. Post-transition freshness through the existing PositionSync lifecycle ──
             PositionSyncResult sync;
+            DestinationValidationContext? shopDestination = null;
 
             bool repotByPosition = SelectsRepotRouteByPosition(selection.Step);
             if (repotByPosition)
             {
-                // A town snapshot may still contain one coordinate from the previous map
-                // even when reads succeed. Use the configured starts to validate it.
+                var shopDestinations = GetRepotShopDestinations(selection.Step!, snapshot.Map).ToArray();
+                var startupDestination = DestinationValidationContext.ForAnyOf(
+                    [CreateRepotStartDestination(selection.Step!), .. shopDestinations],
+                    "configured repot starts or shop endpoints");
                 sync = await _positionSync.EnsurePositionReadyAsync(
-                    "repot startup location", snapshot.Map, CreateRepotStartDestination(selection.Step!), token);
+                    "repot startup location", snapshot.Map, startupDestination, token);
+
+                if (sync.IsReady && FindRepotRouteAtPosition(selection.Step!, sync.State) < 0)
+                    shopDestination = shopDestinations.FirstOrDefault(destination => destination.Matches(sync.State));
             }
             else if (_positionSync.HasPendingTransition)
             {
@@ -3634,6 +3670,15 @@ namespace DriverScanTester.Services
             {
                 _log($"[Startup] Map changed during position validation ({snapshot.Map} -> {sync.State.Map}).");
                 return null;
+            }
+
+            if (shopDestination is { ExpectedX: int shopX, ExpectedY: int shopY })
+            {
+                _hasRepotPoint = true;
+                _repotPointMap = sync.State.Map;
+                _repotPointX = shopX;
+                _repotPointY = shopY;
+                _log("[Startup] Resuming Repot at the shop. The route walk is already complete.");
             }
 
             _log($"[Startup] Position validated: {sync.State.Describe()} DestinationStatus={sync.DestinationStatus}.");
@@ -4006,6 +4051,24 @@ namespace DriverScanTester.Services
 
         private static bool SelectsRepotRouteByPosition(BotFlowStep? step)
             => step is { Type: BotFlowStepType.Repot, SelectRepotRouteByStartPosition: true };
+
+        private IEnumerable<DestinationValidationContext> GetRepotShopDestinations(BotFlowStep step, int map)
+        {
+            foreach (var route in step.RepotPaths ?? [])
+            {
+                if (CreateRepotRouteStartContext(step, route)?.ExpectedMap != map)
+                    continue;
+
+                var waypoints = _pathLoader.LoadSegment(route.PathFile);
+                if (waypoints is not { Count: > 1 } || waypoints[^1].IsOperationStep)
+                    continue;
+
+                var endpoint = waypoints[^1];
+                yield return DestinationValidationContext.ForPositionWithinDistance(
+                    map, (int)Math.Round(endpoint.X), (int)Math.Round(endpoint.Y),
+                    (int)BotConstants.Movement.RouteResyncNearWaypointDistance, $"{route.PathFile} shop endpoint");
+            }
+        }
 
         private static DestinationValidationContext CreateRepotStartDestination(BotFlowStep step)
         {

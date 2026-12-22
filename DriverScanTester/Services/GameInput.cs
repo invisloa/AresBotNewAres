@@ -78,12 +78,12 @@ namespace DriverScanTester.Services
         internal const byte SCAN_ENTER = BotConstants.Keyboard.ScanEnter;
 
         /// <summary>
-        /// Presses (down + up) a key with a 20 ms gap between down and up.
+        /// Presses and releases a key after the requested hold duration.
         /// </summary>
-        internal static void PressKey(byte vk, byte scan)
+        internal static void PressKey(byte vk, byte scan, int holdMs = BotConstants.Keyboard.PressKeyGapMs)
         {
             keybd_event(vk, scan, 0, 0);
-            Thread.Sleep(BotConstants.Keyboard.PressKeyGapMs);
+            Thread.Sleep(holdMs);
             keybd_event(vk, scan, (uint)KEYEVENTF_KEYUP, 0);
         }
 

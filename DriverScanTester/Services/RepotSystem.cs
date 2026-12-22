@@ -90,6 +90,8 @@ namespace DriverScanTester.Services
         private const int ShopRelX = 145;
         private const int ShopRelY = 460;
         private const int PotionQuantityDialogDelayMs = 1000;
+        private const int RecoveryPollMs = 100;
+        private const int RecoveryConfirmationMs = 3000;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool GetWindowRect(nint hWnd, out RECT lpRect);
@@ -115,6 +117,7 @@ namespace DriverScanTester.Services
             // Fallback: single fixed-position click (window-relative calibration).
             (int clickX, int clickY) = GetShopClickPosition();
             _log($"Shop click absolute: ({clickX}, {clickY})");
+            EnsureGameWindowFocused();
             MouseOperations.MoveAndLeftClickAbsolute(clickX, clickY, 200);
 
             // Wait for shop to open?
@@ -136,13 +139,7 @@ namespace DriverScanTester.Services
             _log("Buying Potions...");
             // City-specific buy positions: Kharon, Etana and Hershal each have their
             // own shop layout; everything else falls back to the Hershal positions.
-            var positions = _memoryService.GetCurrentMap() switch
-            {
-                ItemSellerService.MapKharon => RepotMousePositions.mousePositionsForKharonBuying,
-                ItemSellerService.MapEtana => RepotMousePositions.mousePositionsForEtanBuying,
-                ItemSellerService.MapHershal => RepotMousePositions.mousePositionsForHershalBuying,
-                _ => RepotMousePositions.mousePositionsForHershalBuying[..4]
-            };
+            var positions = GetPotionBuyPositions();
 
             foreach (var (slot, target) in GetPotionBuyOrder(HpBuyTarget, ManaBuyTarget, RedBuyTarget, WhiteBuyTarget))
             {
@@ -203,6 +200,8 @@ namespace DriverScanTester.Services
 
                 if (quantity < 5)
                     await BuySinglesAsync(position, target, readCount, delayAsync, token);
+                else if (slot is 0 or 3)
+                    await BuyHpOrManaStockAsync(position, target, readCount, delayAsync, token);
                 else
                 {
                     EnsureShopOpenForClick($"potion buy click for slot {slot}");
@@ -214,36 +213,38 @@ namespace DriverScanTester.Services
             }
         }
 
+        private (int X, int Y)[] GetPotionBuyPositions() => _memoryService.GetCurrentMap() switch
+        {
+            ItemSellerService.MapKharon => RepotMousePositions.mousePositionsForKharonBuying,
+            ItemSellerService.MapEtana => RepotMousePositions.mousePositionsForEtanBuying,
+            ItemSellerService.MapHershal => RepotMousePositions.mousePositionsForHershalBuying,
+            _ => RepotMousePositions.mousePositionsForHershalBuying[..4]
+        };
+
         private async Task BuySinglesAsync(
             (int X, int Y) position, int target, Func<int> readCount,
             Func<int, CancellationToken, Task> delayAsync, CancellationToken token)
         {
-            const int intervalMs = 100;
             token.ThrowIfCancellationRequested();
             EnsureShopOpenForClick("single item purchase");
             MoveCalibrated(position.X, position.Y);
-            await delayAsync(intervalMs, token);
-
-            int clicks = 0;
-            while (true)
+            await delayAsync(RecoveryPollMs, token);
+            int stock = readCount();
+            while (stock < target)
             {
                 token.ThrowIfCancellationRequested();
-                int stock = readCount();
-                if (stock >= target)
+                EnsureShopOpenForClick("single item right click");
+                MoveCalibrated(position.X, position.Y);
+                MouseOperations.RightClick();
+                await delayAsync(RecoveryPollMs, token);
+
+                int updatedStock = await WaitForPurchaseAsync(stock + 1, readCount, delayAsync, token);
+                if (updatedStock <= stock)
                 {
-                    _log($"[Repot] {readCount.Method.Name}: stock {stock}/{target} after {clicks} right clicks.");
+                    _log($"[Repot] {readCount.Method.Name}: purchase not confirmed at stock {updatedStock}/{target}.");
                     return;
                 }
-
-                MoveCalibrated(position.X, position.Y);
-                EnsureShopOpenForClick("single item right click");
-                token.ThrowIfCancellationRequested();
-                // RightClick holds the button down for 50 ms. Count that time in the interval.
-                long started = Environment.TickCount64;
-                MouseOperations.RightClick();
-                clicks++;
-                int remainingMs = (int)Math.Max(0, intervalMs - (Environment.TickCount64 - started));
-                await delayAsync(remainingMs, token);
+                stock = updatedStock;
             }
         }
 
@@ -319,12 +320,13 @@ namespace DriverScanTester.Services
             // window is open.
             EnsureShopOpenForClick("quantity field move/click");
 
-            // Move to the quantity input field (calibrated absolute 1295,530 at
-            // reference window 445,105), wait for the dialog, then click once.
+            // Let the quantity field settle with the pointer over it, as in the
+            // original shop sequence. Reposition after the wait in case it moved.
             MoveCalibrated(1295, 530);
             await delayAsync(quantityDialogDelayMs, token);
             token.ThrowIfCancellationRequested();
             EnsureShopOpenForClick("quantity field click");
+            MoveCalibrated(1295, 530);
             MouseOperations.LeftClick(); // Down/Up with delay
             await delayAsync(BotConstants.Delays.PostBuyClickMs, token);
             token.ThrowIfCancellationRequested();
@@ -337,6 +339,7 @@ namespace DriverScanTester.Services
                 foreach (char c in digits.ToString())
                 {
                     token.ThrowIfCancellationRequested();
+                    EnsureShopOpenForClick("quantity digit");
                     PressKey((byte)(0x30 + (c - '0'))); // VK_0..VK_9
                 }
             }
@@ -349,10 +352,10 @@ namespace DriverScanTester.Services
                 await delayAsync(BotConstants.Delays.PostBuyClickMs, token);
                 token.ThrowIfCancellationRequested();
 
-                MoveCalibrated(560, 520);
                 await delayAsync(BotConstants.Delays.PostBuyClickMs, token);
                 token.ThrowIfCancellationRequested();
                 EnsureShopOpenForClick("maximum quantity selection");
+                MoveCalibrated(560, 520);
                 MouseOperations.LeftClick();
             }
 
@@ -368,7 +371,7 @@ namespace DriverScanTester.Services
             // filled. Discard an amount that would now exceed the target.
             if (getRemainingQuantity != null && getRemainingQuantity() < digits)
             {
-                _log("[Repot] White potion stock increased before confirmation. Dismissing the stale quantity.");
+                _log("[Repot] Potion stock increased before confirmation. Dismissing the stale quantity.");
                 GameInput.PressKey(GameInput.VK_ESCAPE, GameInput.SCAN_ESCAPE);
                 return;
             }
@@ -391,7 +394,10 @@ namespace DriverScanTester.Services
         private void EnsureShopOpenForClick(string operation)
         {
             if (IsShopOpen())
+            {
+                EnsureGameWindowFocused();
                 return;
+            }
 
             _log($"Repot: Shop window is CLOSED before '{operation}' — aborting the repot sequence without sending the click.");
             throw new ShopWindowClosedException(
@@ -560,11 +566,227 @@ namespace DriverScanTester.Services
             EnsureShopOpenForClick("start of the potion buy step");
             await BuyPotionsAsync(token, delayAsync);
 
-            // Close Shop (Escape key)
-            token.ThrowIfCancellationRequested();
-            GameInput.PressKey(GameInput.VK_ESCAPE, GameInput.SCAN_ESCAPE);
-            token.ThrowIfCancellationRequested();
+            await RestorePlayerAndReplacePotionsAsync(delayAsync, token);
+
             return _itemSeller.ScanInventoryForDeposit();
+        }
+
+        private async Task RestorePlayerAndReplacePotionsAsync(
+            Func<int, CancellationToken, Task> delayAsync, CancellationToken token)
+        {
+            await CloseShopForRecoveryAsync(delayAsync, token);
+            int hpStock = GetRecoveryStockTarget(ReadRecoveryPotionCount(true), HpBuyTarget);
+            int manaStock = GetRecoveryStockTarget(ReadRecoveryPotionCount(false), ManaBuyTarget);
+            var positions = GetPotionBuyPositions();
+            int previousDeficit = int.MaxValue;
+
+            // Repeat if restoring a stat takes more potions than can be used while
+            // keeping its inventory slot reserved.
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var (currentHp, maxCurrentHp, currentMana, maxCurrentMana) = ReadRecoveryStats();
+                int deficit = Math.Max(0, maxCurrentHp - currentHp) + Math.Max(0, maxCurrentMana - currentMana);
+                if (deficit > 0 && deficit >= previousDeficit)
+                    throw new InvalidOperationException("HP and mana did not make progress across repot restocks.");
+                if ((currentHp < maxCurrentHp && ReadRecoveryPotionCount(true) > BotConstants.Repot.PotionSlotReserve) ||
+                    (currentMana < maxCurrentMana && ReadRecoveryPotionCount(false) > BotConstants.Repot.PotionSlotReserve))
+                    previousDeficit = deficit;
+
+                bool hpFull = await DrinkUntilFullAsync(true, delayAsync, token);
+                bool manaFull = await DrinkUntilFullAsync(false, delayAsync, token);
+
+                // A short initial purchase may leave too few usable potions to
+                // recover. In that case, finish stocking up to the profile limit.
+                if (!hpFull && HpBuyTarget != BotConstants.Repot.MaxPotionBuyTarget)
+                    hpStock = HpBuyTarget;
+                if (!manaFull && ManaBuyTarget != BotConstants.Repot.MaxPotionBuyTarget)
+                    manaStock = ManaBuyTarget;
+
+                bool replaceHp = ReadRecoveryPotionCount(true) < hpStock;
+                bool replaceMana = ReadRecoveryPotionCount(false) < manaStock;
+                if (!replaceHp && !replaceMana)
+                {
+                    if (!hpFull || !manaFull)
+                        throw new InvalidOperationException("Repot restoration ran out of usable HP or mana potions. Check potion stock and profile limits.");
+
+                    var (hp, maxHp, mana, maxMana) = ReadRecoveryStats();
+                    if (hp >= maxHp && mana >= maxMana)
+                    {
+                        _log($"[Repot] HP {hp}/{maxHp} and mana {mana}/{maxMana} are full. Potion replacement is complete.");
+                        return;
+                    }
+
+                    throw new InvalidOperationException("HP or mana dropped before repot restoration could be verified.");
+                }
+
+                token.ThrowIfCancellationRequested();
+                OpenShop();
+                if (replaceHp)
+                    await ReplacePotionsAsync(positions[3], hpStock, true, delayAsync, token);
+                if (replaceMana)
+                    await ReplacePotionsAsync(positions[0], manaStock, false, delayAsync, token);
+                await CloseShopForRecoveryAsync(delayAsync, token);
+            }
+        }
+
+        private async Task CloseShopForRecoveryAsync(
+            Func<int, CancellationToken, Task> delayAsync, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            EnsureGameWindowFocused();
+            CloseShopWindowIfOpen();
+            await delayAsync(BotConstants.Delays.BuyPotionIntervalMs, token);
+            if (IsShopOpen() || IsSellConfirmWindowOpen())
+                throw new InvalidOperationException("The shop did not close before repot restoration.");
+        }
+
+        private async Task<bool> DrinkUntilFullAsync(
+            bool restoreHp, Func<int, CancellationToken, Task> delayAsync, CancellationToken token)
+        {
+            string stat = restoreHp ? "HP" : "mana";
+            int startingValue = -1;
+            int previousValue = -1;
+            int pressesWithoutProgress = 0;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var (hp, maxHp, mana, maxMana) = ReadRecoveryStats();
+                int current = restoreHp ? hp : mana;
+                if (current >= (restoreHp ? maxHp : maxMana))
+                    return true;
+
+                if (startingValue < 0)
+                    startingValue = current;
+                if (current > previousValue)
+                    pressesWithoutProgress = 0;
+                if (pressesWithoutProgress >= 3)
+                    throw new InvalidOperationException($"Repot potions did not restore {stat}. Check the potion hotkey.");
+
+                int count = ReadRecoveryPotionCount(restoreHp);
+                if (count <= BotConstants.Repot.PotionSlotReserve)
+                {
+                    if (pressesWithoutProgress > 0 && current <= startingValue)
+                        throw new InvalidOperationException($"Repot potions did not restore {stat} before reaching the potion reserve.");
+                    return false;
+                }
+
+                if (IsShopOpen() || IsSellConfirmWindowOpen())
+                    throw new InvalidOperationException("The shop reopened during repot restoration.");
+                EnsureGameWindowFocused();
+                previousValue = current;
+                pressesWithoutProgress++;
+                GameInput.PressKey(
+                    restoreHp ? GameInput.VK_1 : GameInput.VK_2,
+                    restoreHp ? GameInput.SCAN_1 : GameInput.SCAN_2,
+                    BotConstants.Delays.HealManaKeyPressMs);
+                await delayAsync(BotConstants.Delays.BuyPotionIntervalMs, token);
+                // A stat update can arrive before the potion count. Wait for the
+                // inventory to settle before deciding whether another key is safe.
+                for (int waitedMs = 0; waitedMs < RecoveryConfirmationMs &&
+                    ReadRecoveryPotionCount(restoreHp) >= count; waitedMs += RecoveryPollMs)
+                {
+                    await delayAsync(RecoveryPollMs, token);
+                }
+            }
+        }
+
+        private (int Hp, int MaxHp, int Mana, int MaxMana) ReadRecoveryStats()
+        {
+            if (_memoryService.ReadRepotVitals() is not { } vitals ||
+                vitals.Hp <= 0 || vitals.Mana < 0 || vitals.MaxHp <= 0 || vitals.MaxMana <= 0)
+                throw new InvalidOperationException("Could not verify a living player's current and maximum HP and mana during repot.");
+
+            return (vitals.Hp, vitals.MaxHp, vitals.Mana, vitals.MaxMana);
+        }
+
+        private static int GetRecoveryStockTarget(int stock, int buyTarget) =>
+            buyTarget == BotConstants.Repot.MaxPotionBuyTarget ? stock : Math.Min(stock, buyTarget);
+
+        private int ReadRecoveryPotionCount(bool hp) =>
+            _memoryService.ReadRecoveryPotionCount(hp) ??
+            throw new InvalidOperationException($"Could not verify {(hp ? "HP" : "mana")} potion stock during repot.");
+
+        private void EnsureGameWindowFocused()
+        {
+            if (!_itemSeller.IsGameWindowForeground())
+                throw new BotStopRequestedException("The game window lost focus during repot.");
+        }
+
+        private async Task ReplacePotionsAsync(
+            (int X, int Y) position, int target, bool hp,
+            Func<int, CancellationToken, Task> delayAsync, CancellationToken token)
+        {
+            int ReadCount() => ReadRecoveryPotionCount(hp);
+            int stock = ReadCount();
+            while (stock < target)
+            {
+                token.ThrowIfCancellationRequested();
+                int quantity = Math.Min(target - stock, 999);
+                int expectedStock = stock + (quantity < 5 ? 1 : quantity);
+                EnsureShopOpenForClick("recovery potion replacement");
+                if (quantity < 5)
+                {
+                    MoveCalibrated(position.X, position.Y);
+                    EnsureShopOpenForClick("recovery potion right click");
+                    MouseOperations.RightClick();
+                }
+                else
+                {
+                    ClickCalibrated(position.X, position.Y, 150);
+                    await BuyPotionQuantityAsync(quantity, delayAsync, token);
+                }
+
+                stock = await WaitForPurchaseAsync(expectedStock, ReadCount, delayAsync, token);
+                if (stock < expectedStock)
+                    throw new InvalidOperationException($"Could not confirm the {(hp ? "HP" : "mana")} potion replacement. Stock {stock}, expected {expectedStock}.");
+            }
+        }
+
+        private async Task BuyHpOrManaStockAsync(
+            (int X, int Y) position, int target, Func<int> readCount,
+            Func<int, CancellationToken, Task> delayAsync, CancellationToken token)
+        {
+            const int maxAttempts = 2;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                int before = readCount();
+                int remaining = target - before;
+                if (remaining <= 0)
+                    return;
+                if (remaining < 5)
+                {
+                    await BuySinglesAsync(position, target, readCount, delayAsync, token);
+                    return;
+                }
+
+                int quantity = Math.Min(remaining, 999);
+                EnsureShopOpenForClick("HP or mana bulk purchase");
+                ClickCalibrated(position.X, position.Y, 150);
+                await BuyPotionQuantityAsync(quantity, delayAsync, token,
+                    getRemainingQuantity: () => target - readCount());
+                int after = await WaitForPurchaseAsync(before + quantity, readCount, delayAsync, token);
+                _log($"[Repot] {readCount.Method.Name}: stock {before} -> {after}/{target} (purchase {attempt}/{maxAttempts}).");
+                if (after >= target)
+                    return;
+            }
+        }
+
+        private async Task<int> WaitForPurchaseAsync(
+            int expectedStock, Func<int> readCount, Func<int, CancellationToken, Task> delayAsync,
+            CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            int stock = readCount();
+            for (int waitedMs = 0; stock < expectedStock && waitedMs < RecoveryConfirmationMs; waitedMs += RecoveryPollMs)
+            {
+                await delayAsync(RecoveryPollMs, token);
+                token.ThrowIfCancellationRequested();
+                EnsureShopOpenForClick("purchase confirmation");
+                stock = readCount();
+            }
+            return stock;
         }
 
         #endregion

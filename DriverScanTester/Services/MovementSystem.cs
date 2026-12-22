@@ -816,9 +816,13 @@ namespace DriverScanTester.Services
             (_isMovingForward && !_isUnstuckRoutineActive && !_reverseDiagonalRecovery.IsActive &&
              !IsMobGroupingSequenceActive && !_combatGateReturnActive)
             ? BotConstants.Delays.PathRunnerMovementTickMs
-            : _dotOpeningController.IsOpeningActive
-                ? BotConstants.Delays.CombatAttackWaitMs
-                : BotConstants.Delays.PathRunnerTickMs;
+            : !_isMovingForward && _combatRetargetCameraStage != CombatRetargetCameraStage.None
+                ? (_combatRetargetAwaitingSelection
+                    ? BotConstants.Delays.PreTabWaitMs
+                    : BotConstants.Delays.CombatRetargetTickMs)
+                : _dotOpeningController.IsOpeningActive
+                    ? BotConstants.Delays.CombatAttackWaitMs
+                    : BotConstants.Delays.PathRunnerTickMs;
 
         /// <summary>
         /// Cancels only the grouping-owned sequence and releases inputs through the existing
@@ -1841,6 +1845,7 @@ namespace DriverScanTester.Services
         private bool _combatRetargetFailed;
         private long _postKillRetargetRequestId;
         private int _postKillTargetReleaseId;
+        private long _stalledTargetLootRequestId;
         private int _postKillTargetReleaseAttempts;
         private bool _postKillTargetReleaseRefusalLogged;
         private DateTime _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
@@ -3394,9 +3399,10 @@ namespace DriverScanTester.Services
             return clickCompleted;
         }
 
-        private void QueuePostKillTargetRelease(int targetId)
+        private void QueuePostKillTargetRelease(int targetId, long stalledTargetLootRequestId = 0)
         {
             _postKillTargetReleaseId = Math.Max(0, targetId);
+            _stalledTargetLootRequestId = stalledTargetLootRequestId;
             _postKillTargetReleaseAttempts = 0;
             _postKillTargetReleaseRefusalLogged = false;
             _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
@@ -3415,8 +3421,7 @@ namespace DriverScanTester.Services
                 return;
             if (selectedTargetId != targetId)
             {
-                QueuePostKillTargetRelease(0);
-                ResumePostKillLootWithNoTarget(token, "target no longer selected");
+                CompletePostKillTargetRelease(selectedTargetId, token);
                 return;
             }
 
@@ -3452,8 +3457,7 @@ namespace DriverScanTester.Services
             if (_memoryService.TryGetSelectedTargetId(out int targetAfterClick) && targetAfterClick != targetId)
             {
                 _log("[PostKillTarget] LeftClick center — release verified");
-                QueuePostKillTargetRelease(0);
-                ResumePostKillLootWithNoTarget(token, "no target after center click");
+                CompletePostKillTargetRelease(targetAfterClick, token);
                 return;
             }
 
@@ -3467,6 +3471,30 @@ namespace DriverScanTester.Services
             }
 
             _postKillTargetReleaseRetryAtUtc = DateTime.UtcNow.AddMilliseconds(PostKillTargetReleaseRetryDelayMs);
+        }
+
+        private void CompletePostKillTargetRelease(int selectedTargetId, CancellationToken token)
+        {
+            long stalledRequestId = _stalledTargetLootRequestId;
+            QueuePostKillTargetRelease(0);
+
+            if (selectedTargetId is not (0 or -1) || token.IsCancellationRequested ||
+                Volatile.Read(ref _stopRequested) != 0)
+                return;
+
+            // A verified release after a combat stall already identifies the owner
+            // and its request. Resume that exact request even if the generic orphan
+            // detection still sees queued work or stale combat bookkeeping.
+            if (stalledRequestId > 0 && !IsAutomaticLootDisabled &&
+                RequiresMandatoryLootBarrier(CurrentMode) &&
+                LootSystemRef?.RequestPostKillLootResume(stalledRequestId, "stalled combat target released") == true)
+            {
+                _postKillNormalLootWithheld = false;
+                _postKillLootOrphanSinceUtc = DateTime.UtcNow;
+                return;
+            }
+
+            ResumePostKillLootWithNoTarget(token, "target no longer selected");
         }
 
         private void UpdateCombatGateTargetSuppression()
@@ -5323,11 +5351,6 @@ namespace DriverScanTester.Services
                 CancelMobGrouping($"{combatAction} has priority");
             if (combatAction == CombatAction.TargetRejected)
                 CancelMobGrouping("combat target rejected");
-            if (combatAction != CombatAction.None && combatAction != CombatAction.CombatWait &&
-                combatAction != CombatAction.TargetRejected)
-            {
-                _log($"[Tick {_tickCount}] Combat: {combatAction}");
-            }
 
             // Combat tracking happens before actions that can own the rest of the tick.
             // A post-kill loot obligation is armed
@@ -5396,6 +5419,10 @@ namespace DriverScanTester.Services
                     success,
                     token))
                 return;
+
+            if (combatAction != CombatAction.None && combatAction != CombatAction.CombatWait &&
+                combatAction != CombatAction.TargetRejected)
+                _log($"[Tick {_tickCount}] Combat: {combatAction}");
 
             bool travelTabSent = false;
             switch (combatAction)
@@ -9614,7 +9641,7 @@ namespace DriverScanTester.Services
                 StopMoving();
                 _combatHandler.ResetState();
                 _combatHandler.AvoidTarget(targetId);
-                QueuePostKillTargetRelease(targetId);
+                QueuePostKillTargetRelease(targetId, _lootBarrier.RequestId);
                 ProcessPostKillTargetRelease(token);
                 return true;
             }
@@ -10742,7 +10769,6 @@ namespace DriverScanTester.Services
                      "the shared loot scan waits until that check finds no mob.");
             }
             StartCombatRetargetSearch();
-            await Task.Delay(BotConstants.Delays.CombatRetargetTabMs, token);
             return true;
         }
 
@@ -11108,7 +11134,7 @@ namespace DriverScanTester.Services
             }
 
             ReleaseCombatKeys();
-            await Task.Delay(BotConstants.Delays.CombatRetargetTabMs, token);
+            await Task.Delay(BotConstants.Delays.CombatRetargetCameraSettleMs, token);
 
             bool cameraCheckAttempted;
             bool cameraReadSucceeded;
@@ -11137,8 +11163,8 @@ namespace DriverScanTester.Services
             string stageName = GetCombatRetargetStageName(stage);
             _log($"[CombatRetarget] Stage={stageName} cameraRequested={expectedDistance} cameraActual={actualDistance}");
             _log($"[CombatRetarget] TAB sent stage={stageName}");
+            // The next update samples the selection after TickIntervalMs gives TAB time to resolve.
             _combatRetargetAwaitingSelection = true;
-            await Task.Delay(BotConstants.Delays.PreTabWaitMs, token);
             return true;
         }
 

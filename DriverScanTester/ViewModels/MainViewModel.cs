@@ -4512,6 +4512,12 @@ namespace DriverScanTester.ViewModels
             if (coordinator.StartupEntryFailure.HasValue || coordinator.RepotStartUnconfirmed)
                 return;
 
+            if (coordinator.StorageDepositFailed)
+            {
+                AppendBotLog("[ConnectionWatchdog] Workflow stopped after an incomplete deposit. Leaving the client open.");
+                return;
+            }
+
             try
             {
                 await RunOnUiThreadAsync(() =>

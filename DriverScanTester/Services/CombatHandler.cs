@@ -535,7 +535,6 @@ namespace DriverScanTester.Services
                 (DateTime.Now - _lastMoveModeTabTime).TotalSeconds < MOVE_MODE_TAB_INTERVAL_SECONDS)
                 return CombatAction.None;
 
-            _log("[Combat] TAB target-cycle requested (move mode).");
             _lastMoveModeTabTime = DateTime.Now;
             return killedSinceLastEvaluation ? CombatAction.TabAfterKill : CombatAction.TabTarget;
         }

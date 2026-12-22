@@ -80,14 +80,16 @@ namespace DriverScanTester.Services
             if (_movementDesyncRoute == null)
             {
                 _movementDesyncMap = player.Map;
-                int entry = MovementDesyncRoute.FindNearest(_initialPath, position.Item1, position.Item2, inCity, _movementDesyncResumeHint);
-                int exit = MovementDesyncRoute.FindNearest(_initialPath, _movementDesync.TargetX, _movementDesync.TargetY, inCity, entry);
-                _movementDesyncRoute = MovementDesyncRoute.Create(_initialPath, entry, exit, LoopPath && IsClosedLoop(),
-                    inCity, _movementDesync.TargetX, _movementDesync.TargetY);
-                if (_movementDesyncRoute == null)
+                var (route, entry, exit, returnDistance) = MovementDesyncRoute.Create(
+                    _initialPath, position.Item1, position.Item2, _movementDesyncResumeHint,
+                    LoopPath && IsClosedLoop(), inCity, _movementDesync.TargetX, _movementDesync.TargetY);
+                if (route == null)
                     return HoldMovementDesync("no usable section of the current route");
+                _movementDesyncRoute = route;
                 _movementDesyncResumeHint = exit;
-                _log($"[MovementDesync] OnlyMove return. Route waypoint {entry + 1} -> {exit + 1}, then ({_movementDesync.TargetX},{_movementDesync.TargetY}).");
+                var entryPoint = _initialPath[entry];
+                _log(FormattableString.Invariant(
+                    $"[MovementDesync] OnlyMove return. Start=({position.Item1:F2},{position.Item2:F2}), entry=#{entry + 1} ({entryPoint.X:F2},{entryPoint.Y:F2}), exit=#{exit + 1}, target=({_movementDesync.TargetX},{_movementDesync.TargetY}), distance={returnDistance:F2}, steps={route.Count}."));
             }
 
             var target = _movementDesyncRoute.Peek();

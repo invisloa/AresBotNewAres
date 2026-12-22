@@ -2246,6 +2246,32 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public void ReleasingStalledTargetResumesItsDeferredLootWhilePinkScanIsQueued()
+        {
+            using var scenario = CreateRetargetScenario();
+            scenario.Memory.TargetId = 16386;
+            SetPrivateField(scenario.Movement, "_postKillNormalLootWithheld", true);
+            long requestId = scenario.Loot.BeginMandatoryLootRequest(
+                LootBarrierReason.PostKill, freshPostKill: true);
+            scenario.Loot.NotifyNavigationHeld(requestId);
+            RunMandatoryService(scenario.Loot, mobSelected: true);
+            SetPrivateField(scenario.Loot, "_pinkScanRequested", true);
+            Assert.True(scenario.Loot.IsPinkScanPendingOrActive);
+            InvokePrivate(scenario.Movement, "RefreshLootBarrier");
+
+            InvokePrivate(scenario.Movement, "QueuePostKillTargetRelease", 16386, requestId);
+            scenario.Memory.TargetId = -1;
+            InvokePrivate(scenario.Movement, "ProcessPostKillTargetRelease", CancellationToken.None);
+
+            Assert.False(ReadPrivateField<bool>(scenario.Movement, "_postKillNormalLootWithheld"));
+            Assert.Contains(scenario.Log, line => line.Contains($"Resume requested request={requestId}"));
+            Assert.True(scenario.Movement.IsLootNavigationBlocked);
+            RunMandatoryService(scenario.Loot);
+            Assert.True(scenario.Loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus status));
+            Assert.Equal(LootRequestState.Running, status.State);
+        }
+
+        [Fact]
         public void PostKillTargetReleaseDefersForFocusOrLootCursorAndPreservesObligationAfterTwoClicks()
         {
             using var scenario = CreateRetargetScenario();

@@ -95,7 +95,9 @@ namespace DriverScanTester.Services
             return (hp, mana);
         }
 
-        public async Task Update(CancellationToken token)
+        public Task Update(CancellationToken token) => Update(token, allowPotionInput: true);
+
+        internal async Task Update(CancellationToken token, bool allowPotionInput)
         {
             try
             {
@@ -141,6 +143,9 @@ namespace DriverScanTester.Services
                     _wasDead = false;
                     _unconfirmedZeroHpLogged = false;
                 }
+
+                if (!allowPotionInput)
+                    return;
 
                 var (hpThreshold, manaThreshold) = GetPotionThresholds();
 

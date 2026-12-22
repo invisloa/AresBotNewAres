@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Text;
 using System.Threading;
@@ -1237,6 +1237,19 @@ namespace DriverScanTester.Services
                 maxManaReadSucceeded ? maxManaValue : 0);
         }
 
+        internal (short Hp, short MaxHp, short Mana, short MaxMana)? ReadRepotVitals()
+        {
+            if (!TryGetPlayerAddress(out ulong player) || player == 0 ||
+                !TryReadShort(player + HpOffset, out short hp) ||
+                !TryReadShort(player + MaxHpOffset, out short maxHp) ||
+                !TryReadShort(player + ManaOffset, out short mana) ||
+                !TryReadShort(player + MaxMpOffset, out short maxMana) ||
+                !TryGetPlayerAddress(out ulong currentPlayer) || currentPlayer != player)
+                return null;
+
+            return (hp, maxHp, mana, maxMana);
+        }
+
         public int GetMapNumber()
         {
             ulong playerBase = ReadPointer(_moduleBase + PlayerPtrOffset);
@@ -1554,6 +1567,14 @@ namespace DriverScanTester.Services
             return ReadShort(playerBase + InventorySlotHPCountOffset);
         }
 
+        internal short? ReadRecoveryPotionCount(bool hp)
+        {
+            ulong playerBase = ReadPointer(_moduleBase + PlayerPtrOffset);
+            return playerBase != 0 &&
+                TryReadShort(playerBase + (hp ? InventorySlotHPCountOffset : ManaPotionsCountOffset), out short count) &&
+                count >= 0 ? count : null;
+        }
+
         /// <summary>
         /// Reads the SOR (Scroll of Return) count from the 5th potion inventory slot
         /// (playerBase + 0xFA0) — the slot right after HP/Mana/White/Red
@@ -1798,11 +1819,36 @@ namespace DriverScanTester.Services
         /// </summary>
         public int TryGetCurrentInventoryTab()
         {
-            ulong ptr1 = ReadPointer(_moduleBase + BotConstants.MemoryOffsets.InventoryTabSelectedPtr);
-            if (ptr1 == 0) return 0;
-            ulong ptr2 = ReadPointer(ptr1 - (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub1);
-            if (ptr2 == 0) return 0;
-            return ReadByte(ptr2 - (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub2);
+            return TryGetCurrentInventoryTab(out int tab) ? tab : 0;
+        }
+
+        internal bool TryGetCurrentInventoryTab(out int tab)
+        {
+            if (TryReadPointer(_moduleBase + BotConstants.MemoryOffsets.InventoryTabSelectedPtr, out ulong ptr1) &&
+                ptr1 > (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub1 &&
+                TryReadPointer(ptr1 - (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub1, out ulong ptr2) &&
+                ptr2 > (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub2 &&
+                TryReadByte(ptr2 - (ulong)BotConstants.MemoryOffsets.InventoryTabSelectedSub2, out byte selectedTab) &&
+                selectedTab is 0 or 1)
+            {
+                tab = selectedTab;
+                return true;
+            }
+
+            // Alternate inventory tab path rooted at the shared UI window.
+            if (TryReadPointer(_moduleBase + BotConstants.MemoryOffsets.UiWindowM, out ulong uiRoot) &&
+                uiRoot != 0 &&
+                TryReadPointer(uiRoot + 0x60, out ulong inventoryWindow) &&
+                inventoryWindow != 0 &&
+                TryReadByte(inventoryWindow + 0x128, out byte fallbackTab) &&
+                fallbackTab is 0 or 1)
+            {
+                tab = fallbackTab;
+                return true;
+            }
+
+            tab = -1;
+            return false;
         }
 
         /// <summary>

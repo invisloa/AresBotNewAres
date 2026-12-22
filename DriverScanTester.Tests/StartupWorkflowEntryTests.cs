@@ -1359,6 +1359,43 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, rig.TownTeleports);
         }
 
+        [Theory]
+        [InlineData(536, true)]
+        [InlineData(539, false)]
+        public async Task StartupAtRepotShopRequiresBeingWithinWalkingDistance(short x, bool shouldResume)
+        {
+            string path = CreateArrivalPathFile(536, 533);
+            try
+            {
+                var profile = CotProfile("startup-unused-exp.json");
+                profile.DryRunRepot = true;
+                var step = profile.FlowSteps[0];
+                step.StartMapNumber = 17;
+                step.SelectRepotRouteByStartPosition = true;
+                step.RepotPaths = [new() { PathFile = path, StartPositionX = 464, StartPositionY = 511 }];
+                var memory = new FakeMemory { Map = 17, X = x, Y = 537, InCity = true };
+                var rig = CreateRig(profile, memory);
+
+                Assert.Equal("Selected", await ApplyStartupSelectionAsync(rig.Coordinator));
+                if (!shouldResume)
+                {
+                    Assert.Contains("Repot recovery", rig.Coordinator.StartupSelectionText);
+                    Assert.DoesNotContain(rig.Log, line => line.Contains("Resuming Repot at the shop"));
+                    return;
+                }
+
+                var task = (Task<bool>)ExecuteFlowStepMethod.Invoke(rig.Coordinator, [step, CancellationToken.None])!;
+                Assert.True(await task);
+                Assert.Equal(0, rig.TownTeleports);
+                Assert.Contains(rig.Log, line => line.Contains("skipping repot path"));
+                Assert.DoesNotContain(rig.Log, line => line.Contains("Walking to repot point"));
+            }
+            finally
+            {
+                File.Delete(Path.Combine(SaveDirectory, path));
+            }
+        }
+
         [Fact]
         public async Task StopThenExplicitStartRunsTheStartupDetectionAgainWithTheNewPosition()
         {

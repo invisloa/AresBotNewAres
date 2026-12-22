@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -620,21 +620,9 @@ namespace DriverScanTester.Services
 
         public List<int> ItemsToStorageMoveListGenerate()
         {
-            List<int> itemsToOperate = new List<int>();
-
-            for (int realSlot = FirstSellableRealSlotTab1; realSlot <= LastSellableRealSlotTab1; realSlot++)
-            {
-                if (IsItemForToStorageMoveCheck(realSlot))
-                    itemsToOperate.Add(realSlot);
-            }
-
-            for (int realSlot = FirstRealSlotTab2; realSlot <= LastRealSlotTab2; realSlot++)
-            {
-                if (IsItemForToStorageMoveCheck(realSlot))
-                    itemsToOperate.Add(realSlot);
-            }
-
-            return itemsToOperate;
+            TryReadDepositSlots(out var slots);
+            slots.Reverse();
+            return slots;
         }
 
         private bool IsItemForSaleCheck(int slotIndex, InventoryType invType)
@@ -696,12 +684,6 @@ namespace DriverScanTester.Services
                     return true;
             }
             return false;
-        }
-
-        private bool IsItemForToStorageMoveCheck(int realSlot)
-        {
-            int memorySlot = RealInventorySlotToMemorySlot(realSlot);
-            return _memory.TryGetSellSlotItemCount(memorySlot) != 0;
         }
 
         public bool IsItemHighValue(int slotIndex, InventoryType invType)
@@ -1022,7 +1004,7 @@ namespace DriverScanTester.Services
         // ════════════════════════════════════════════════════════════════
 
         private const int StorageClickSettleMs = 200;
-        private const int StoragePassSettleMs = 400;
+
 
         public async Task<bool> DropItemsToStorageHouseAsync(BotPauseController pause, CancellationToken token)
         {
@@ -1126,7 +1108,7 @@ namespace DriverScanTester.Services
         private async Task<bool> TransferStorageSlotsAsync(
             IReadOnlyList<int> slots, BotPauseController pause, CancellationToken token)
         {
-            int currentTab = 0;
+            int currentTab = -1;
             foreach (int slot in slots)
             {
                 await pause.WaitIfPausedAsync(token);
@@ -1137,44 +1119,28 @@ namespace DriverScanTester.Services
                 var target = MapRealInventorySlotToTarget(slot);
                 if (currentTab != target.Tab)
                 {
-                    if (target.Tab == 1)
-                        OpenInventoryTab1();
-                    else
-                        OpenInventoryTab2();
-
+                    OpenInventoryTab(target.Tab);
                     currentTab = target.Tab;
-                    await pause.PausableDelayAsync(2 * InventoryTabSettleMs, token);
+                    await pause.PausableDelayAsync(InventoryTabSettleMs, token);
                     token.ThrowIfCancellationRequested();
                 }
-
-                var pos = RepotMousePositions.itemSellPositions[target.MousePositionIndex];
-                var (winX, winY) = GetWindowOrigin();
-                int screenX = pos.X + winX;
-                int screenY = pos.Y + winY;
-                MouseOperations.SetCursorPositionAbsolute(screenX, screenY);
-                await pause.PausableDelayAsync(StorageClickSettleMs, token);
-                token.ThrowIfCancellationRequested();
 
                 if (!_memory.TryGetInventorySnapshot(out var inventory))
                     return StorageDepositFailed($"Could not read the inventory before transferring slot {slot}.");
 
-                if (inventory.ItemCounts[target.MemorySlot] <= 0)
+                int count = inventory.ItemCounts[target.MemorySlot];
+                if (count <= 0)
                     continue;
 
                 if (!CanTransferStorageSlot(slot))
                     return false;
 
-                if (!MouseOperations.TryGetCursorPosition(out int x, out int y) || x != screenX || y != screenY)
-                {
-                    return StorageDepositFailed($"Could not confirm the cursor position for inventory slot {slot}.");
-                }
-
-                _log($"[Storage House] Transferring inventory slot {slot} (tab {target.Tab}).");
-                MouseOperations.RightClick();
-                await pause.PausableDelayAsync(StorageClickSettleMs, token);
+                _log($"[Storage House] Right-clicking inventory slot {slot} (requested tab {target.Tab}, count={count}).");
+                RightClickInventorySlot(target);
+                await pause.PausableDelayAsync(80, token);
             }
 
-            await pause.PausableDelayAsync(StoragePassSettleMs, token);
+            await pause.PausableDelayAsync(200, token);
             return true;
         }
 
@@ -1262,24 +1228,23 @@ namespace DriverScanTester.Services
         internal bool TryReadDepositSlots(out List<int> slots, bool logOccupiedSlots = false)
         {
             slots = new List<int>();
-            if (!_memory.TryGetInventorySnapshot(out var inventory, includeItemStats: logOccupiedSlots))
+            if (!_memory.TryGetInventorySnapshot(out var inventory))
                 return false;
 
-            for (int realSlot = LastRealSlotTab2; realSlot >= FirstSellableRealSlotTab1; realSlot--)
+            for (int realSlot = LastRealSlotTab2; realSlot >= 0; realSlot--)
             {
                 if (realSlot % VisualSlotsPerInventoryTab < InventoryColumns)
                     continue;
 
                 int memorySlot = RealInventorySlotToMemorySlot(realSlot);
-                if (inventory.ItemCounts[memorySlot] <= 0)
+                int itemType = inventory.ItemTypes[memorySlot];
+                int count = inventory.ItemCounts[memorySlot];
+                if (count <= 0)
                     continue;
 
                 slots.Add(realSlot);
-                if (logOccupiedSlots && inventory.ItemStats is { } itemStats)
-                {
-                    var (stat1, stat2) = itemStats[memorySlot];
-                    _log($"[Storage House] Slot {realSlot}: type={inventory.ItemTypes[memorySlot]}, stats=({stat1},{stat2}), deposit=true.");
-                }
+                if (logOccupiedSlots)
+                    _log($"[Storage House] Slot {realSlot}: type={itemType}, count={count}, deposit=true.");
             }
 
             return true;
@@ -1364,7 +1329,7 @@ namespace DriverScanTester.Services
         /// False when the user switched to another window (e.g. the bot log) or the
         /// game window cannot be found.
         /// </summary>
-        private bool IsGameWindowForeground()
+        internal bool IsGameWindowForeground()
         {
             nint hwnd = FindGameWindowHandle();
             return hwnd != nint.Zero && GetForegroundWindow() == hwnd;
@@ -1439,6 +1404,21 @@ namespace DriverScanTester.Services
         // ════════════════════════════════════════════════════════════════
         //  WINDOW-RELATIVE INVENTORY TAB CLICKS
         // ════════════════════════════════════════════════════════════════
+
+        private void RightClickInventorySlot(InventorySlotTarget target)
+        {
+            var pos = RepotMousePositions.itemSellPositions[target.MousePositionIndex];
+            var (winX, winY) = GetWindowOrigin();
+            MouseOperations.MoveAndRightClickAbsolute(pos.X + winX, pos.Y + winY);
+        }
+
+        private void OpenInventoryTab(int tab)
+        {
+            if (tab == 1)
+                OpenInventoryTab1();
+            else
+                OpenInventoryTab2();
+        }
 
         private void OpenInventoryTab1()
         {

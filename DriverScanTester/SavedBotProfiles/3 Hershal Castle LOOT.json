@@ -146,7 +146,12 @@
   "MinMana": 100,
   "HpPotionPercent": 75,
   "ManaPotionPercent": null,
-  "PotionUseByClass": {},
+  "PotionUseByClass": {
+    "Archer": {
+      "HpPotionPercent": 75,
+      "ManaPotionPercent": null
+    }
+  },
   "HpBuyTarget": 155,
   "ManaBuyTarget": 33,
   "RedBuyTarget": 3,
@@ -158,8 +163,8 @@
       "MaxWeightRatio": 0.95,
       "MaxWeightValue": 0,
       "MinMana": 100,
-      "HpBuyTarget": 100,
-      "ManaBuyTarget": 37,
+      "HpBuyTarget": 155,
+      "ManaBuyTarget": 77,
       "RedBuyTarget": 3,
       "WhiteBuyTarget": 3
     },
@@ -188,8 +193,8 @@
   },
   "DotOpeningByClass": {
     "Archer": {
-      "Enabled": false,
-      "AttackIntervalMs": 777,
+      "Enabled": true,
+      "AttackIntervalMs": 500,
       "IsValid": true
     }
   },
@@ -230,7 +235,7 @@
     }
   },
   "DryRunRepot": false,
-  "StorageHouseEnabled": false,
+  "StorageHouseEnabled": true,
   "EnableStartPositionCheck": false,
   "StartPositionX": 0,
   "StartPositionY": 0,
