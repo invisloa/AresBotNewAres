@@ -465,7 +465,7 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>Account username for the selected login character (password is shared).</summary>
-        private static string ResolveLoginUsername(LoginCharacter loginCharacter) => loginCharacter switch
+        internal static string ResolveLoginUsername(LoginCharacter loginCharacter) => loginCharacter switch
         {
             LoginCharacter.EmpSpear => EmpSpearLoginUsername,
             LoginCharacter.Mage => MageLoginUsername,

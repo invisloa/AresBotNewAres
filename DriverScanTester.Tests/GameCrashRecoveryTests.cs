@@ -637,8 +637,17 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, rig.ProfileStarts);
         }
 
+        [Fact]
+        public void EmpSpearUsesItsOwnLoginAccount()
+        {
+            Assert.Equal("EmpSpear", LoginCharacter.EmpSpear.ToDisplayName());
+            Assert.Equal("pojebany", GameClientStartupService.ResolveLoginUsername(LoginCharacter.EmpSpear));
+        }
+
         [Theory]
         [InlineData(LoginCharacter.EmpSpear, 603, 421)]
+        [InlineData(LoginCharacter.Archer, 179, 437)]
+        [InlineData(LoginCharacter.Mage, 179, 437)]
         [InlineData(LoginCharacter.Knight, 179, 437)]
         [InlineData(LoginCharacter.MageAlli, 179, 437)]
         public void CharacterSelectionUsesTheAccountSlot(LoginCharacter character, int x, int y)

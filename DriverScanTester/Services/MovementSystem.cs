@@ -1746,7 +1746,7 @@ namespace DriverScanTester.Services
         private int _attackRetryTargetId;
         private bool _attackSuppressedForCurrentWaypoint = false;
 
-        // ── DoT opening attack (skill 4 → skill 3, Sorcerer/Archer) ──
+        // ── DoT opening attack (skill 4 → skill 3, Sorcerer/Archer/Spearman) ──
         // Configuration is route-scoped (assigned by PathRunnerService) and the live class
         // is resolved from GameMemoryService during the hold. The controller only
         // holds sequence state; all input and safety checks stay in this movement loop.

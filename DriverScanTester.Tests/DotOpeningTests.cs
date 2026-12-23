@@ -54,7 +54,7 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public void MageAndArcherSettings_AreIndependent_AndSurviveJsonRoundTrip()
+        public void MageArcherAndSpearmanSettings_AreIndependent_AndSurviveJsonRoundTrip()
         {
             var profile = new BotProfile();
             DotOpeningSettings mage = profile.GetOrCreateDotOpeningSettings(PlayerClass.Mage);
@@ -64,6 +64,11 @@ namespace DriverScanTester.Tests
             DotOpeningSettings archer = profile.GetOrCreateDotOpeningSettings(PlayerClass.Archer);
             archer.Enabled = true;
             archer.AttackDurationMs = 1450;
+
+            Assert.False(profile.GetDotOpeningSettings(PlayerClass.Spear).Enabled);
+            DotOpeningSettings spear = profile.GetOrCreateDotOpeningSettings(PlayerClass.Spear);
+            spear.Enabled = true;
+            spear.AttackDurationMs = 2100;
 
             profile.DotOpeningByClass[PlayerClass.Knight] = new DotOpeningSettings { Enabled = true };
 
@@ -77,9 +82,12 @@ namespace DriverScanTester.Tests
             Assert.True(reloadedArcher.Enabled);
             Assert.Equal(1450, reloadedArcher.AttackDurationMs);
 
+            DotOpeningSettings reloadedSpear = reloaded.GetDotOpeningSettings(PlayerClass.Spear);
+            Assert.True(reloadedSpear.Enabled);
+            Assert.Equal(2100, reloadedSpear.AttackDurationMs);
+
             // Unsupported classes never resolve a stored entry, even if one exists.
             Assert.False(reloaded.GetDotOpeningSettings(PlayerClass.Knight).Enabled);
-            Assert.False(reloaded.GetDotOpeningSettings(PlayerClass.Spear).Enabled);
             Assert.False(reloaded.GetDotOpeningSettings(PlayerClass.Unknown).Enabled);
         }
 

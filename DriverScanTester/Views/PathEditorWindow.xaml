@@ -732,7 +732,7 @@
                                         <TextBlock Text="Class:" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                         <ComboBox ItemsSource="{Binding DotOpeningClassOptions}" DisplayMemberPath="Value" SelectedValuePath="Key"
                                                   SelectedValue="{Binding SelectedDotOpeningClass}" Width="180" HorizontalAlignment="Left"
-                                                  ToolTip="Sorcerer and Archer have independent DoT settings."/>
+                                                  ToolTip="Each class has independent DoT opening settings."/>
                                     </StackPanel>
                                     <CheckBox Content="Enable multi-target DoT"
                                               IsChecked="{Binding DotOpeningEnabled, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
