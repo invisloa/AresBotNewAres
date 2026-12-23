@@ -638,10 +638,20 @@ namespace DriverScanTester.Tests
         }
 
         [Theory]
+        [InlineData(LoginCharacter.EmpSpear, 603, 421)]
+        [InlineData(LoginCharacter.Knight, 179, 437)]
+        [InlineData(LoginCharacter.MageAlli, 179, 437)]
+        public void CharacterSelectionUsesTheAccountSlot(LoginCharacter character, int x, int y)
+        {
+            Assert.Equal((x, y), GameClientStartupService.CharacterSelectionPoint(character));
+        }
+
+        [Theory]
         [InlineData(LoginCharacter.Knight)]
         [InlineData(LoginCharacter.Archer)]
         [InlineData(LoginCharacter.Mage)]
         [InlineData(LoginCharacter.MageAlli)]
+        [InlineData(LoginCharacter.EmpSpear)]
         public async Task RecoveryPassesTheSelectedLoginCharacterToTheStartup(LoginCharacter loginCharacter)
         {
             var rig = new Rig();

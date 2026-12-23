@@ -1,9 +1,8 @@
 namespace DriverScanTester.Models
 {
     /// <summary>
-    /// Character the automatic launcher login should log in with. Only the account
-    /// username differs between the characters; the login, Phoenix and character-selection
-    /// input sequence is identical for all of them.
+    /// Character the automatic launcher login should log in with. The account and
+    /// character selection point depend on this choice.
     /// </summary>
     public enum LoginCharacter
     {
@@ -17,7 +16,8 @@ namespace DriverScanTester.Models
         Mage,
 
         /// <summary>Second Mage account.</summary>
-        MageAlli
+        MageAlli,
+        EmpSpear
     }
 
     public static class LoginCharacterExtensions
@@ -27,6 +27,7 @@ namespace DriverScanTester.Models
         {
             LoginCharacter.Mage => "Mage",
             LoginCharacter.MageAlli => "mage_alli",
+            LoginCharacter.EmpSpear => "EmpSpear",
             LoginCharacter.Archer => "Archer",
             _ => "Knight"
         };

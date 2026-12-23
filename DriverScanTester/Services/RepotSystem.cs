@@ -8,6 +8,9 @@ using DriverScanTester.Utils;
 
 namespace DriverScanTester.Services
 {
+    internal sealed class ShopCloseTimeoutException(int attempts)
+        : TimeoutException($"Shop still open after {attempts} Escape attempts.") { }
+
     public class RepotSystem
     {
         private readonly GameMemoryService _memoryService;
@@ -630,15 +633,32 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task CloseShopForRecoveryAsync(
+        private Task CloseShopForRecoveryAsync(
             Func<int, CancellationToken, Task> delayAsync, CancellationToken token)
+            => CloseWithEscapeAsync(
+                () => IsShopOpen() || IsSellConfirmWindowOpen(),
+                () =>
+                {
+                    EnsureGameWindowFocused();
+                    GameInput.PressKey(GameInput.VK_ESCAPE, GameInput.SCAN_ESCAPE);
+                }, delayAsync, _log, token);
+
+        internal static async Task CloseWithEscapeAsync(
+            Func<bool> isOpen, Action pressEscape, Func<int, CancellationToken, Task> delayAsync,
+            Action<string> log, CancellationToken token)
         {
-            token.ThrowIfCancellationRequested();
-            EnsureGameWindowFocused();
-            CloseShopWindowIfOpen();
-            await delayAsync(BotConstants.Delays.BuyPotionIntervalMs, token);
-            if (IsShopOpen() || IsSellConfirmWindowOpen())
-                throw new InvalidOperationException("The shop did not close before repot restoration.");
+            const int maxAttempts = 5;
+            for (int attempt = 1; ; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!isOpen()) return;
+                if (attempt > maxAttempts)
+                    throw new ShopCloseTimeoutException(maxAttempts);
+
+                log($"[Repot] Closing shop with Escape ({attempt}/{maxAttempts}).");
+                pressEscape();
+                await delayAsync(BotConstants.Delays.BuyPotionIntervalMs, token);
+            }
         }
 
         private async Task<bool> DrinkUntilFullAsync(

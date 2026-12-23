@@ -139,7 +139,7 @@ namespace DriverScanTester.Models
         }
 
         internal static bool IsDotOpeningClass(PlayerClass playerClass) => playerClass is
-            PlayerClass.Mage or PlayerClass.Archer;
+            PlayerClass.Mage or PlayerClass.Archer or PlayerClass.Spear;
 
         public Dictionary<PlayerClass, AutoBuffSettings> AutoBuffByClass { get; set; } = new();
 

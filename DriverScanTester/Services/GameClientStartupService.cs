@@ -72,6 +72,7 @@ namespace DriverScanTester.Services
         // Calibrated from the character-selection point in the 1024x768 game client.
         private const int CharacterSelectionOffsetX = 179;
         private const int CharacterSelectionOffsetY = 437;
+        private const string EmpSpearLoginUsername = "pojebany";
         private const string KnightLoginUsername = "superknaj87";
         private const string ArcherLoginUsername = "superloa87";
         private const string MageLoginUsername = "supermage";
@@ -466,6 +467,7 @@ namespace DriverScanTester.Services
         /// <summary>Account username for the selected login character (password is shared).</summary>
         private static string ResolveLoginUsername(LoginCharacter loginCharacter) => loginCharacter switch
         {
+            LoginCharacter.EmpSpear => EmpSpearLoginUsername,
             LoginCharacter.Mage => MageLoginUsername,
             LoginCharacter.MageAlli => MageAlliLoginUsername,
             LoginCharacter.Archer => ArcherLoginUsername,
@@ -653,11 +655,12 @@ namespace DriverScanTester.Services
                 return false;
             _log("[Login] Step 8/8 complete: Enter pressed.");
 
-            return await ClickPhoenixSelectionAsync(client, token);
+            return await ClickPhoenixSelectionAsync(client, loginCharacter, token);
         }
 
         private async Task<bool> ClickPhoenixSelectionAsync(
             AresProcessIdentity process,
+            LoginCharacter loginCharacter,
             CancellationToken token)
         {
             _log("[Login][Phoenix] Waiting 5 seconds for the selection screen.");
@@ -689,11 +692,17 @@ namespace DriverScanTester.Services
                 return false;
 
             _log($"[Login][Phoenix] All {StartupClickCount} clicks dispatched. Waiting for the character selection screen.");
-            return await DoubleClickCharacterSelectionPointAsync(process, token);
+            return await DoubleClickCharacterSelectionPointAsync(process, loginCharacter, token);
         }
+
+        internal static (int X, int Y) CharacterSelectionPoint(LoginCharacter character) =>
+            character == LoginCharacter.EmpSpear
+                ? (603, 421)
+                : (CharacterSelectionOffsetX, CharacterSelectionOffsetY);
 
         private async Task<bool> DoubleClickCharacterSelectionPointAsync(
             AresProcessIdentity process,
+            LoginCharacter loginCharacter,
             CancellationToken token)
         {
             _log("[Login][Character] Waiting 10 seconds for the character selection screen.");
@@ -724,8 +733,9 @@ namespace DriverScanTester.Services
             if (_aresLauncherWindowService.TryFocusGameWindow(gameWindow, process, out _, out _))
                 SaveLoginStageScreenshot(process, "Character selection screen");
 
+            var point = CharacterSelectionPoint(loginCharacter);
             if (!await TryStartupClickSequenceAsync(
-                    gameWindow, process, CharacterSelectionOffsetX, CharacterSelectionOffsetY, "Character", token))
+                    gameWindow, process, point.X, point.Y, "Character", token))
                 return false;
 
             _log($"[Login][Character] All {StartupClickCount} clicks dispatched. Waiting {CharacterEnterDelayMs} ms before Enter.");

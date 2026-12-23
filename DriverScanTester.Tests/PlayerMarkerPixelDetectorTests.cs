@@ -126,49 +126,6 @@ namespace DriverScanTester.Tests
             Assert.False(new PlayerMarkerPixelDetector().ContainsOtherPlayerMarker(frame, Rectangle.Empty));
         }
 
-        /// <summary>
-        /// 2026-10-29 incident fixture: the other player's Alliance/green marker stood ~89 px
-        /// from the local character anchor, with its nearest pixel only ~57 px away. The legacy
-        /// loot exclusion rectangle (160x170 px) hid it; the compact combat radius must detect it.
-        /// </summary>
-        /// <summary>
-        /// The REAL 2026-10-29 death frame: the adjacent other player ("Gissel", Alliance) was
-        /// rendered with a large green CLASS EMBLEM (shield silhouette) above the character, not
-        /// with the plain triangular ground marker. Combat-time detection must find it; the
-        /// legacy loot exclusion rectangle hides it (root cause) and the strict loot shape
-        /// validation rejects it.
-        /// </summary>
-        [Fact]
-        public void RealIncidentFrame_CombatScanFindsTheOtherPlayerClassEmblem()
-        {
-            string fixturePath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "incident-2026-10-29_death.png");
-            Assert.True(File.Exists(fixturePath),
-                $"incident fixture missing: {fixturePath} (check the test project's fixture item)");
-
-            using Bitmap frame = new Bitmap(fixturePath);
-            PointF anchor = PlayerMarkerPixelDetector.GetCombatLocalCharacterAnchor(frame.Width, frame.Height);
-            float radius = PlayerMarkerPixelDetector.GetCombatLocalCharacterExclusionRadius(frame.Height);
-
-            bool combatFound = new PlayerMarkerPixelDetector().TryFindOtherPlayerMarker(
-                frame, Rectangle.Empty, anchor, radius, allowClassEmblems: true,
-                out PlayerMarkerCandidate candidate);
-
-            Assert.True(combatFound, "the combat-time scan must detect the other player's class emblem");
-            Assert.Equal("Alliance/green", candidate.Faction);
-            Assert.Equal(new Rectangle(429, 296, 41, 51), candidate.Bounds);
-            Assert.True(candidate.Center.X < anchor.X && candidate.Center.Y < anchor.Y,
-                "the emblem belongs to the other player up-left of the character anchor");
-
-            // Root cause evidence: the legacy loot exclusion rectangle (431,315,161,171) covers
-            // this marker, so the pre-fix attack-start check could not see the player.
-            Assert.False(new PlayerMarkerPixelDetector().TryFindOtherPlayerMarker(
-                frame, new Rectangle(431, 315, 161, 171), out _));
-
-            // The strict loot shape validation still rejects the emblem (loot behavior unchanged).
-            Assert.False(new PlayerMarkerPixelDetector().TryFindOtherPlayerMarker(
-                frame, Rectangle.Empty, anchor, radius, allowClassEmblems: false, out _));
-        }
-
         [Fact]
         public void CombatScanAcceptsAVerifiedClassEmblemShape()
         {

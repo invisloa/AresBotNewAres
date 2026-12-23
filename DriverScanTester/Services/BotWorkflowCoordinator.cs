@@ -1461,6 +1461,12 @@ namespace DriverScanTester.Services
                 // must stop cleanly. Rethrow so StartAsync handles it as a stop.
                 throw;
             }
+            catch (ShopCloseTimeoutException ex)
+            {
+                _log($"[Repot] {ex.Message} Stopping workflow without restarting the game.");
+                Stop();
+                return false;
+            }
             catch (ShopWindowClosedException ex)
             {
                 // The shop window vanished in the middle of the sell/buy sequence (a

@@ -208,7 +208,7 @@ namespace DriverScanTester.ViewModels
                 new KeyValuePair<PlayerClass, string>(PlayerClass.Knight, "Knight"),
                 new KeyValuePair<PlayerClass, string>(PlayerClass.Archer, "Archer"),
                 new KeyValuePair<PlayerClass, string>(PlayerClass.Mage, "Sorcerer"),
-                new KeyValuePair<PlayerClass, string>(PlayerClass.Spear, "Spear")
+                new KeyValuePair<PlayerClass, string>(PlayerClass.Spear, "Spearman")
             };
 
         private PlayerClass _selectedAutoBuffClass = PlayerClass.Knight;
@@ -351,7 +351,7 @@ namespace DriverScanTester.ViewModels
                 new KeyValuePair<PlayerClass, string>(PlayerClass.Knight, "Knight"),
                 new KeyValuePair<PlayerClass, string>(PlayerClass.Archer, "Archer"),
                 new KeyValuePair<PlayerClass, string>(PlayerClass.Mage, "Mage / Sorcerer"),
-                new KeyValuePair<PlayerClass, string>(PlayerClass.Spear, "Spear")
+                new KeyValuePair<PlayerClass, string>(PlayerClass.Spear, "Spearman")
             };
 
         private PlayerClass _selectedRepotClass = PlayerClass.Unknown;
@@ -524,7 +524,8 @@ namespace DriverScanTester.ViewModels
             new[]
             {
                 new KeyValuePair<PlayerClass, string>(PlayerClass.Mage, "Sorcerer"),
-                new KeyValuePair<PlayerClass, string>(PlayerClass.Archer, "Archer")
+                new KeyValuePair<PlayerClass, string>(PlayerClass.Archer, "Archer"),
+                new KeyValuePair<PlayerClass, string>(PlayerClass.Spear, "Spearman")
             };
 
         private PlayerClass _selectedDotOpeningClass = PlayerClass.Mage;

@@ -105,7 +105,7 @@ namespace DriverScanTester.Tests
             Assert.Contains(errors, e => e.Contains("Archer DoT opening settings: attack duration"));
             Assert.Contains(errors, e => e.Contains("DoT opening: unsupported class Knight"));
             Assert.Contains(errors, e => e.Contains("DoT opening: unsupported class Unknown"));
-            Assert.Contains(errors, e => e.Contains("DoT opening: unsupported class Spear"));
+            Assert.DoesNotContain(errors, e => e.Contains("DoT opening: unsupported class Spear"));
             Assert.Contains(errors, e => e.Contains("Spear DoT opening settings are missing"));
         }
 
@@ -943,7 +943,8 @@ namespace DriverScanTester.Tests
         [InlineData(PlayerClass.Mage, false, true, BotMode.MoveAndAttack, false, true)]
         [InlineData(PlayerClass.Archer, false, true, BotMode.MoveAndAttack, false, true)]
         [InlineData(PlayerClass.Knight, true, true, BotMode.MoveAndAttack, false, true)]
-        [InlineData(PlayerClass.Spear, true, true, BotMode.MoveAndAttack, false, true)]
+        [InlineData(PlayerClass.Spear, true, true, BotMode.MoveAndAttack, true, false)]
+        [InlineData(PlayerClass.Spear, false, true, BotMode.MoveAndAttack, false, true)]
         [InlineData(PlayerClass.Unknown, true, true, BotMode.MoveAndAttack, false, true)]
         [InlineData(PlayerClass.Mage, true, false, BotMode.MoveAndAttack, true, false)]
         [InlineData(PlayerClass.Archer, true, false, BotMode.MoveAndAttackAndLoot, true, false)]
@@ -967,7 +968,7 @@ namespace DriverScanTester.Tests
             [PlayerClass.Mage] = new() { Enabled = enabled, AttackDurationMs = durationMs },
             [PlayerClass.Archer] = new() { Enabled = enabled, AttackDurationMs = durationMs },
             [PlayerClass.Knight] = new() { Enabled = true },
-            [PlayerClass.Spear] = new() { Enabled = true }
+            [PlayerClass.Spear] = new() { Enabled = enabled, AttackDurationMs = durationMs }
         };
 
         private sealed class DotOpeningRig : MovementSystem, IDisposable

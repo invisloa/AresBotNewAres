@@ -62,6 +62,7 @@ namespace DriverScanTester.ViewModels
                 OnPropertyChanged(nameof(IsArcherLoginSelected));
                 OnPropertyChanged(nameof(IsMageLoginSelected));
                 OnPropertyChanged(nameof(IsMageAlliLoginSelected));
+                OnPropertyChanged(nameof(IsEmpSpearLoginSelected));
             }
         }
 
@@ -102,6 +103,16 @@ namespace DriverScanTester.ViewModels
             {
                 if (value)
                     SelectedLoginCharacter = LoginCharacter.MageAlli;
+            }
+        }
+
+        public bool IsEmpSpearLoginSelected
+        {
+            get => _selectedLoginCharacter == LoginCharacter.EmpSpear;
+            set
+            {
+                if (value)
+                    SelectedLoginCharacter = LoginCharacter.EmpSpear;
             }
         }
 
