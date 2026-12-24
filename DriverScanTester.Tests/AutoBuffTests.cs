@@ -298,13 +298,16 @@ namespace DriverScanTester.Tests
         }
 
         [Theory]
-        [InlineData(false, '8', "04569")]
-        [InlineData(true, '8', "0569")]
-        [InlineData(false, '9', "0456")]
-        [InlineData(true, '9', "056")]
-        public void ActiveBuffCapacityMatchesTheAvailableKeys(bool dot, char teleport, string available)
+        [InlineData(false, 4, '8', "04569")]
+        [InlineData(true, 4, '8', "0569")]
+        [InlineData(false, 4, '9', "0456")]
+        [InlineData(true, 4, '9', "056")]
+        [InlineData(true, 3, '8', "04569")]
+        public void ActiveBuffCapacityMatchesTheAvailableKeys(bool dot, int dotKey, char teleport, string available)
         {
-            _profile.GetOrCreateDotOpeningSettings(Class).Enabled = dot;
+            var dotSettings = _profile.GetOrCreateDotOpeningSettings(Class);
+            dotSettings.Enabled = dot;
+            dotSettings.SkillKey = dotKey;
             _profile.TeleportKey = teleport;
             Assert.Equal(available.Select(key => (int)key), BotProfileLoader.GetAvailableAutoBuffKeys(_profile, Class));
             foreach (char key in available)
@@ -626,7 +629,7 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task OnlyMoveStopsMageSpeedPotionsWhenKeySevenConsumesRedAndStillLearnsBuffs()
+        public async Task OnlyMoveRetriesWhitePotionAfterAnUnrelatedRedCountDropAndStillLearnsBuffs()
         {
             var buff = Add('4');
             var rig = CreateRig();
@@ -639,19 +642,22 @@ namespace DriverScanTester.Tests
             await rig.Update(CancellationToken.None);
             Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
             Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
-            DateTime lastInput = rig.Memory.LastSpeedPotionInputAt;
-            Assert.Empty(rig.Keys);
-            Assert.Contains(_log, line => line.Contains("Key 7 consumed the wrong potion"));
+            Assert.Contains(_log, line => line.Contains("Key 7 buff unconfirmed"));
 
-            rig.Now = lastInput.AddMilliseconds(2000);
+            rig.Now = Start.AddMinutes(1);
+            rig.OnPotion = _ =>
+            {
+                SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 8);
+                SetTimedSlot(1, 2002, 299);
+            };
             await rig.Update(CancellationToken.None);
             AssertBuffKeys(rig, '4');
             Assert.Equal((short)1901, Load(buff));
-            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
+            Assert.Equal(new byte[] { GameInput.VK_7, GameInput.VK_7 }, rig.PotionKeys);
         }
 
         [Fact]
-        public async Task MageBuffOnKeySixStillCastsAfterDetectingASwappedPotion()
+        public async Task MageBuffOnKeySixStillCastsAfterAnUnconfirmedWhitePotion()
         {
             var buff = Add('6');
             var rig = CreateRig();
@@ -662,11 +668,6 @@ namespace DriverScanTester.Tests
 
             await rig.Update(CancellationToken.None);
             Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
-            Assert.Empty(rig.Keys);
-            Assert.Contains(_log, line => line.Contains("Key 7 consumed the wrong potion"));
-
-            rig.Now = rig.Memory.LastSpeedPotionInputAt.AddSeconds(2);
-            await rig.Update(CancellationToken.None);
             AssertBuffKeys(rig, '6');
             Assert.Equal((short)1901, Load(buff));
             Assert.DoesNotContain(GameInput.VK_6, rig.PotionKeys);
@@ -676,169 +677,186 @@ namespace DriverScanTester.Tests
             Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
         }
 
-        [Theory]
-        [InlineData(PlayerClass.Mage, 128, 179)]
-        [InlineData(PlayerClass.Knight, 155, 181)]
-        [InlineData(PlayerClass.Spear, 172, 201)]
-        [InlineData(PlayerClass.Archer, 179, 214)]
-        public async Task WhitePotionLearnsAfterRestockAndReappliesAtAnyDifferentSpeed(
-            PlayerClass playerClass, byte inactive, byte active)
-        {
-            SetPlayerInt(BotConstants.MemoryOffsets.CurrentClassPlayer, (int)playerClass);
-            SetPlayerShort(BotConstants.MemoryOffsets.AttackSpeed1, 15000);
-            SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 1);
-            var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
-            _memory.Set(runSpeed, [140]);
-            var memory = _memory.CreateService(_log.Add);
-            var rig = new Rig(memory, null, _log.Add);
-            await rig.Update(CancellationToken.None);
-            Assert.Empty(rig.PotionKeys);
-
-            // Use the speed at the actual press, even if it changed during repot.
-            SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 3);
-            _memory.Set(runSpeed, [inactive]);
-            rig.OnPotion = _ =>
-            {
-                SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, (short)(memory.GetWhitePotionCount() - 1));
-                _memory.Set(runSpeed, [active]);
-            };
-            rig.Now = rig.Now.AddSeconds(5);
-            await rig.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
-            Assert.Contains(_log, line => line.Contains($"target={active}"));
-            Assert.Equal(1000, rig.PotionElapsedMs);
-
-            foreach (var (speed, presses) in new[] { (active, 1), ((byte)190, 2), (inactive, 2) })
-            {
-                _memory.Set(runSpeed, [speed]);
-                rig.Now = rig.Now.AddSeconds(5);
-                await rig.Update(CancellationToken.None);
-                Assert.Equal(presses, rig.PotionKeys.Count);
-            }
-
-            Assert.Equal(new byte[] { GameInput.VK_7, GameInput.VK_7 }, rig.PotionKeys);
-            Assert.Equal(1, memory.GetWhitePotionCount());
-        }
-
         [Fact]
-        public async Task WhitePotionCalibratesBeforeRedWouldReachReserve()
-        {
-            SetPlayerInt(BotConstants.MemoryOffsets.CurrentClassPlayer, (int)PlayerClass.Knight);
-            SetPlayerShort(BotConstants.MemoryOffsets.AttackSpeed1, BotConstants.SpeedPotion.AttackSpeedThreshold);
-            SetPlayerShort(BotConstants.MemoryOffsets.RedPotionsCount, 2);
-            SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 2);
-            var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
-            _memory.Set(runSpeed, [149]);
-            var rig = new Rig(_memory.CreateService(_log.Add), null, _log.Add);
-            rig.OnPotion = key =>
-            {
-                SetPlayerShort(key == GameInput.VK_7 ? BotConstants.MemoryOffsets.WhitePotionsCount
-                    : BotConstants.MemoryOffsets.RedPotionsCount, 1);
-                _memory.Set(runSpeed, [189]);
-            };
-
-            await rig.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
-            Assert.Contains(_log, line => line.Contains("target=189"));
-            Assert.Equal(1, rig.Memory.GetWhitePotionCount());
-        }
-
-        [Fact]
-        public async Task WhitePotionCalibratesOncePerStartEvenWhenAlreadyActiveAndRedIsDue()
+        public async Task PotionsStayActiveAcrossRoutesDespiteSpeedChangesAndRenewIndependently()
         {
             SetPlayerInt(BotConstants.MemoryOffsets.CurrentClassPlayer, (int)PlayerClass.Archer);
-            SetPlayerShort(BotConstants.MemoryOffsets.AttackSpeed1, BotConstants.SpeedPotion.AttackSpeedThreshold);
-            var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
-            _memory.Set(runSpeed, [151]);
             var memory = _memory.CreateService(_log.Add);
-            var first = new Rig(memory, null, _log.Add);
-            first.OnPotion = key =>
+            var firstRoute = new Rig(memory, null, _log.Add);
+            SetSlots(1452);
+            uint redVariant = 2001;
+
+            void ApplyPotion(byte key)
             {
-                if (key == GameInput.VK_6)
-                    _memory.Set(runSpeed, [183]);
-            };
-            await first.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_6, GameInput.VK_7 }, first.PotionKeys);
-            Assert.Contains(_log, line => line.Contains("183->183") && line.Contains("target=183"));
+                bool red = key == GameInput.VK_6;
+                ulong offset = red ? BotConstants.MemoryOffsets.RedPotionsCount : BotConstants.MemoryOffsets.WhitePotionsCount;
+                int count = red ? memory.GetRedPotionCount() : memory.GetWhitePotionCount();
+                SetPlayerShort(offset, (short)(count - 1));
+                SetTimedSlot(red ? 1 : 2, red ? redVariant : 2002, 300);
+            }
 
-            var route = new Rig(memory, null, _log.Add) { Now = Start.AddSeconds(10) };
-            await route.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_6 }, route.PotionKeys);
+            firstRoute.OnPotion = ApplyPotion;
+            await firstRoute.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_6, GameInput.VK_7 }, firstRoute.PotionKeys);
+            Assert.Contains(_log, line => line.Contains("key 7 result:") &&
+                line.Contains("stock before=(red=6, white=9), after=(red=6, white=8)") &&
+                line.Contains("2001/") && line.Contains("2002/"));
 
-            SetPlayerShort(BotConstants.MemoryOffsets.AttackSpeed1, 15000);
-            var restart = new Rig(_memory.CreateService(_log.Add), null, _log.Add);
-            await restart.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_7 }, restart.PotionKeys);
+            SetPlayerShort(BotConstants.MemoryOffsets.AttackSpeed1, 16384);
+            _memory.Set(Player + BotConstants.MemoryOffsets.RunSpeed, [179]);
+            var secondRoute = new Rig(memory, null, _log.Add) { Now = Start.AddSeconds(5), OnPotion = ApplyPotion };
+            await secondRoute.Update(CancellationToken.None);
+            Assert.Empty(secondRoute.PotionKeys);
+            Assert.Contains(_log, line => line.Contains("Key 7 check: buff active, expected=[2002]"));
+
+            SetTimedSlot(2, 2002, 0);
+            secondRoute.Now = Start.AddSeconds(10);
+            await secondRoute.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, secondRoute.PotionKeys);
+            Assert.Contains(_log, line => line.Contains("Key 7 check: buff missing, expected=[2002]"));
+
+            SetTimedSlot(1, 2001, 0);
+            redVariant = 70_001;
+            secondRoute.Now = Start.AddSeconds(15);
+            await secondRoute.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7, GameInput.VK_6 }, secondRoute.PotionKeys);
+            Assert.Contains(_log, line => line.Contains("Learned buff for key 6: value=70001"));
+
+            secondRoute.Now = Start.AddSeconds(20);
+            await secondRoute.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7, GameInput.VK_6 }, secondRoute.PotionKeys);
+
+            SetTimedSlot(1, 2001, 175);
+            secondRoute.Now = Start.AddSeconds(25);
+            await secondRoute.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7, GameInput.VK_6 }, secondRoute.PotionKeys);
         }
 
         [Theory]
-        [InlineData(179, 179, true)]
-        [InlineData(198, 198, false)]
-        [InlineData(172, 201, true)]
-        [InlineData(162, 179, true)]
-        public async Task WhitePotionStoresPostUseSpeedAcrossRoutes(byte speedBefore, byte speedAfter, bool consumed)
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task WhitePotionRetriesAfterUnconfirmedBuffWithoutLearningExistingSlots(bool consumed)
         {
             var memory = _memory.CreateService(_log.Add);
-            var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
-            SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 4);
-            _memory.Set(runSpeed, [speedBefore]);
-            var firstRoute = new Rig(memory, null, _log.Add);
-            firstRoute.OnPotion = _ =>
+            var rig = new Rig(memory, null, _log.Add);
+            SetSlots(1452);
+            rig.OnPotion = _ =>
             {
                 if (consumed)
-                    SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 3);
-                _memory.Set(runSpeed, [speedAfter]);
+                    SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 8);
+                else
+                    SetTimedSlot(1, 2002, 300);
             };
 
-            await firstRoute.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_7 }, firstRoute.PotionKeys);
-            string expected = $"target={speedAfter}";
-            Assert.Contains(_log, line => line.Contains($"{speedBefore}->{speedAfter}") && line.Contains(expected));
+            await rig.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
+            Assert.Contains(_log, line => line.Contains("buff unconfirmed"));
+            Assert.DoesNotContain(_log, line => line.Contains("Learned buff for key 7"));
 
-            // A route change must keep remembering the same active speed.
-            var nextRoute = new Rig(memory, null, _log.Add) { Now = Start.AddSeconds(5) };
-            await nextRoute.Update(CancellationToken.None);
-            Assert.Empty(nextRoute.PotionKeys);
-            Assert.Equal(consumed ? 3 : 4, memory.GetWhitePotionCount());
+            SetSlots(1452);
+            rig.Now = Start.AddSeconds(5);
+            await rig.Update(CancellationToken.None);
+            Assert.Single(rig.PotionKeys);
 
-            byte changedSpeed = speedBefore != speedAfter ? speedBefore : (byte)(speedAfter - 1);
-            _memory.Set(runSpeed, [changedSpeed]);
-            var laterRoute = new Rig(memory, null, _log.Add) { Now = Start.AddMinutes(3) };
-            laterRoute.OnPotion = _ => _memory.Set(runSpeed, [speedAfter]);
-            await laterRoute.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_7 }, laterRoute.PotionKeys);
+            rig.Now = Start.AddMinutes(1);
+            rig.OnPotion = _ =>
+            {
+                SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 7);
+                SetTimedSlot(1, 2002, 300);
+            };
+            await rig.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7, GameInput.VK_7 }, rig.PotionKeys);
+            Assert.Contains(_log, line => line.Contains("Learned buff for key 7: value=2002"));
         }
 
-        [Theory]
-        [InlineData(173)]
-        [InlineData(205)]
-        public async Task WhitePotionRetriesInsteadOfLearningFromALatePoll(byte validSpeedAfter)
+        [Fact]
+        public async Task SpeedPotionWaitsForLateConsumptionBeforeSendingTheOtherPotion()
         {
-            const byte speedBefore = 173;
-            var memory = _memory.CreateService(_log.Add);
-            var runSpeed = Player + BotConstants.MemoryOffsets.RunSpeed;
-            _memory.Set(runSpeed, [speedBefore]);
-            var firstRoute = new Rig(memory, null, _log.Add);
-            firstRoute.OnPotion = _ => _memory.FailRead(runSpeed);
+            SetPlayerInt(BotConstants.MemoryOffsets.CurrentClassPlayer, (int)PlayerClass.Archer);
+            var rig = new Rig(_memory.CreateService(_log.Add), null, _log.Add);
+            rig.OnPotionDelay = () =>
+            {
+                if (rig.PotionKeys.Count != 1 || rig.Now < Start.AddMilliseconds(1200))
+                    return;
+                SetPlayerShort(BotConstants.MemoryOffsets.RedPotionsCount, 6);
+                SetTimedSlot(0, 3011, 299);
+            };
+            rig.OnPotion = key =>
+            {
+                if (key == GameInput.VK_6)
+                {
+                    SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 8);
+                    return;
+                }
+                Assert.Equal(6, rig.Memory.GetRedPotionCount());
+                SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 7);
+                SetTimedSlot(1, 3012, 299);
+            };
 
-            await firstRoute.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_7 }, firstRoute.PotionKeys);
-            Assert.Contains(_log, line => line.Contains("speed unreadable after 1s"));
+            await rig.Update(CancellationToken.None);
 
-            var unreadableRoute = new Rig(memory, null, _log.Add) { Now = Start.AddSeconds(5) };
-            await unreadableRoute.Update(CancellationToken.None);
-            Assert.Empty(unreadableRoute.PotionKeys);
-
-            _memory.RestoreRead(runSpeed);
-            _memory.Set(runSpeed, [validSpeedAfter]);
-            var nextRoute = new Rig(memory, null, _log.Add) { Now = Start.AddMinutes(9) };
-            nextRoute.OnPotion = _ => _memory.Set(runSpeed, [179]);
-            await nextRoute.Update(CancellationToken.None);
-            Assert.Equal(new byte[] { GameInput.VK_7 }, nextRoute.PotionKeys);
-            Assert.Contains(_log, line => line.Contains($"White potion run speed {validSpeedAfter}->179"));
-            Assert.False(memory.ShouldUseWhitePotion(179));
+            Assert.Equal(new byte[] { GameInput.VK_6, GameInput.VK_7 }, rig.PotionKeys);
+            Assert.Contains(_log, line => line.Contains("Learned buff for key 6: value=3011"));
+            Assert.Contains(_log, line => line.Contains("Learned buff for key 7: value=3012"));
         }
 
+        [Fact]
+        public async Task WhitePotionStillFiresWhenRedConsumptionIsUnconfirmed()
+        {
+            SetPlayerInt(BotConstants.MemoryOffsets.CurrentClassPlayer, (int)PlayerClass.Archer);
+            var rig = new Rig(_memory.CreateService(_log.Add), null, _log.Add);
+
+            await rig.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_6, GameInput.VK_7 }, rig.PotionKeys);
+        }
+
+        [Fact]
+        public async Task WhitePotionLearnsAnActiveVariantWhenConsumptionRefreshesItsTimer()
+        {
+            var memory = _memory.CreateService(_log.Add);
+            var rig = new Rig(memory, null, _log.Add);
+            SetTimedSlot(0, 3011, 150);
+            SetTimedSlot(1, 3012, 100);
+            rig.OnPotion = _ =>
+            {
+                SetPlayerShort(BotConstants.MemoryOffsets.WhitePotionsCount, 8);
+                SetTimedSlot(0, 3011, 299);
+                SetTimedSlot(1, 3012, 99);
+            };
+
+            await rig.Update(CancellationToken.None);
+            Assert.Contains(_log, line => line.Contains("Learned buff for key 7: value=3011"));
+
+            rig.Now = Start.AddSeconds(5);
+            await rig.Update(CancellationToken.None);
+            Assert.Equal(new byte[] { GameInput.VK_7 }, rig.PotionKeys);
+        }
+
+        [Fact]
+        public void SpeedPotionSampleFromDifferentBuffHolderIsDiscarded()
+        {
+            var memory = _memory.CreateService(_log.Add);
+            var snapshot = Assert.IsType<GameMemoryService.SpeedPotionSnapshot>(memory.ReadSpeedPotionSnapshot());
+            var previous = new GameMemoryService.SpeedPotionSnapshot(snapshot.HolderAddress - 0x1000, snapshot.Slots);
+            SetTimedSlot(0, 3011, 299);
+
+            Assert.False(memory.RecordSpeedPotionAttempt(GameInput.WhitePotionKey, "test",
+                previous, (7, 9), (7, 8), Start));
+            Assert.Contains(_log, line => line.Contains("Buff slot holder changed"));
+            Assert.DoesNotContain(_log, line => line.Contains("Learned buff for key 7"));
+        }
+
+        [Fact]
+        public async Task PotionsWaitWhenBuffSlotsAreFull()
+        {
+            SetPlayerInt(BotConstants.MemoryOffsets.CurrentClassPlayer, (int)PlayerClass.Archer);
+            SetSlots(1, 2, 3, 4, 5, 6);
+            var rig = new Rig(_memory.CreateService(_log.Add), null, _log.Add);
+
+            await rig.Update(CancellationToken.None);
+
+            Assert.Empty(rig.PotionKeys);
+        }
         [Fact]
         public async Task HealAndManaInputsStillRunDuringAnAutomaticBuffCast()
         {
@@ -1295,6 +1313,24 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
+        public async Task ActivePotionOccupiesASlotForNormalAutoBuff()
+        {
+            Add('4');
+            var rig = CreateRig();
+            SetSlots(12, 100, 400, 600, 800);
+            SetTimedSlot(5, 3011, 100);
+
+            Assert.False(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            Assert.Empty(rig.Keys);
+
+            rig.Now = Start.AddSeconds(5);
+            SetTimedSlot(5, 3011, 0);
+            rig.OnCast = _ => SetSlot(5, 2000);
+            Assert.True(await rig.TryCastAutoBuffsAsync(CancellationToken.None));
+            AssertBuffKeys(rig, '4');
+        }
+
+        [Fact]
         public async Task StopsRetryingAfterTwoFailuresUntilLearnedValueReappears()
         {
             var buff = Add('4');
@@ -1715,7 +1751,18 @@ namespace DriverScanTester.Tests
                 SetSlot(slot, slot < values.Length ? values[slot] : (short)0);
         }
 
-        private void SetSlot(int slot, short value) => _memory.SetShort(MemoryFixture.SlotAddress(slot), value);
+        private void SetSlot(int slot, short value) => SetTimedSlot(slot, 0, 0, value);
+
+        private void SetTimedSlot(int slot, uint id, float remaining, short spellValue = 0)
+        {
+            const int idOffset = BotConstants.MemoryOffsets.TimedBuffIdOffset;
+            const int timeOffset = BotConstants.MemoryOffsets.TimedBuffRemainingSecondsOffset;
+            var bytes = new byte[timeOffset + sizeof(float)];
+            BitConverter.GetBytes(spellValue).CopyTo(bytes, 0);
+            BitConverter.GetBytes(id).CopyTo(bytes, idOffset);
+            BitConverter.GetBytes(remaining).CopyTo(bytes, timeOffset);
+            _memory.Set(MemoryFixture.SlotAddress(slot), bytes);
+        }
         private void SetPlayerShort(ulong offset, short value) => _memory.SetShort(Player + offset, value);
         private void SetPlayerInt(ulong offset, int value) => _memory.Set(Player + offset, BitConverter.GetBytes(value));
         private static FieldInfo Field(Type type, string name) => type.GetField(name, PrivateInstance)!;
@@ -1753,6 +1800,7 @@ namespace DriverScanTester.Tests
             public bool Foreground { get; set; } = true;
             public Action<int>? OnCast { get; set; }
             public Action<byte>? OnPotion { get; set; }
+            public Action? OnPotionDelay { get; set; }
             public int PotionElapsedMs { get; private set; }
             public Action? OnDelay { get; set; }
             public Func<CancellationToken, Task>? WaitDuringCast { get; set; }
@@ -1786,6 +1834,7 @@ namespace DriverScanTester.Tests
                 token.ThrowIfCancellationRequested();
                 PotionElapsedMs = milliseconds;
                 Now = Now.AddMilliseconds(PotionElapsedMs);
+                OnPotionDelay?.Invoke();
                 return Task.CompletedTask;
             }
 

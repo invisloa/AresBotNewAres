@@ -161,19 +161,22 @@ namespace DriverScanTester.Services
             => RunAsync(new RecoveryClient(crashedGameProcessId, crashedClient), profile, loginCharacter, false, token, retryPolicy);
 
         public Task<GameCrashRecoveryOutcome> StartAutomaticallyAsync(
-            BotProfile? profile, LoginCharacter loginCharacter, CancellationToken token)
-            => RunAsync(new RecoveryClient(0, null), profile, loginCharacter, true, token);
+            BotProfile? profile, LoginCharacter loginCharacter, CancellationToken token,
+            Func<BotProfile?>? resolveProfile = null)
+            => RunAsync(new RecoveryClient(0, null), profile, loginCharacter, true, token, resolveProfile: resolveProfile);
 
         private async Task<GameCrashRecoveryOutcome> RunAsync(
             RecoveryClient target, BotProfile? profile, LoginCharacter loginCharacter,
-            bool tryInitialStartup, CancellationToken token, GameRecoveryRetryPolicy? retryPolicy = null)
+            bool tryInitialStartup, CancellationToken token, GameRecoveryRetryPolicy? retryPolicy = null,
+            Func<BotProfile?>? resolveProfile = null)
         {
-            if (profile == null)
+            if (profile == null && resolveProfile == null)
             {
                 _log("[GameRecovery] Terminal configuration error. No profile is available after re-login.");
                 return GameCrashRecoveryOutcome.ConfigurationError;
             }
 
+            Func<BotProfile?> getProfile = resolveProfile ?? (() => profile);
             try
             {
                 token.ThrowIfCancellationRequested();
@@ -181,7 +184,7 @@ namespace DriverScanTester.Services
                     return GameCrashRecoveryOutcome.DriverUnavailable;
 
                 var outcome = tryInitialStartup
-                    ? await TryInitialStartupAsync(target, profile, loginCharacter, token)
+                    ? await TryInitialStartupAsync(target, getProfile, loginCharacter, token)
                     : StartupAttemptOutcome.NeedsRecovery;
                 if (outcome == StartupAttemptOutcome.PreflightBlocked)
                     await WaitForNextCycleAsync(token);
@@ -198,10 +201,10 @@ namespace DriverScanTester.Services
 
                     _log($"[GameRecovery] Recovery cycle {cycle} started.");
                     if (outcome == StartupAttemptOutcome.PreflightBlocked)
-                        outcome = await VerifyInitialPreflightAsync(target, profile, token);
+                        outcome = await VerifyInitialPreflightAsync(target, getProfile, token);
 
                     if (outcome == StartupAttemptOutcome.NeedsRecovery)
-                        outcome = await TryRecoveryCycleAsync(target, profile, loginCharacter, cycle, token);
+                        outcome = await TryRecoveryCycleAsync(target, getProfile, loginCharacter, cycle, token);
 
                     if (retryPolicy == null &&
                         outcome is (StartupAttemptOutcome.PreflightBlocked or StartupAttemptOutcome.NeedsRecovery))
@@ -246,7 +249,7 @@ namespace DriverScanTester.Services
         }
 
         private async Task<StartupAttemptOutcome> TryInitialStartupAsync(
-            RecoveryClient target, BotProfile profile, LoginCharacter loginCharacter, CancellationToken token)
+            RecoveryClient target, Func<BotProfile?> getProfile, LoginCharacter loginCharacter, CancellationToken token)
         {
             try
             {
@@ -266,7 +269,7 @@ namespace DriverScanTester.Services
                 }
                 if (startup.Started || startup.Status == GameClientStartupStatus.AlreadyRunning)
                 {
-                    var result = await CompleteStartupAsync(target, profile, runRecoveryTeleport: false, token);
+                    var result = await CompleteStartupAsync(target, getProfile, runRecoveryTeleport: false, token);
                     if (result != StartupAttemptOutcome.NeedsRecovery)
                         return result;
                 }
@@ -285,7 +288,7 @@ namespace DriverScanTester.Services
         }
 
         private async Task<StartupAttemptOutcome> VerifyInitialPreflightAsync(
-            RecoveryClient target, BotProfile profile, CancellationToken token)
+            RecoveryClient target, Func<BotProfile?> getProfile, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (!_processes.TryCapture(out var clients, out string reason))
@@ -308,11 +311,11 @@ namespace DriverScanTester.Services
 
             target.SetExistingClient(existing);
             _log($"[Startup] Existing Ares client detected. PID={existing.Id}. Attempting to attach.");
-            return await CompleteStartupAsync(target, profile, runRecoveryTeleport: false, token);
+            return await CompleteStartupAsync(target, getProfile, runRecoveryTeleport: false, token);
         }
 
         private async Task<StartupAttemptOutcome> TryRecoveryCycleAsync(
-            RecoveryClient target, BotProfile profile, LoginCharacter loginCharacter, int cycle, CancellationToken token)
+            RecoveryClient target, Func<BotProfile?> getProfile, LoginCharacter loginCharacter, int cycle, CancellationToken token)
         {
             string stage = "release previous attachment";
             try
@@ -336,7 +339,7 @@ namespace DriverScanTester.Services
                 if (launch == ClientLaunchOutcome.Failed)
                     return StartupAttemptOutcome.NeedsRecovery;
 
-                var result = await CompleteStartupAsync(target, profile, runRecoveryTeleport: true, token);
+                var result = await CompleteStartupAsync(target, getProfile, runRecoveryTeleport: true, token);
                 if (result != StartupAttemptOutcome.NeedsRecovery)
                     return result;
 
@@ -353,7 +356,7 @@ namespace DriverScanTester.Services
         }
 
         private async Task<StartupAttemptOutcome> CompleteStartupAsync(
-            RecoveryClient target, BotProfile profile, bool runRecoveryTeleport, CancellationToken token)
+            RecoveryClient target, Func<BotProfile?> getProfile, bool runRecoveryTeleport, CancellationToken token)
         {
             string prefix = runRecoveryTeleport ? "[GameRecovery]" : "[Startup]";
             string stage = "resolve the Ares client";
@@ -397,6 +400,15 @@ namespace DriverScanTester.Services
                 token.ThrowIfCancellationRequested();
                 if (!await _waitForMapLoadedAsync(MapLoadTimeoutMs, token))
                     return Fail("The game world did not become readable.");
+
+                stage = "resolve the startup profile";
+                token.ThrowIfCancellationRequested();
+                BotProfile? profile = getProfile();
+                if (profile == null)
+                {
+                    _log($"{prefix} No usable startup profile. Leaving Ares open and attached.");
+                    return StartupAttemptOutcome.ProfileStartupRejected;
+                }
 
                 if (runRecoveryTeleport)
                 {

@@ -7,7 +7,8 @@ internal enum ExpReturnResult { Unavailable, Deferred, Interrupted, Arrived, Blo
 
 public partial class MovementSystem
 {
-    private sealed record PendingExpReturn(string Reason, ExpRouteLeg Leg, IReadOnlyList<Vector2> Samples);
+    private sealed record PendingExpReturn(string Reason, ExpRouteLeg Leg, IReadOnlyList<Vector2> Samples,
+        long PostKillRequestId, int StalledTargetId);
     private PendingExpReturn? _pendingExpReturn;
     private bool _expReturnDeferredLogged;
 
@@ -15,22 +16,32 @@ public partial class MovementSystem
     // tick first, particularly when combat borrowed movement from a loot request.
     private bool TryQueueExpReturn(Waypoint target, string reason, CancellationToken token)
     {
-        if (!ExpHuntLoopMode || StopOnNavigationStuck || IsNavigationStuck ||
+        if (!TrailRecoveryEnabled || StopOnNavigationStuck || IsNavigationStuck ||
             _expTrailInCity || _waypointRepotRequested || IsReportAndGoBackRequested ||
             _combatManaBacktrackWaypointsRemaining > 0 || _cotApproachPointsRemaining > 0 ||
             _navigationFailureEscalationRequested || _goalReached || token.IsCancellationRequested ||
             Volatile.Read(ref _stopRequested) != 0 || _expTrail is not { IsContinuous: true } trail ||
             !_waypoints.TryPeek(out var current) || !current.Equals(target) ||
             !TryGetReturnLeg(target, out var leg))
+        {
+            _log($"[ExpReturn] Skipped: enabled={TrailRecoveryEnabled} city={_expTrailInCity} " +
+                 $"trail={_expTrail?.IsContinuous == true} reached={_lastReachedWaypoint.HasValue} start={_travelStart}.");
             return false;
+        }
         if (_pendingExpReturn != null)
             return true;
 
         var samples = trail.SnapshotForReturn(leg);
         if (samples.Count < 2)
+        {
+            _log($"[ExpReturn] No return path: samples={trail.Count} attacks={trail.AttackCount} matchingLeg={trail.Leg == leg}.");
             return false;
+        }
 
-        _pendingExpReturn = new(reason, leg, samples);
+        bool fromPostKillRecovery = _combatRecoveryMovementAuthorized && _lootBarrier.Reason == LootBarrierReason.PostKill;
+        _pendingExpReturn = new(reason, leg, samples,
+            fromPostKillRecovery ? _combatRecoveryMovementRequestId : 0,
+            fromPostKillRecovery ? _memoryService.GetSelectedTargetId() : 0);
         _expReturnDeferredLogged = false;
         _reverseDiagonalRecovery.Stop();
         _isUnstuckRoutineActive = false;
@@ -46,11 +57,13 @@ public partial class MovementSystem
     private bool TryGetReturnLeg(Waypoint target, out ExpRouteLeg leg)
     {
         leg = default;
-        if (target.IsOperationStep || target.UsesPrecisePosition != _expTrailUsesPrecisePosition ||
-            _lastReachedWaypoint is not { } origin)
+        Vector2? anchor = _lastReachedWaypoint is { } previous
+            ? new Vector2(previous.X, previous.Y) : _travelStart;
+        if (!CanTraceLeg(target) || target.UsesPrecisePosition != _expTrailUsesPrecisePosition ||
+            anchor is not { } origin)
             return false;
         leg = new ExpRouteLeg(ExpTrailRouteId, _currentMapId,
-            new(origin.X, origin.Y), new(target.X, target.Y));
+            origin, new(target.X, target.Y));
         return true;
     }
 
@@ -59,7 +72,7 @@ public partial class MovementSystem
         if (_pendingExpReturn is not { } pending)
             return false;
         if (!_waypoints.TryPeek(out var target) || !TryGetReturnLeg(target, out var currentLeg) ||
-            currentLeg != pending.Leg || _expTrail?.Leg != currentLeg || !ExpHuntLoopMode)
+            currentLeg != pending.Leg || _expTrail?.Leg != currentLeg || !TrailRecoveryEnabled)
         {
             _pendingExpReturn = null;
             _log("[ExpReturn] Dropped pending return after a change of route or destination.");
@@ -69,12 +82,34 @@ public partial class MovementSystem
         // A mandatory request can require the normal loot/target handoff code below
         // this call in Update. Do not starve it by holding every tick here.
         RefreshLootBarrier();
-        if (_lootNavigationBarrierHoldsInput || _lootBarrier.IsBlockingNavigation ||
-            _combatGateReturnActive || _combatRecoveryMovementAuthorized || ExpContextReturnActive ||
+        if (_combatGateReturnActive || _combatRecoveryMovementAuthorized || ExpContextReturnActive ||
             _reverseDiagonalRecovery.IsActive || _combatManaBacktrackWaypointsRemaining > 0)
             return false;
 
-        var result = await TryReturnAlongExpTrailAsync(token);
+        bool underPostKillHold = _lootNavigationBarrierHoldsInput || _lootBarrier.IsBlockingNavigation;
+        if (underPostKillHold &&
+            (pending.PostKillRequestId == 0 || pending.PostKillRequestId != _lootBarrier.RequestId ||
+             _lootBarrier.Reason != LootBarrierReason.PostKill || _lootBarrier.Phase != LootBarrierPhase.Deferred ||
+             pending.StalledTargetId <= 0 || _memoryService.GetSelectedTargetId() != pending.StalledTargetId))
+            return false;
+
+        ExpReturnResult result;
+        if (underPostKillHold && !TryBeginCombatRecoveryMovement("EXP trail return after stalled attack"))
+        {
+            result = ExpReturnResult.Deferred;
+        }
+        else
+        {
+            try
+            {
+                result = await TryReturnAlongExpTrailAsync(token, underPostKillHold);
+            }
+            finally
+            {
+                if (underPostKillHold)
+                    EndCombatRecoveryMovement("EXP trail return finished");
+            }
+        }
         token.ThrowIfCancellationRequested();
         if (result == ExpReturnResult.Deferred)
         {
@@ -89,6 +124,12 @@ public partial class MovementSystem
         // The return consumes its trail on completion, so a second stall on this leg
         // cannot start another attempt. Only reaching a new base creates a fresh trail.
         _pendingExpReturn = null;
+        if (result == ExpReturnResult.Arrived && underPostKillHold &&
+            _memoryService.GetSelectedTargetId() == pending.StalledTargetId)
+        {
+            _combatHandler.AvoidTarget(pending.StalledTargetId);
+            QueuePostKillTargetRelease(pending.StalledTargetId, pending.PostKillRequestId);
+        }
         if (result is ExpReturnResult.Blocked or ExpReturnResult.TimedOut or ExpReturnResult.Unavailable)
         {
             if (Volatile.Read(ref _stopRequested) == 0 && !_waypointRepotRequested &&
@@ -101,22 +142,30 @@ public partial class MovementSystem
         return true;
     }
 
-    internal async Task<ExpReturnResult> TryReturnAlongExpTrailAsync(CancellationToken token)
+    internal async Task<ExpReturnResult> TryReturnAlongExpTrailAsync(CancellationToken token, bool underPostKillHold = false)
     {
         token.ThrowIfCancellationRequested();
-        if (!ExpHuntLoopMode || _expTrail is not { IsContinuous: true } trail ||
+        if (!TrailRecoveryEnabled || _expTrail is not { IsContinuous: true } trail ||
             !_waypoints.TryPeek(out var target) || !TryGetReturnLeg(target, out var leg))
             return ExpReturnResult.Unavailable;
 
         var snapshot = _pendingExpReturn is { } pending && pending.Leg == leg
             ? pending.Samples
             : trail.SnapshotForReturn(leg);
+        return await TryWalkRecordedTrailAsync(trail, target, snapshot, token, underPostKillHold);
+    }
+
+    private async Task<ExpReturnResult> TryWalkRecordedTrailAsync(ExpBreadcrumbTrail trail,
+        Waypoint target, IReadOnlyList<Vector2> snapshot, CancellationToken token, bool underPostKillHold = false)
+    {
+        bool returningToFightStart = trail == _fightTrail;
         if (snapshot.Count < 2)
             return ExpReturnResult.Unavailable;
 
         if (IsWaypointSpecialRecoveryActive || _reverseDiagonalRecovery.IsActive ||
-            _combatGateReturnActive || ExpContextReturnActive || _combatRecoveryMovementAuthorized ||
-            _combatManaBacktrackWaypointsRemaining > 0 || ExpReturnInputBlocked())
+            _combatGateReturnActive || ExpContextReturnActive ||
+            (_combatRecoveryMovementAuthorized && !underPostKillHold) ||
+            _combatManaBacktrackWaypointsRemaining > 0 || ExpReturnInputBlocked(underPostKillHold))
             return ExpReturnResult.Deferred;
 
         var result = ExpReturnResult.Interrupted;
@@ -125,7 +174,7 @@ public partial class MovementSystem
         try
         {
             AcquireRecoveryOwnership("EXP trail return");
-            if (ExpReturnInputBlocked())
+            if (ExpReturnInputBlocked(underPostKillHold))
                 return ExpReturnResult.Deferred;
 
             var read = ReadExpReturnPosition(trail, target, out var start);
@@ -145,8 +194,8 @@ public partial class MovementSystem
             var path = new ExpTrailReturn(snapshot);
             var timer = Stopwatch.StartNew();
             _log($"[ExpReturn] Starting return along {snapshot.Count} samples to {snapshot[^1]}.");
-            result = await WalkExpTrailAsync(trail, target, path, start, timer, token);
-            _log($"[ExpReturn] {result}, sample={path.Index + 1}/{snapshot.Count}, elapsed={timer.Elapsed.TotalSeconds:F1}s.");
+            result = await WalkExpTrailAsync(trail, target, path, start, timer, token, underPostKillHold);
+            _log($"[ExpReturn] {result}, sample={path.Index + 1}/{snapshot.Count} target={path.Target}, elapsed={timer.Elapsed.TotalSeconds:F1}s.");
             return result;
         }
         finally
@@ -156,7 +205,8 @@ public partial class MovementSystem
             if (_isWaypointSpecialRecoveryActive)
             {
                 bool arrived = result == ExpReturnResult.Arrived;
-                if (arrived)
+                // A fight return starts before resync. The queue still has the original target.
+                if (arrived && !returningToFightStart)
                     target = RestoreRouteAfterReturn(target);
                 FinishSpecialRecovery(target, arrived, retracedWaypointLeg: true,
                     restoreCamera: result != ExpReturnResult.Interrupted);
@@ -174,20 +224,22 @@ public partial class MovementSystem
         }
     }
 
-    private bool ExpReturnInputBlocked() =>
+    private bool ExpReturnInputBlocked(bool underPostKillHold) =>
         PauseController?.IsPaused == true || MobGroupingPausePredicate?.Invoke() == true ||
-        !IsGameClientForegroundForRecovery() || _lootNavigationBarrierHoldsInput ||
+        !IsGameClientForegroundForRecovery() ||
+        (underPostKillHold ? !IsCombatRecoveryMovementStillValid() : _lootNavigationBarrierHoldsInput) ||
         LootCollectionStillOwnsInput() ||
         (_wKeyCameraController != null && _wKeyCameraOwner != null &&
-         !_wKeyCameraController.CanUseExclusiveMovement(_wKeyCameraOwner));
+         !_wKeyCameraController.CanUseExclusiveMovement(_wKeyCameraOwner, underPostKillHold));
 
     // A missing sample must never be treated as a position or a navigation failure.
     private ExpReturnResult? ReadExpReturnPosition(ExpBreadcrumbTrail trail, Waypoint target, out Vector2 position)
     {
         position = default;
-        if (Volatile.Read(ref _stopRequested) != 0 || _goalReached || !ExpHuntLoopMode ||
+        bool activeTrail = trail == _fightTrail || (TrailRecoveryEnabled && trail == _expTrail);
+        if (Volatile.Read(ref _stopRequested) != 0 || _goalReached || !activeTrail ||
             _waypointRepotRequested || IsReportAndGoBackRequested || _navigationFailureEscalationRequested ||
-            _mapTransitionGuardActive || _mapTransitionConfirmed || _expTrail != trail ||
+            _mapTransitionGuardActive || _mapTransitionConfirmed ||
             !trail.IsContinuous || trail.Leg.RouteId != ExpTrailRouteId || _currentMapId != trail.Leg.MapId ||
             !_waypoints.TryPeek(out var current) || !current.Equals(target))
             return ExpReturnResult.Interrupted;
@@ -220,7 +272,7 @@ public partial class MovementSystem
     }
 
     private async Task<ExpReturnResult> WalkExpTrailAsync(ExpBreadcrumbTrail trail, Waypoint target,
-        ExpTrailReturn path, Vector2 previous, Stopwatch timer, CancellationToken token)
+        ExpTrailReturn path, Vector2 previous, Stopwatch timer, CancellationToken token, bool underPostKillHold)
     {
         var steering = new RecoverySteering();
         TimeSpan? diagonalUntil = null;
@@ -228,7 +280,7 @@ public partial class MovementSystem
         while (timer.Elapsed < ExpTrailReturn.Limit)
         {
             token.ThrowIfCancellationRequested();
-            if (!_isWaypointSpecialRecoveryActive || ExpReturnInputBlocked() ||
+            if (!_isWaypointSpecialRecoveryActive || ExpReturnInputBlocked(underPostKillHold) ||
                 (steering.Started && !_isMovingForward))
                 return ExpReturnResult.Interrupted;
 
@@ -266,13 +318,15 @@ public partial class MovementSystem
                 float bearing = GeometryUtils.GetBearingToTargetDeg(position.X, position.Y, aim.X, aim.Y);
                 if (step == ExpReturnStep.Unstuck)
                 {
-                    // A single short diagonal, independent of the normal navigation failure counter.
+                    // Try opposite sides of the obstacle before giving up on this point.
                     StopMoving();
                     steering = new RecoverySteering();
                     bearing = GeometryUtils.GetBearingToTargetDeg(position.X, position.Y, path.Target.X, path.Target.Y);
-                    bearing = GeometryUtils.NormalizeBearingDeg(bearing + BotConstants.ReverseDiagonal.AttemptOffsets[0]);
+                    float offset = BotConstants.ReverseDiagonal.AttemptOffsets[path.UnstuckAttempt - 1];
+                    bearing = GeometryUtils.NormalizeBearingDeg(bearing + offset);
                     diagonalUntil = now + TimeSpan.FromMilliseconds(BotConstants.ReverseDiagonal.AttemptMs);
-                    _log($"[ExpReturn] Local unstuck at sample {path.Index + 1}.");
+                    _log($"[ExpReturn] Local unstuck attempt {path.UnstuckAttempt} at sample {path.Index + 1} " +
+                         $"position={position} target={path.Target} bearing={bearing:F1}°.");
                 }
                 token.ThrowIfCancellationRequested();
                 if (!TrySteerRecovery(steering, bearing, position, path.Target, aim))

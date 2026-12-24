@@ -321,6 +321,38 @@ namespace DriverScanTester.Services
         // Safety notifications (ReportImmediateOtherPlayerMarker) remain available while
         // this is true: Disable All Loot must never disable player detection.
         private volatile bool _automaticLootDisabled;
+        private readonly Func<long> _tickCountMs;
+        private long _nearbyPlayerLootPauseUntilMs;
+        private long _nextNearbyPlayerCheckMs;
+
+        internal bool IsNearbyPlayerLootPaused =>
+            Interlocked.Read(ref _nearbyPlayerLootPauseUntilMs) > _tickCountMs();
+
+        private bool IsAutomaticLootSuppressed => _automaticLootDisabled || IsNearbyPlayerLootPaused;
+
+        private string AutomaticLootSuppressionReason => _automaticLootDisabled
+            ? "automatic loot disabled by profile/path policy"
+            : "automatic loot paused due to a nearby player";
+
+        internal void RefreshNearbyPlayerLootPause()
+        {
+            if (_automaticLootDisabled || !IsOtherPlayerDetectionAllowed)
+                return;
+
+            long now = _tickCountMs();
+            long deadline = now + BotConstants.Delays.NearbyPlayerLootPauseMs;
+            long previous;
+            do
+            {
+                previous = Interlocked.Read(ref _nearbyPlayerLootPauseUntilMs);
+                if (previous >= deadline)
+                    return;
+            }
+            while (Interlocked.CompareExchange(ref _nearbyPlayerLootPauseUntilMs, deadline, previous) != previous);
+
+            if (previous <= now)
+                _log("[Loot] Automatic loot paused for 30 seconds after detecting a nearby player.");
+        }
 
         // ── Mandatory loot requests (MoveAndAttackAndLoot navigation barrier) ──
         // The movement system owns the navigation obligation; these requests are the
@@ -552,7 +584,8 @@ namespace DriverScanTester.Services
             {
                 if ((_dotSweepInputOwner != null && _dotSweepInputOwner != owner) ||
                     _autoBuffInputReserved || _diagnosticScanActive != 0 ||
-                    (!_automaticLootDisabled && (_lootUpdatesInProgress != 0 || LootOwnsCameraOrCursorLocked() ||
+                    LootOwnsCameraOrCursorLocked() ||
+                    (!IsAutomaticLootSuppressed && (_lootUpdatesInProgress != 0 ||
                     _activeMandatoryLootRequest?.State is LootRequestState.Pending or LootRequestState.Running)))
                     return false;
 
@@ -593,6 +626,7 @@ namespace DriverScanTester.Services
 
         /// <summary>Defers the combined post-kill scan while MovementSystem checks for nearby mobs.</summary>
         public Func<bool>? ShouldWithholdPostKillNormalLoot { get; set; }
+        internal Func<int, bool>? ShouldIgnoreCombatTarget { get; set; }
 
         /// <summary>
         /// Effective profile/path automatic-loot policy. When true, no automatic loot
@@ -699,7 +733,7 @@ namespace DriverScanTester.Services
         {
             lock (_cameraCursorOwnershipGate)
             {
-                if (_automaticLootDisabled)
+                if (IsAutomaticLootSuppressed)
                     return 0;
 
                 // A kill starts a new loot generation at the player's current position.
@@ -1011,7 +1045,7 @@ namespace DriverScanTester.Services
             DateTime now = DateTime.UtcNow;
             lock (_cameraCursorOwnershipGate)
             {
-                if (_automaticLootDisabled)
+                if (IsAutomaticLootSuppressed)
                     return;
 
                 if (!_pinkLootOnlyMode)
@@ -1069,10 +1103,10 @@ namespace DriverScanTester.Services
             lock (_cameraCursorOwnershipGate)
             {
                 bool pinkOwnsTargeting = !_automaticLootDisabled &&
-                                         (_pinkScanRequested || _pinkScanOwnsCameraCursor ||
-                                          _isCollecting ||
-                                          _lootState == LootMachineState.PostKillSodSopLoot);
-                bool mandatoryLootOwnsTargeting = !_automaticLootDisabled &&
+                    (_pinkScanOwnsCameraCursor || _isCollecting ||
+                     (!IsNearbyPlayerLootPaused &&
+                      (_pinkScanRequested || _lootState == LootMachineState.PostKillSodSopLoot)));
+                bool mandatoryLootOwnsTargeting = !IsAutomaticLootSuppressed &&
                     _activeMandatoryLootRequest != null &&
                     (_activeMandatoryLootRequest.State == LootRequestState.Pending ||
                      _activeMandatoryLootRequest.State == LootRequestState.Running);
@@ -1085,8 +1119,8 @@ namespace DriverScanTester.Services
 
         private bool LootOwnsCameraOrCursorLocked()
             => !_automaticLootDisabled &&
-               (_pinkScanRequested || _pinkScanOwnsCameraCursor ||
-                _lootScanCameraOwned || _isCollecting || IsLootCycleActive);
+               (_pinkScanOwnsCameraCursor || _lootScanCameraOwned || _isCollecting ||
+                (!IsNearbyPlayerLootPaused && (_pinkScanRequested || IsLootCycleActive)));
 
         private void CancelPinkModeWorkLocked()
         {
@@ -1186,12 +1220,14 @@ namespace DriverScanTester.Services
             GameMemoryService memoryService,
             Action<string> log,
             WKeyCameraController? wKeyCameraController,
-            LootScanCameraSettings cameraSettings)
+            LootScanCameraSettings cameraSettings,
+            Func<long>? tickCountMs = null)
         {
             _memoryService = memoryService;
             _log = log;
             _wKeyCameraController = wKeyCameraController;
             _cameraSettings = cameraSettings;
+            _tickCountMs = tickCountMs ?? (() => Environment.TickCount64);
 
             // Bitmap will be created with actual client dimensions once ResolveClientOrigin succeeds.
             _clientWidth = 0;
@@ -1256,39 +1292,11 @@ namespace DriverScanTester.Services
         /// </summary>
         private LootClientGeometry? RefreshClientOrigin()
         {
-            nint hwnd = FindGameWindow();
-            if (hwnd == nint.Zero)
+            LootClientGeometry? resolved = ReadClientGeometry();
+            if (resolved is not { IsValid: true } geometry)
             {
-                InvalidateClientGeometry();
-                return null;
-            }
-
-            _hwnd = hwnd;
-            if (!GetClientRect(hwnd, out RECT clientRect) ||
-                !GetWindowRect(hwnd, out RECT windowRect))
-            {
-                InvalidateClientGeometry(hwnd);
-                return new LootClientGeometry(hwnd, Rectangle.Empty, Point.Empty, Size.Empty);
-            }
-
-            POINT topLeft = new() { X = 0, Y = 0 };
-            if (!ClientToScreen(hwnd, ref topLeft))
-            {
-                InvalidateClientGeometry(hwnd);
-                return new LootClientGeometry(hwnd, Rectangle.Empty, Point.Empty, Size.Empty);
-            }
-
-            int width = clientRect.Right - clientRect.Left;
-            int height = clientRect.Bottom - clientRect.Top;
-            var geometry = new LootClientGeometry(
-                hwnd,
-                Rectangle.FromLTRB(windowRect.Left, windowRect.Top, windowRect.Right, windowRect.Bottom),
-                new Point(topLeft.X, topLeft.Y),
-                new Size(width, height));
-            if (!geometry.IsValid)
-            {
-                InvalidateClientGeometry(hwnd);
-                return geometry;
+                InvalidateClientGeometry(resolved?.WindowHandle ?? nint.Zero);
+                return resolved;
             }
 
             try
@@ -1297,18 +1305,37 @@ namespace DriverScanTester.Services
             }
             catch
             {
-                InvalidateClientGeometry(hwnd);
+                InvalidateClientGeometry(geometry.WindowHandle);
                 throw;
             }
             if (_lastLoggedGeometry != geometry)
             {
                 _lastLoggedGeometry = geometry;
-                _log($"[LootSystem] Game window at screen ({windowRect.Left}, {windowRect.Top}), " +
+                _log($"[LootSystem] Game window at screen ({geometry.WindowRectangle.Left}, {geometry.WindowRectangle.Top}), " +
                      $"client area ({_clientOriginX}, {_clientOriginY}) size {_clientWidth}x{_clientHeight}");
                 _log($"[LootSystem] Coord offset from reference: ({_coordOffsetX}, {_coordOffsetY}), " +
                      $"reference client origin: ({_referenceClientOriginX}, {_referenceClientOriginY})");
             }
             return geometry;
+        }
+
+        private LootClientGeometry? ReadClientGeometry()
+        {
+            nint hwnd = FindGameWindow();
+            if (hwnd == nint.Zero)
+                return null;
+
+            POINT topLeft = new() { X = 0, Y = 0 };
+            if (!GetClientRect(hwnd, out RECT clientRect) ||
+                !GetWindowRect(hwnd, out RECT windowRect) ||
+                !ClientToScreen(hwnd, ref topLeft))
+                return new LootClientGeometry(hwnd, Rectangle.Empty, Point.Empty, Size.Empty);
+
+            return new LootClientGeometry(
+                hwnd,
+                Rectangle.FromLTRB(windowRect.Left, windowRect.Top, windowRect.Right, windowRect.Bottom),
+                new Point(topLeft.X, topLeft.Y),
+                new Size(clientRect.Right - clientRect.Left, clientRect.Bottom - clientRect.Top));
         }
 
         /// <summary>
@@ -1828,7 +1855,11 @@ namespace DriverScanTester.Services
                 // A scheduled other-player confirmation only captures the current frame.
                 // It can still trigger the existing safety response while loot input is held.
                 if (!token.IsCancellationRequested && !_automaticLootDisabled && IsGameWindowFocused())
+                {
+                    if (IsNearbyPlayerLootPaused)
+                        PollNearbyPlayerPresence();
                     ConfirmPlayerMarkerIfDue();
+                }
                 return;
             }
 
@@ -1905,6 +1936,8 @@ namespace DriverScanTester.Services
                 _lootState == LootMachineState.PostKillSodSopLoot)
                 CancelPinkScanWork("waypoint mode changed");
 
+            if (IsNearbyPlayerLootPaused)
+                PollNearbyPlayerPresence();
             if (ConfirmPlayerMarkerIfDue())
             {
                 if (!token.IsCancellationRequested)
@@ -1912,8 +1945,19 @@ namespace DriverScanTester.Services
                 return;
             }
 
+            if (IsNearbyPlayerLootPaused)
+            {
+                ClearPostKillHandoff();
+                CancelAllLootWork("automatic loot paused due to a nearby player");
+                await Task.Delay(BotConstants.Delays.LootUpdateMs, token);
+                return;
+            }
+
             // ── Track mob selection to detect mob death ──
-            bool isMobSelected = _memoryService.IsMobSelected();
+            bool isMobSelected = HasSelectedCombatMob(out bool ignoredTarget);
+            // Disengaging from a stalled target must not look like a kill.
+            if (ignoredTarget)
+                _wasMobSelectedPrev = false;
 
             // ── Post-kill SOD/SOP pink-scan request ──
             // Keep a fresh request marked pending until it is atomically transferred to
@@ -2073,6 +2117,9 @@ namespace DriverScanTester.Services
                 }
             }
 
+            if (IsAutomaticLootSuppressed)
+                return;
+
             switch (_lootState)
             {
                 case LootMachineState.Idle:
@@ -2123,6 +2170,10 @@ namespace DriverScanTester.Services
                             _nextActionTime = DateTime.UtcNow;
                             goto case LootMachineState.Scan;
                         }
+
+                        PollNearbyPlayerPresence();
+                        if (GetLootInputAbortReason() != null)
+                            break;
 
                         // Snapshot inventory before pressing spacebar.
                         _areaLootRequestId = GetRunningMandatoryRequestForScan()?.Id ?? 0;
@@ -2426,7 +2477,7 @@ namespace DriverScanTester.Services
         /// </summary>
         private void RunPassiveLootPreScanIfDue()
         {
-            if (_automaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
                 return;
 
             DateTime now = DateTime.UtcNow;
@@ -2438,6 +2489,9 @@ namespace DriverScanTester.Services
                 return;
 
             LootPreScanResult result = CaptureAndAnalyzePassiveLootFrame();
+            if (IsAutomaticLootSuppressed)
+                return;
+
             if (result.Outcome == LootPreScanOutcome.CaptureUnavailable)
             {
                 LogPassivePreScanFailure(result.Detail);
@@ -2488,11 +2542,11 @@ namespace DriverScanTester.Services
 
         private LootPreScanResult CaptureAndAnalyzePassiveLootFrame()
         {
-            if (_automaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
                 return new LootPreScanResult(
                     LootPreScanOutcome.CaptureUnavailable, 0, 0, Rectangle.Empty,
-                    "automatic loot disabled");
+                    AutomaticLootSuppressionReason);
             }
 
             int xStart = Math.Clamp(bigX[0] - _referenceClientOriginX, 0, Math.Max(_clientWidth - 1, 0));
@@ -2513,11 +2567,11 @@ namespace DriverScanTester.Services
                     $"capture failed status={_lastCaptureResult.Status}");
             }
 
-            if (_automaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
                 return new LootPreScanResult(
                     LootPreScanOutcome.CaptureUnavailable, 0, 0, Rectangle.Empty,
-                    "automatic loot disabled");
+                    AutomaticLootSuppressionReason);
             }
 
             if (_bitmap == null || _lastStableCaptureGeometry == null)
@@ -2525,6 +2579,14 @@ namespace DriverScanTester.Services
                 return new LootPreScanResult(
                     LootPreScanOutcome.CaptureUnavailable, 0, 0, Rectangle.Empty,
                     "capture frame unavailable");
+            }
+
+            ScanForOtherPlayerPixels();
+            if (IsAutomaticLootSuppressed)
+            {
+                return new LootPreScanResult(
+                    LootPreScanOutcome.CaptureUnavailable, 0, 0, Rectangle.Empty,
+                    "automatic loot suppressed after checking for nearby players");
             }
 
             var scanRegion = new Rectangle(xStart, yStart, xEnd - xStart, yEnd - yStart);
@@ -2694,6 +2756,14 @@ namespace DriverScanTester.Services
             _log($"[LootPreScan] CaptureUnavailable detail={detail} — navigation continues.");
         }
 
+        internal bool HasSelectedCombatMob(out bool ignoredTarget)
+        {
+            int targetId = _memoryService.GetSelectedTargetId();
+            bool isMob = GameMemoryService.IsMobTargetId(targetId);
+            ignoredTarget = isMob && ShouldIgnoreCombatTarget?.Invoke(targetId) == true;
+            return isMob && !ignoredTarget;
+        }
+
         /// <summary>
         /// Starts the fresh area-loot + verified scan cycle for the active mandatory
         /// request. A request created while a scan/collection is already running is
@@ -2713,7 +2783,7 @@ namespace DriverScanTester.Services
                 _log($"[LootBarrier] Post-kill handoff guard expired after {BotConstants.Loot.PostKillHandoffTtlMs}ms " +
                      "without a fresh post-kill request — servicing the obligation.");
             }
-            if (_automaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
                 lock (_cameraCursorOwnershipGate)
                 {
@@ -2722,14 +2792,14 @@ namespace DriverScanTester.Services
                     {
                         MandatoryLootRequest cancelledRequest = _activeMandatoryLootRequest;
                         cancelledRequest.State = LootRequestState.Cancelled;
-                        cancelledRequest.Detail = "automatic loot disabled by profile/path policy";
+                        cancelledRequest.Detail = AutomaticLootSuppressionReason;
                         cancelledRequest.UpdatedAtUtc = DateTime.UtcNow;
                         _activeMandatoryLootRequest = null;
                         if (_activeTravelCandidate?.RequestId == cancelledRequest.Id)
                             _activeTravelCandidate = null;
                         if (_combatRecoveryMovementRequestId == cancelledRequest.Id)
                             _combatRecoveryMovementRequestId = 0;
-                        ReleaseLootScanCameraLocked("automatic loot disabled");
+                        ReleaseLootScanCameraLocked(cancelledRequest.Detail);
                         _log($"[LootBarrier] Cancelled request={cancelledRequest.Id} reason={cancelledRequest.Detail}");
                     }
                 }
@@ -3194,9 +3264,9 @@ namespace DriverScanTester.Services
             long requestId = _activeMandatoryLootRequest?.Id ?? 0;
             lock (_cameraCursorOwnershipGate)
             {
-                if (_automaticLootDisabled)
+                if (IsAutomaticLootSuppressed)
                 {
-                    detail = "automatic loot disabled by profile/path policy";
+                    detail = AutomaticLootSuppressionReason;
                     return false;
                 }
 
@@ -3231,9 +3301,9 @@ namespace DriverScanTester.Services
             {
                 lock (_cameraCursorOwnershipGate)
                 {
-                    if (_automaticLootDisabled)
+                    if (IsAutomaticLootSuppressed)
                     {
-                        detail = "automatic loot disabled by profile/path policy";
+                        detail = AutomaticLootSuppressionReason;
                         return false;
                     }
 
@@ -3372,7 +3442,7 @@ namespace DriverScanTester.Services
             _canFinishInitialItemCalibrationEarly = false;
             _itemCalibrationNeedsConfirmationPass = false;
 
-            if (_diagnosticScanActive != 0 || _automaticLootDisabled)
+            if (_diagnosticScanActive != 0 || IsAutomaticLootSuppressed)
                 return;
 
             int locked = MouseOverCalibrationSession.Current.ResolveItemValue(_memoryService.CalibrationLaunch, 0, _log);
@@ -4237,7 +4307,7 @@ namespace DriverScanTester.Services
             {
                 lock (_cameraCursorOwnershipGate)
                 {
-                    if (_automaticLootDisabled)
+                    if (IsAutomaticLootSuppressed)
                     {
                         failureResult = LootScanPassResult.Cancelled;
                         return false;
@@ -4328,8 +4398,8 @@ namespace DriverScanTester.Services
 
             try
             {
-                if (_automaticLootDisabled)
-                    return FinishRegion(LootScanPassResult.Cancelled, "automatic-loot-disabled");
+                if (IsAutomaticLootSuppressed)
+                    return FinishRegion(LootScanPassResult.Cancelled, AutomaticLootSuppressionReason);
 
                 if (!IsLootScanModeAuthorized(scanMode, IsPinkScanAuthorized))
                 {
@@ -4345,8 +4415,8 @@ namespace DriverScanTester.Services
                         LogPinkCaptureFailureDiagnostics(scanStartedUtc, scanReason, _lastCaptureResult);
                     return FinishRegion(captureFailure, diagnosticOutcome);
                 }
-                if (_automaticLootDisabled)
-                    return FinishRegion(LootScanPassResult.Cancelled, "automatic-loot-disabled");
+                if (IsAutomaticLootSuppressed)
+                    return FinishRegion(LootScanPassResult.Cancelled, AutomaticLootSuppressionReason);
                 if (_bitmap == null || _clientWidth <= 0 || _clientHeight <= 0 ||
                     _lastStableCaptureGeometry == null)
                 {
@@ -4357,18 +4427,18 @@ namespace DriverScanTester.Services
                     return FinishRegion(LootScanPassResult.CaptureFailed, diagnosticOutcome);
                 }
 
+                // Check the full client frame for another player's faction marker on
+                // every loot pixel-scan pass, regardless of the loot scan rectangle.
+                ScanForOtherPlayerPixels();
+                if (_scanToken.IsCancellationRequested || IsAutomaticLootSuppressed)
+                    return FinishRegion(LootScanPassResult.Cancelled, "cancelled-after-player-detection");
+
                 diagnosticGeometry = _lastStableCaptureGeometry;
                 diagnosticPixelFormat = _bitmap.PixelFormat;
                 if (ScreenshotService.LootScanCaptureEnabled)
                     diagnosticFrame = pinkOnly
                         ? ScreenshotService.ClonePinkLootScanFrame(_bitmap)
                         : ScreenshotService.CloneLootScanFrame(_bitmap);
-
-                // Check the full client frame for another player's faction marker on
-                // every loot pixel-scan pass, regardless of the loot scan rectangle.
-                ScanForOtherPlayerPixels();
-                if (_scanToken.IsCancellationRequested)
-                    return FinishRegion(LootScanPassResult.Cancelled, "cancelled-after-player-detection");
 
                 // Convert hardcoded screen-absolute ranges → bitmap-local coordinates,
                 // then clamp to actual bitmap dimensions as a safety net.
@@ -4704,7 +4774,7 @@ namespace DriverScanTester.Services
                     ClearLootProbeProgress();
 
                 // Write exactly one annotated image for this actual loot-scan pass.
-                if (diagnosticFrame != null && !_automaticLootDisabled)
+                if (diagnosticFrame != null && !IsAutomaticLootSuppressed)
                 {
                     ScreenshotService.SaveLootScanFrame(
                         diagnosticFrame, regionName, diagnosticOutcome, _log,
@@ -4720,26 +4790,78 @@ namespace DriverScanTester.Services
             }
         }
 
+        internal void PollNearbyPlayerPresence()
+        {
+            long now = _tickCountMs();
+            if (now < _nextNearbyPlayerCheckMs || _automaticLootDisabled ||
+                _diagnosticScanActive != 0 || !IsOtherPlayerDetectionAllowed || _memoryService.GetIsInCity())
+                return;
+
+            _nextNearbyPlayerCheckMs = now + BotConstants.CombatSafety.PlayerScanIntervalMs;
+            using Bitmap? frame = CaptureNearbyPlayerFrame(out Point referenceClientOrigin);
+            if (frame != null)
+                ObserveOtherPlayerFrame(frame, referenceClientOrigin);
+        }
+
+        internal virtual Bitmap? CaptureNearbyPlayerFrame(out Point referenceClientOrigin)
+        {
+            // A recheck during pickup must not replace the frame or geometry that
+            // authorized the original cursor position.
+            Bitmap? frame = null;
+            StableLootCaptureResult result = LootCaptureGeometry.CaptureStableFrame(
+                ReadClientGeometry,
+                GetForegroundWindow,
+                geometry =>
+                {
+                    var replacement = new Bitmap(geometry.ClientSize.Width, geometry.ClientSize.Height, PixelFormat.Format32bppArgb);
+                    frame?.Dispose();
+                    frame = replacement;
+                    using Graphics graphics = Graphics.FromImage(frame);
+                    graphics.CopyFromScreen(geometry.ClientScreenOrigin.X, geometry.ClientScreenOrigin.Y,
+                        0, 0, geometry.ClientSize);
+                });
+            referenceClientOrigin = result.Succeeded ? result.Geometry.ReferenceClientOrigin : Point.Empty;
+            if (result.Succeeded)
+                return frame;
+
+            frame?.Dispose();
+            return null;
+        }
+
         private void ScanForOtherPlayerPixels()
         {
-            if (!PlayerMarkerScanEnabled || !IsOtherPlayerDetectionAllowed ||
-                _bitmap == null || _memoryService.GetIsInCity())
+            if (_bitmap != null)
+                ObserveOtherPlayerFrame(_bitmap, new Point(_referenceClientOriginX, _referenceClientOriginY));
+            else
+                ResetPlayerMarkerConfirmation();
+        }
+
+        private void ObserveOtherPlayerFrame(Bitmap frame, Point referenceClientOrigin)
+        {
+            if (!IsOtherPlayerDetectionAllowed || _memoryService.GetIsInCity() ||
+                (_diagnosticScanActive != 0 && !PlayerMarkerScanEnabled))
             {
                 ResetPlayerMarkerConfirmation();
                 return;
             }
 
-            // Do not act on repeated intermediate frames. The scheduled confirmation
-            // below deliberately takes a fresh frame after the full delay.
-            if (_playerMarkerConfirmationPending)
-                return;
-
             try
             {
                 Rectangle characterExclusionArea = PlayerMarkerPixelDetector.GetLootCharacterExclusionArea(
-                    _bitmap.Width, _bitmap.Height,
-                    _referenceClientOriginX, _referenceClientOriginY);
-                var markers = _playerMarkerPixelDetector.FindOtherPlayerMarkers(_bitmap, characterExclusionArea);
+                    frame.Width, frame.Height, referenceClientOrigin.X, referenceClientOrigin.Y);
+                var markers = _playerMarkerPixelDetector.FindOtherPlayerMarkers(frame, characterExclusionArea);
+                // Combat also recognizes class emblems. Use those detections for the
+                // loot pause while keeping the existing stop confirmation criteria.
+                if (_diagnosticScanActive == 0 && (markers.First != null ||
+                    _playerMarkerPixelDetector.FindCombatOtherPlayerMarkers(frame).First != null))
+                    RefreshNearbyPlayerLootPause();
+                _nextNearbyPlayerCheckMs = _tickCountMs() + BotConstants.CombatSafety.PlayerScanIntervalMs;
+
+                // Intermediate frames refresh the loot pause. The existing stop policy
+                // still uses its own scheduled confirmation frames.
+                if (!PlayerMarkerScanEnabled || _playerMarkerConfirmationPending)
+                    return;
+
                 if (markers.First is not { } first)
                 {
                     _otherPlayerMarkerWasVisible = false;
@@ -4773,7 +4895,7 @@ namespace DriverScanTester.Services
                 _playerMarkerCandidateDetectedAt = DateTime.UtcNow;
                 _log($"[PlayerPixels] Candidate marker detected: {DescribePlayerMarkerCandidate(candidate)}; " +
                      $"character-exclusion={FormatRectangle(characterExclusionArea)}; " +
-                     $"HUD exclusions={FormatRectangles(PlayerMarkerPixelDetector.GetHudExclusionAreas(_bitmap.Width, _bitmap.Height))}. " +
+                     $"HUD exclusions={FormatRectangles(PlayerMarkerPixelDetector.GetHudExclusionAreas(frame.Width, frame.Height))}. " +
                      $"Check 1/{OtherPlayerMarkerRequiredChecks}; will recheck in {BotConstants.Delays.OtherPlayerMarkerConfirmMs} ms.");
             }
             catch (Exception ex)
@@ -4829,6 +4951,7 @@ namespace DriverScanTester.Services
                     return false;
                 }
 
+                RefreshNearbyPlayerLootPause();
                 if (markers.FirstNotIgnored(IsIgnoredOtherPlayerMarker) is not { } confirmedCandidate)
                 {
                     _log($"[PlayerPixels] {DescribePlayerMarkerCandidate(first)} belongs to an " +
@@ -5971,7 +6094,7 @@ namespace DriverScanTester.Services
 
         internal virtual LootProbeResult CheckProbeCaptureOwnership(LootScanMode scanMode)
         {
-            if (_automaticLootDisabled || _scanToken.IsCancellationRequested || ShouldAbortLoot() ||
+            if (IsAutomaticLootSuppressed || _scanToken.IsCancellationRequested || ShouldAbortLoot() ||
                 !IsCollectionScanActive(scanMode))
                 return LootProbeResult.Cancelled;
 
@@ -6218,7 +6341,7 @@ namespace DriverScanTester.Services
 
         private LootProbeResult CollectionClick(LootScanMode scanMode, Point probeCursor, bool allowPickupRecovery, int expectedValue)
         {
-            if (_automaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
                 return LootProbeResult.Cancelled;
 
             long attemptId = Interlocked.Increment(ref _nextLootCollectionAttemptId);
@@ -6261,6 +6384,7 @@ namespace DriverScanTester.Services
                 if (_scanToken.WaitHandle.WaitOne(BotConstants.Delays.LootPickupMouseOverHoldMs))
                     return LootProbeResult.Cancelled;
 
+                PollNearbyPlayerPresence();
                 lock (_cameraCursorOwnershipGate)
                 {
                     LootProbeResult inputGuard = CheckProbeCaptureOwnership(scanMode);
@@ -6296,6 +6420,7 @@ namespace DriverScanTester.Services
                 string? abortReason;
                 while (true)
                 {
+                    PollNearbyPlayerPresence();
                     abortReason = GetCollectionAbortReason(scanMode);
                     if (abortReason != null)
                         break;
@@ -6474,7 +6599,7 @@ namespace DriverScanTester.Services
         private string? GetLootInputAbortReason()
         {
             bool cancelled = _scanToken.IsCancellationRequested;
-            bool aborted = !cancelled && (_automaticLootDisabled || ShouldAbortLoot());
+            bool aborted = !cancelled && (IsAutomaticLootSuppressed || ShouldAbortLoot());
             return DetectCollectionAbortReason(cancelled, aborted, !cancelled && !aborted && !IsGameWindowFocused());
         }
 

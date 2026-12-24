@@ -434,7 +434,7 @@ namespace DriverScanTester.Services
         internal static bool IsAutoBuffKeyAvailable(BotProfile profile, PlayerClass playerClass, int key) =>
             IsAutoBuffKeySupported(key) && key != profile.TeleportKey &&
             (key != GameInput.VK_6 || (playerClass == PlayerClass.Mage && !profile.EnableManaRegen)) &&
-            (key != GameInput.VK_4 || !profile.GetDotOpeningSettings(playerClass).Enabled);
+            (key != GameInput.VK_4 || profile.GetDotOpeningSettings(playerClass) is not { Enabled: true, SkillKey: 4 });
 
         internal static IReadOnlyList<int> GetAvailableAutoBuffKeys(BotProfile profile, PlayerClass playerClass) =>
             AutoBuffKeys.Where(key => IsAutoBuffKeyAvailable(profile, playerClass, key)).ToArray();
@@ -493,7 +493,9 @@ namespace DriverScanTester.Services
 
         private static void ValidateDotOpeningSettings(List<string> errors, DotOpeningSettings settings, string label)
         {
-            if (!settings.IsValid)
+            if (settings.SkillKey is not (3 or 4))
+                errors.Add($"{label}: skill key must be 3 or 4.");
+            if (settings.AttackDurationMs is < DotOpeningSettings.MinAttackDurationMs or > DotOpeningSettings.MaxAttackDurationMs)
                 errors.Add($"{label}: attack duration must be between {DotOpeningSettings.MinAttackDurationMs} and {DotOpeningSettings.MaxAttackDurationMs} ms.");
         }
 

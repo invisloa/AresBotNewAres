@@ -13,6 +13,45 @@ public sealed partial class ExpBreadcrumbIntegrationTests
     private Task<bool> Dispatch(CancellationToken token = default) =>
         (Task<bool>)Invoke("DispatchPendingExpReturnAsync", token)!;
 
+    [Fact]
+    public async Task TravelCombatBeforeFirstArrivalRetracesStartAndRestoresSkippedTarget()
+    {
+        _movement.LoopPath = _movement.ExpHuntLoopMode = false;
+        Sample(90);
+        Field("_expContextSampleUsable").SetValue(_movement, false);
+        Invoke("BeginTravelStartTrail", 90f, 100f);
+        Assert.Null(Trail);
+        Sample(90);
+        Invoke("BeginTravelStartTrail", 90f, 100f);
+        Sample(94);
+        Combat(5000);
+        Sample(94, 104);
+        Combat(0);
+        Invoke("RebuildWaypointQueueFromIndex", 1, Next, false);
+        Combat(5001);
+        Combat(0);
+        Invoke("RebuildWaypointQueueFromIndex", 2, Next, false);
+        Assert.Equal(140f, Next.X);
+        Assert.Null(Field("_lastReachedWaypoint").GetValue(_movement));
+        await TriggerLimit(false);
+        var bearings = new List<float>();
+        _walkStep = bearing =>
+        {
+            bearings.Add(MathF.Round(bearing));
+            if (bearings.Count == 1) _y = 100;
+            else _x = 90;
+        };
+        Assert.True(await Dispatch());
+        Assert.Equal(new[] { 180f, 270f }, bearings);
+        Assert.Equal(100f, Next.X);
+        Assert.False(_movement.IsNavigationFailureEscalationRequested);
+        Assert.Null(Trail);
+        Assert.Null(Field("_lastReachedWaypoint").GetValue(_movement));
+        Sample(90);
+        Invoke("BeginTravelStartTrail", 90f, 100f);
+        Assert.Null(Trail);
+    }
+
     private async Task RecordCorner()
     {
         await Reach(100);
@@ -47,10 +86,13 @@ public sealed partial class ExpBreadcrumbIntegrationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task BothLimitsReturnAroundCornerThenResumeCombatAndAdvance(bool timeout)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task BothLimitsReturnAroundCornerThenResumeCombatAndAdvance(bool timeout, bool huntLoop)
     {
+        _movement.LoopPath = _movement.ExpHuntLoopMode = huntLoop;
         await RecordCorner();
         await TriggerLimit(timeout);
         Assert.NotNull(Field("_pendingExpReturn").GetValue(_movement));
@@ -123,6 +165,60 @@ public sealed partial class ExpBreadcrumbIntegrationTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task StalledCombatCanReturnUnderSameDeferredPostKillRequest(
+        bool loseTargetDuringReturn, bool failedTargetRelease)
+    {
+        using var camera = new WKeyCameraController(_memory, _log.Add);
+        using var loot = new LootSystem(_memory, _log.Add);
+        Waypoint Point(float x) => new(x, 100, MovementPrecision.Exact, BotMode.MoveAndAttackAndLoot);
+        _movement = new SimulatedMovement(_memory, _log.Add, [Point(100), Point(120), Point(140)], camera)
+        {
+            ExpHuntLoopMode = true, RouteLabel = "test-exp", InternalRepotEnabled = false, LootSystemRef = loot
+        };
+        await RecordCorner();
+        _target = 5001;
+        Invoke("ArmMandatoryLootBarrier", LootBarrierReason.PostKill);
+        long requestId = _movement.LootBarrier.RequestId;
+        typeof(LootSystem).GetMethod("ServiceMandatoryLootRequest", Private)!.Invoke(loot, [true]);
+        Invoke("RefreshLootBarrier");
+        if (failedTargetRelease)
+        {
+            Invoke("QueuePostKillTargetRelease", _target, requestId);
+            Invoke("FailPostKillTargetRelease", _target, CancellationToken.None);
+            Assert.Equal(0, Field("_consecutiveStuckAttempts").GetValue(_movement));
+        }
+        else
+        {
+            Assert.True((bool)Invoke("TryBeginCombatRecoveryMovement", "combat unstuck")!);
+            await TriggerLimit(false);
+        }
+
+        Assert.False(loot.IsCombatRecoveryMovementActiveFor(requestId));
+        Assert.Equal(0, _movement.Presses);
+        _movement.OnPress = () =>
+        {
+            Assert.True(loot.IsCombatRecoveryMovementActiveFor(requestId));
+            if (loseTargetDuringReturn)
+                _target = 0;
+        };
+        _walkStep = _ => { if (_y != 100) _y = 100; else _x = 100; };
+
+        Assert.True(await Dispatch());
+
+        Assert.Equal(1, _movement.Presses);
+        AssertReleased();
+        Assert.False(_movement.IsRecoveryInputOwnershipActive);
+        Assert.False(loot.IsCombatRecoveryMovementActiveFor(requestId));
+        Assert.True(loot.TryGetMandatoryLootRequestStatus(requestId, out var status));
+        Assert.Equal(LootRequestState.Deferred, status.State);
+        Assert.False(_movement.IsNavigationFailureEscalationRequested);
+        Assert.Equal(loseTargetDuringReturn ? 0 : 5001, Field("_postKillTargetReleaseId").GetValue(_movement));
+    }
+
+    [Theory]
     [InlineData("map")]
     [InlineData("stop")]
     [InlineData("camera")]
@@ -163,7 +259,7 @@ public sealed partial class ExpBreadcrumbIntegrationTests
     }
 
     [Fact]
-    public async Task BlockedCornerDoesOneDiagonalAndEscalatesExactlyOnce()
+    public async Task BlockedCornerTriesBothDiagonalsThenEscalatesExactlyOnce()
     {
         await RecordCorner();
         await TriggerLimit(false);
@@ -171,8 +267,32 @@ public sealed partial class ExpBreadcrumbIntegrationTests
         AssertReleased();
         Assert.True(_movement.IsNavigationFailureEscalationRequested);
         Assert.False(await Dispatch());
-        Assert.Single(_log, s => s.Contains("[ExpReturn] Local unstuck"));
+        Assert.Equal(2, _log.Count(s => s.Contains("[ExpReturn] Local unstuck")));
         Assert.Single(_log, s => s.Contains("[NavigationFailure] Escalating"));
+    }
+
+    [Fact]
+    public async Task ReturnResumesWhenOnlyTheSecondDiagonalClearsTheCorner()
+    {
+        await RecordCorner();
+        await TriggerLimit(false);
+        bool clearedCorner = false;
+        _walkStep = heading =>
+        {
+            switch (MathF.Round(heading))
+            {
+                case 45: clearedCorner = true; break;
+                case 180 when clearedCorner: _y = 100; break;
+                case 270 when clearedCorner: _x = 100; break;
+            }
+        };
+
+        Assert.True(await Dispatch());
+
+        Assert.True(clearedCorner);
+        AssertReleased();
+        Assert.False(_movement.IsNavigationFailureEscalationRequested);
+        Assert.Contains(_log, s => s.Contains("[ExpReturn] Arrived"));
     }
 
     [Fact]

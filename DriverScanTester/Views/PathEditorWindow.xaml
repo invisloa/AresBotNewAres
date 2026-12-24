@@ -737,7 +737,7 @@
                                     <CheckBox Content="Enable multi-target DoT"
                                               IsChecked="{Binding DotOpeningEnabled, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                               Margin="2" VerticalAlignment="Center"
-                                              ToolTip="Apply skill 4 to each eligible monster in the Tab cycle before starting normal attacks with skill 3."/>
+                                              ToolTip="Use the selected skill on each eligible monster in the Tab cycle before starting normal attacks with skill 3."/>
                                     <Grid Margin="0,6,0,0">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto"/>
@@ -746,15 +746,23 @@
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto"/>
                                             <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
 
-                                        <Label Grid.Row="0" Grid.Column="0" Content="Skill 4 hold duration (ms):"/>
-                                        <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding DotOpeningAttackDurationMs, UpdateSourceTrigger=PropertyChanged}"
+                                        <Label Grid.Row="0" Grid.Column="0" Content="DoT skill key:" Target="{Binding ElementName=DotOpeningSkillKeySelector}"/>
+                                        <ComboBox x:Name="DotOpeningSkillKeySelector" Grid.Row="0" Grid.Column="1"
+                                                  ItemsSource="{Binding DotOpeningSkillKeys}" SelectedItem="{Binding DotOpeningSkillKey, Mode=TwoWay}"
+                                                  Width="80" Margin="2" HorizontalAlignment="Left"
+                                                  IsEnabled="{Binding DotOpeningInputsEnabled}"
+                                                  ToolTip="Select 3 to share the skill used for normal attacks."/>
+
+                                        <Label Grid.Row="1" Grid.Column="0" Content="Skill hold duration (ms):"/>
+                                        <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding DotOpeningAttackDurationMs, UpdateSourceTrigger=PropertyChanged}"
                                                  Width="80" Margin="2" HorizontalAlignment="Left"
                                                  IsEnabled="{Binding DotOpeningInputsEnabled}"
-                                                 ToolTip="How long to hold skill 4 after the first observed mana drop (500 to 3000 ms)."/>
+                                                 ToolTip="How long to hold the DoT skill after the first observed mana drop (500 to 3000 ms)."/>
 
-                                        <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" TextWrapping="Wrap" Foreground="Gray" Margin="2,4,2,0"
+                                        <TextBlock Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2" TextWrapping="Wrap" Foreground="Gray" Margin="2,4,2,0"
                                                    Text="Applies to MoveAndAttack and MoveAndAttackAndLoot waypoints in Path and ExpLoop. Settings are saved per class."/>
                                     </Grid>
                                 </StackPanel>

@@ -514,7 +514,7 @@ namespace DriverScanTester.Services
                 }
 
                 return MouseOperations.TryMoveAndLeftClickAbsolute(
-                    screenPosition.X, screenPosition.Y, delayMs, out failureReason, CanClick);
+                    screenPosition.X, screenPosition.Y, delayMs, out failureReason, CanClick, launcher: true);
             }
         }
 

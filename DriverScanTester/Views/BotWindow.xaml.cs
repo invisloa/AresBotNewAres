@@ -16,6 +16,18 @@ namespace DriverScanTester.Views
             new LootScanCameraSettingsWindow { Owner = this }.ShowDialog();
         }
 
+        private void OpenDefaultProfiles(object sender, RoutedEventArgs e)
+        {
+            if (DataContext is BotViewModel bot)
+                new DefaultProfilesWindow(bot) { Owner = this }.ShowDialog();
+        }
+
+        private void ClearWorkflowProfile(object sender, RoutedEventArgs e)
+        {
+            WorkflowProfileBox.SelectedIndex = -1;
+            WorkflowProfileBox.Text = string.Empty;
+        }
+
         private void BotLogBox_TextChanged(object sender, TextChangedEventArgs e)
         {
             // Keep the newest entry visible: stick caret at the end and scroll there.

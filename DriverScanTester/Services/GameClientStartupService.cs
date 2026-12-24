@@ -633,25 +633,25 @@ namespace DriverScanTester.Services
 
             _log("[Login] Step 5/8: typing the selected username.");
             if (!await TrySendGameInputAsync(gameWindow, client, "username", window =>
-                    TypeLoginText(window, client, username, token), token))
+                    TypeLoginText(window, username, token), token))
                 return false;
             _log("[Login] Step 5/8 complete: username typed.");
 
             _log("[Login] Step 6/8: pressing Tab.");
             if (!await TrySendGameInputAsync(gameWindow, client, "Tab", window =>
-                    PressStartupKey(window, client, GameInput.VK_TAB, GameInput.SCAN_TAB, token), token))
+                    PressStartupKey(window, GameInput.VK_TAB, GameInput.SCAN_TAB, token), token))
                 return false;
             _log("[Login] Step 6/8 complete: Tab pressed.");
 
             _log("[Login] Step 7/8: typing the password (value hidden).");
             if (!await TrySendGameInputAsync(gameWindow, client, "password", window =>
-                    TypeLoginText(window, client, GameLoginPassword, token), token))
+                    TypeLoginText(window, GameLoginPassword, token), token))
                 return false;
             _log("[Login] Step 7/8 complete: password typed.");
 
             _log("[Login] Step 8/8: pressing Enter.");
             if (!await TrySendGameInputAsync(gameWindow, client, "login Enter", window =>
-                    PressStartupKey(window, client, GameInput.VK_ENTER, GameInput.SCAN_ENTER, token), token))
+                    PressStartupKey(window, GameInput.VK_ENTER, GameInput.SCAN_ENTER, token), token))
                 return false;
             _log("[Login] Step 8/8 complete: Enter pressed.");
 
@@ -741,7 +741,7 @@ namespace DriverScanTester.Services
             _log($"[Login][Character] All {StartupClickCount} clicks dispatched. Waiting {CharacterEnterDelayMs} ms before Enter.");
             await Task.Delay(CharacterEnterDelayMs, token);
             if (!await TrySendGameInputAsync(gameWindow, process, "character Enter", window =>
-                    PressStartupKey(window, process, GameInput.VK_ENTER, GameInput.SCAN_ENTER, token), token))
+                    PressStartupKey(window, GameInput.VK_ENTER, GameInput.SCAN_ENTER, token), token))
                 return false;
 
             _log("[Login][Character] Enter pressed. Waiting 1 second before saving a result screenshot.");
@@ -823,28 +823,22 @@ namespace DriverScanTester.Services
                 return false;
             }, token);
 
-        private string? TypeLoginText(
-            AresLauncherWindowInfo window, AresProcessIdentity client, string text, CancellationToken token)
-            => GameInput.TryTypeText(text, () => CanSendLoginKey(window, client, token))
-                ? null : "The game window lost focus while typing.";
+        private static string? TypeLoginText(
+            AresLauncherWindowInfo window, string text, CancellationToken token)
+            => GameInput.TryTypeText(text, () => CanSendLoginKey(window, token))
+                ? null : "The game window was no longer available for typing.";
 
-        private string? PressStartupKey(
-            AresLauncherWindowInfo window, AresProcessIdentity client,
+        private static string? PressStartupKey(
+            AresLauncherWindowInfo window,
             byte key, byte scan, CancellationToken token)
-        {
-            if (!CanSendLoginKey(window, client, token))
-                return "The game window lost focus before the key press.";
+            => GameInput.TryPressKey(key, scan, () => CanSendLoginKey(window, token))
+                ? null : "The game window was no longer available for the key press.";
 
-            GameInput.PressKey(key, scan);
-            return null;
-        }
-
-        private bool CanSendLoginKey(
-            AresLauncherWindowInfo window, AresProcessIdentity client, CancellationToken token)
+        private static bool CanSendLoginKey(AresLauncherWindowInfo window, CancellationToken token)
         {
+            // Login precedes attachment. Validate the specific window resolved by the startup sequence.
             token.ThrowIfCancellationRequested();
-            return AresLauncherWindowService.IsInputWindowForeground(window) ||
-                   _aresLauncherWindowService.TryFocusGameWindow(window, client, out _, out _);
+            return AresLauncherWindowService.IsInputWindowForeground(window);
         }
 
         private GameClientStartupResult Fail(string reason)

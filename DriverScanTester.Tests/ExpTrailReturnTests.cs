@@ -54,7 +54,10 @@ public sealed class ExpTrailReturnTests
         Assert.Equal(ExpReturnStep.Unstuck, path.Update(new(9, 0), TimeSpan.FromSeconds(9)));
         path.ResumeAfterUnstuck();
         Assert.Equal(ExpReturnStep.Walk, path.Update(new(9, 0), TimeSpan.FromSeconds(10)));
-        Assert.Equal(ExpReturnStep.Blocked, path.Update(new(9, 0), TimeSpan.FromSeconds(15)));
+        Assert.Equal(ExpReturnStep.Unstuck, path.Update(new(9, 0), TimeSpan.FromSeconds(15)));
+        path.ResumeAfterUnstuck();
+        Assert.Equal(ExpReturnStep.Walk, path.Update(new(9, 0), TimeSpan.FromSeconds(16)));
+        Assert.Equal(ExpReturnStep.Blocked, path.Update(new(9, 0), TimeSpan.FromSeconds(21)));
     }
 
     [Theory]
@@ -69,8 +72,11 @@ public sealed class ExpTrailReturnTests
         Assert.Equal(ExpReturnStep.Unstuck, path.Update(Vector2.Zero, TimeSpan.FromSeconds(5)));
         path.ResumeAfterUnstuck();
         path.Update(Vector2.Zero, TimeSpan.FromSeconds(6));
+        Assert.Equal(ExpReturnStep.Unstuck, path.Update(Vector2.Zero, TimeSpan.FromSeconds(11)));
+        path.ResumeAfterUnstuck();
+        path.Update(Vector2.Zero, TimeSpan.FromSeconds(12));
         Assert.Equal(allowed ? ExpReturnStep.Walk : ExpReturnStep.Blocked,
-            path.Update(Vector2.Zero, TimeSpan.FromSeconds(11)));
+            path.Update(Vector2.Zero, TimeSpan.FromSeconds(17)));
         Assert.Equal(allowed ? 2 : 1, path.Index);
     }
 

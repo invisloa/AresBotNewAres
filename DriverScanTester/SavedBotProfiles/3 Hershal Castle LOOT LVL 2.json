@@ -224,6 +224,17 @@
                                               "ManaBuyTarget":  33,
                                               "RedBuyTarget":  3,
                                               "WhiteBuyTarget":  3
+                                          },
+                                 "Spear":  {
+                                                "MinHpPotions":  2,
+                                                "MinManaPotions":  2,
+                                                "MaxWeightRatio":  0.9,
+                                                "MinMana":  100,
+                                                "HpBuyTarget":  155,
+                                                "ManaBuyTarget":  33,
+                                                "RedBuyTarget":  3,
+                                                "WhiteBuyTarget":  3,
+                                                "MaxWeightValue":  1970
                                           }
                              },
     "DotOpeningByClass":  {
@@ -231,6 +242,11 @@
                                              "Enabled":  true,
                                              "AttackIntervalMs":  500,
                                              "IsValid":  true
+                                         },
+                              "Spear":  {
+                                             "Enabled":  true,
+                                             "SkillKey":  3,
+                                             "AttackIntervalMs":  1000
                                          }
                           },
     "AutoBuffByClass":  {

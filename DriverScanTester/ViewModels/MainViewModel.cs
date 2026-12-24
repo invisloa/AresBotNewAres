@@ -405,6 +405,7 @@ namespace DriverScanTester.ViewModels
             _recoveryFactory = recoveryFactory;
             _showDriverUnavailableError = showDriverUnavailableError ?? ShowDriverUnavailableError;
 
+            _classTimer.Tick += (_, _) => UpdateCharacterSelection();
             AttachCommand = new RelayCommand(_ => Attach(), _ => true);
 
             // IMPORTANT: this command now does a compare vs ORIGINAL, then returns to "last-scan" mode.
@@ -691,6 +692,8 @@ namespace DriverScanTester.ViewModels
                     if (ReferenceEquals(_botWindow, win))
                         _botWindow = null;
                     botVm.Dispose();
+                    if (!_gameAutomationShuttingDown)
+                        StopAllActions("bot panel closed");
                 };
                 win.Show();
             }
@@ -1432,6 +1435,93 @@ namespace DriverScanTester.ViewModels
 
         // ========================= Actions =========================
 
+        internal async Task AttachRunningGameAsync()
+        {
+            if (_gameAutomationShuttingDown || IsAttached || IsGameRecoveryActive ||
+                IsTaskActive(_diagnosticAttachTask) || !string.IsNullOrWhiteSpace(PidText))
+                return;
+
+            try
+            {
+                if (!AresProcessDetector.Instance.TryCapture(out var clients, out string reason))
+                {
+                    AppendLog(reason);
+                    return;
+                }
+
+                var local = clients.Where(c => c.SessionId == AresProcessDetector.CurrentSessionId).ToList();
+                if (local.Count == 0)
+                    return;
+                if (local.Count > 1)
+                {
+                    AppendLog("Multiple Ares clients found. Enter the desired PID and click Attach.");
+                    return;
+                }
+
+                var client = local[0];
+                var attach = AttachToProcessCoreAsync((uint)client.Id, client, allowDriverRestart: false);
+                _diagnosticAttachTask = attach;
+                if (await attach == GameAttachmentOutcome.Attached)
+                    PidText = client.Id.ToString();
+                else
+                    AppendLog("Automatic attachment failed. Check the driver and use Attach to retry.");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("Automatic attachment failed: " + ex.Message);
+            }
+        }
+
+        internal static LoginCharacter LoginForClass(PlayerClass detected, LoginCharacter selected) =>
+            detected switch
+            {
+                PlayerClass.Knight => LoginCharacter.Knight,
+                PlayerClass.Archer => LoginCharacter.Archer,
+                PlayerClass.Mage when selected == LoginCharacter.MageAlli => selected,
+                PlayerClass.Mage => LoginCharacter.Mage,
+                PlayerClass.Spear => LoginCharacter.EmpSpear,
+                _ => selected
+            };
+
+        private readonly System.Windows.Threading.DispatcherTimer _classTimer =
+            new() { Interval = TimeSpan.FromSeconds(2) };
+        private GameMemoryService? _classMemory;
+        private PlayerClass _lastClass = PlayerClass.Unknown;
+
+        private void UpdateCharacterSelection()
+        {
+            if (_gameAutomationShuttingDown || _attachedGameClient is not { } client)
+                return;
+
+            try
+            {
+                if (!AresProcessDetector.Instance.TryGetClient(client.Id, out var current, out _))
+                    return;
+                if (client != current)
+                {
+                    _classTimer.Stop();
+                    return;
+                }
+
+                _classMemory ??= TryCreateRecoveryMemoryService(out _);
+                // Zero is a valid Knight ID even while the character is still loading.
+                if (_classMemory?.ReadRepotVitals() is not { MaxHp: > 0 })
+                    return;
+                var detected = _classMemory.GetPlayerClass();
+                if (detected == PlayerClass.Unknown || detected == _lastClass)
+                    return;
+
+                _lastClass = detected;
+                SelectedLoginCharacter = LoginForClass(detected, SelectedLoginCharacter);
+                AppendLog($"Detected {detected}. Selected login character {SelectedLoginCharacter}.");
+            }
+            catch (Exception ex)
+            {
+                _classMemory = null;
+                AppendLog("Character detection failed: " + ex.Message);
+            }
+        }
+
         private async void Attach()
         {
             if (IsGameRecoveryActive || IsTaskActive(_diagnosticAttachTask))
@@ -1462,7 +1552,7 @@ namespace DriverScanTester.ViewModels
         /// handles and the pointer scanner can never point at the crashed process.
         /// </summary>
         private async Task<GameAttachmentOutcome> AttachToProcessCoreAsync(
-            uint pid, AresProcessIdentity? expected = null, CancellationToken token = default)
+            uint pid, AresProcessIdentity? expected = null, CancellationToken token = default, bool allowDriverRestart = true)
         {
             token.ThrowIfCancellationRequested();
             DetachCurrentGameProcess();
@@ -1473,7 +1563,7 @@ namespace DriverScanTester.ViewModels
             _driverSupportsCLong = true;
             _loggedClongFallback = false;
 
-            SafeFileHandle? device = OpenDriverDeviceWithAutoStart(out string? driverError);
+            SafeFileHandle? device = OpenDriverDeviceWithAutoStart(out string? driverError, allowDriverRestart);
 
             if (device == null)
             {
@@ -1512,6 +1602,7 @@ namespace DriverScanTester.ViewModels
                 }
 
                 _attachedPid = pid;
+                GameInput.Target.Attach(pid, PauseController);
                 _attachedGameClient = client;
                 _isAttached = true;
                 OnPropertyChanged(nameof(IsAttached));
@@ -1527,6 +1618,11 @@ namespace DriverScanTester.ViewModels
                     await InitializeHealManaThresholdsFromPlayer(token);
                 foreach (string line in initialization.LogLines)
                     AppendLog(line);
+                if (client != null && !_gameAutomationShuttingDown)
+                {
+                    UpdateCharacterSelection();
+                    _classTimer.Start();
+                }
                 attached = true;
                 return GameAttachmentOutcome.Attached;
             }
@@ -1565,7 +1661,7 @@ namespace DriverScanTester.ViewModels
         /// retry; when it is running but the device cannot be opened, restart it. The old
         /// game client is closed only when a stuck driver cannot unload without it.
         /// </summary>
-        private SafeFileHandle? OpenDriverDeviceWithAutoStart(out string? error)
+        private SafeFileHandle? OpenDriverDeviceWithAutoStart(out string? error, bool allowDriverRestart = true)
         {
             SafeFileHandle device = OpenDriverDevice();
             if (!device.IsInvalid)
@@ -1606,9 +1702,9 @@ namespace DriverScanTester.ViewModels
             openError = Marshal.GetLastWin32Error();
             device.Dispose();
             AppendLog($"[Driver] SexyDriver is running but the device is still unavailable " +
-                      $"({DescribeDriverOpenError(openError)}). Restarting the driver.");
+                      $"({DescribeDriverOpenError(openError)}).");
 
-            if (!RestartDriverForAttach())
+            if (!allowDriverRestart || !RestartDriverForAttach())
             {
                 error = DescribeDriverOpenError(openError);
                 return null;
@@ -1692,6 +1788,7 @@ namespace DriverScanTester.ViewModels
         /// </summary>
         private void DetachCurrentGameProcess()
         {
+            GameInput.Target.Detach();
             Interlocked.Exchange(ref _chatMonitor, null)?.Dispose();
             DisposePointerScanner();
             _hDevice?.Dispose();
@@ -1699,6 +1796,9 @@ namespace DriverScanTester.ViewModels
             if (_hProcess != nint.Zero) { PsApi.CloseHandle(_hProcess); _hProcess = nint.Zero; }
             _isAttached = false;
             _attachedPid = 0;
+            _classTimer.Stop();
+            _classMemory = null;
+            _lastClass = PlayerClass.Unknown;
             _attachedGameClient = null;
             _attachedHpThreshold = BotConstants.HealMana.HpThreshold;
             OnPropertyChanged(nameof(IsAttached));
@@ -4325,7 +4425,8 @@ namespace DriverScanTester.ViewModels
         }
 
         internal async Task<bool> StartAutomaticGameAsync(
-            BotProfile profile, LoginCharacter loginCharacter, CancellationToken token)
+            BotProfile? profile, LoginCharacter loginCharacter, CancellationToken token,
+            Func<BotProfile?>? resolveProfile = null)
         {
             if (HasActiveBotOperations() || IsTaskActive(_diagnosticAttachTask))
             {
@@ -4337,7 +4438,8 @@ namespace DriverScanTester.ViewModels
             if (recoveryCts == null)
                 return false;
 
-            return await Task.Run(() => RunGameCrashRecoveryAsync(profile, loginCharacter, recoveryCts));
+            return await Task.Run(() => RunGameCrashRecoveryAsync(
+                profile, loginCharacter, recoveryCts, resolveProfile: resolveProfile));
         }
 
         private CancellationTokenSource? TryBeginGameOperation(bool fromWatchdog, CancellationToken token = default)
@@ -4401,7 +4503,8 @@ namespace DriverScanTester.ViewModels
             string? crashReason = null,
             uint failedPid = 0,
             AresProcessIdentity? failedClient = null,
-            int? potionRecoveryStep = null)
+            int? potionRecoveryStep = null,
+            Func<BotProfile?>? resolveProfile = null)
         {
             CancellationToken token = recoveryCts.Token;
             BotWorkflowCoordinator? recoveredCoordinator = null;
@@ -4442,7 +4545,7 @@ namespace DriverScanTester.ViewModels
                     ReleaseAttachmentForRecoveryAsync);
 
                 GameCrashRecoveryOutcome outcome = crashReason == null
-                    ? await recovery.StartAutomaticallyAsync(profile, loginCharacter, token)
+                    ? await recovery.StartAutomaticallyAsync(profile, loginCharacter, token, resolveProfile)
                     : await recovery.RecoverAsync(failedPid, failedClient, profile, loginCharacter, token, _gameRecoveryRetries);
                 if (token.IsCancellationRequested)
                     return false;
@@ -4636,6 +4739,8 @@ namespace DriverScanTester.ViewModels
 
             GameMemoryService? memory = null;
             string? lastFailure = null;
+            PlayerStateSnapshot? lastSnapshot = null;
+            bool attackReadable = false;
             while (timer.ElapsedMilliseconds < timeoutMs)
             {
                 token.ThrowIfCancellationRequested();
@@ -4660,8 +4765,11 @@ namespace DriverScanTester.ViewModels
                 }
 
                 PlayerStateSnapshot snapshot = memory.GetPlayerStateSnapshot();
-                bool attackReadable = memory.TryGetAttackSpeed(out _);
-                if (snapshot.HasCoherentState && attackReadable)
+                attackReadable = memory.TryGetAttackSpeed(out _);
+                if (!lastSnapshot.HasValue)
+                    AppendBotLog($"{logPrefix} First world read: {snapshot.Describe()} AttackReadable={attackReadable}.");
+                lastSnapshot = snapshot;
+                if (IsGameWorldReady(snapshot, attackReadable))
                 {
                     stableReads++;
                     if (stableReads >= BotConstants.Connection.RecoveryMapStableReads)
@@ -4687,10 +4795,17 @@ namespace DriverScanTester.ViewModels
                 await Task.Delay(BotConstants.Connection.RecoveryReadinessPollMs, token);
             }
 
+            string detail = lastSnapshot is { } observed
+                ? $"Last read: {observed.Describe()} AttackReadable={attackReadable}."
+                : lastFailure ?? "No player snapshot was available.";
             AppendBotLog(
-                $"{logPrefix} The game world did not become readable within {timeoutMs / 1000.0:F0} seconds.");
+                $"{logPrefix} The game world did not become readable within {timeoutMs / 1000.0:F0} seconds. {detail}");
             return false;
         }
+
+        // A loaded map can still have stale coordinates before the workflow refresh.
+        internal static bool IsGameWorldReady(PlayerStateSnapshot snapshot, bool attackReadable) =>
+            snapshot.HasCoherentState && snapshot.Map > 0 && attackReadable;
 
         private static bool HasDisconnectedGameWindow(AresProcessIdentity client)
         {
@@ -4975,8 +5090,33 @@ namespace DriverScanTester.ViewModels
             StopBotOperations(reason);
         }
 
+        // Manual Tools runs have their own service instances outside the workflow.
+        private readonly object _toolsGate = new();
+        private CancellationTokenSource _toolsStop = new();
+
+        internal CancellationTokenSource CreateToolsCancellation()
+        {
+            lock (_toolsGate)
+                return CancellationTokenSource.CreateLinkedTokenSource(_toolsStop.Token);
+        }
+
+        internal void CancelToolsRuns()
+        {
+            CancellationTokenSource previous;
+            lock (_toolsGate)
+            {
+                previous = _toolsStop;
+                _toolsStop = new();
+            }
+            // Cancellation callbacks can re-enter the view model.
+            using (previous)
+                previous.Cancel();
+        }
+
         private void StopBotOperations(string reason)
         {
+            try { CancelToolsRuns(); }
+            catch (AggregateException ex) { AppendBotLog($"[Tools] Stop error: {ex.Message}"); }
             try
             {
                 MovementDiagnostic.StopForGlobalStop(reason);
@@ -5028,8 +5168,136 @@ namespace DriverScanTester.ViewModels
         /// workflow's active profile when available (falls back to a default profile).
         /// Returns true when the operation reported success.
         /// </summary>
+        private const int SpeedPotionTestFocusTimeoutSeconds = 5;
+        private const int SpeedPotionTestFocusSettleMs = 300;
+        private const int SpeedPotionTestKeyHoldMs = 100;
+        private static readonly TimeSpan SpeedPotionTestSpacing = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan SpeedPotionTestObservation = TimeSpan.FromSeconds(3);
+        private uint _lastSpeedPotionTestPid;
+        private DateTime _lastSpeedPotionTestConsumptionAt;
+
+        internal async Task<string> TestSpeedPotionAsync(byte key, Action<string> updateStatus)
+        {
+            const string prefix = "[SpeedPot Test]";
+            string Report(string message)
+            {
+                AppendBotLog($"{prefix} {message}");
+                return message;
+            }
+
+            if (!_isAttached)
+                return Report("Attach to the game first.");
+            if (!TryEnsureNoActiveCameraRuntime("Speed potion test", prefix + " "))
+                return "Stop the active bot or diagnostic first.";
+
+            var memory = TryCreateRecoveryMemoryService(out string failureReason);
+            if (memory is null)
+                return Report($"Game connection unavailable. {failureReason}");
+
+            uint gamePid = _attachedPid;
+            if (!memory.TryGetPlayerAddress(out ulong playerAddress))
+                return Report("Player address unavailable.");
+
+            TimeSpan spacing = _lastSpeedPotionTestConsumptionAt + SpeedPotionTestSpacing - DateTime.UtcNow;
+            if (_lastSpeedPotionTestPid == gamePid && spacing > TimeSpan.Zero)
+            {
+                string message = $"Waiting {Math.Ceiling(spacing.TotalSeconds)} s after the previous test consumed a potion.";
+                updateStatus(message);
+                AppendBotLog($"{prefix} {message}");
+                await Task.Delay(spacing);
+            }
+
+            if (!_isAttached || _attachedPid != gamePid ||
+                !TryEnsureNoActiveCameraRuntime("Speed potion test", prefix + " "))
+                return Report("Game attachment or bot activity changed. No key was sent.");
+
+            updateStatus($"Waiting for game focus (up to {SpeedPotionTestFocusTimeoutSeconds} seconds)…");
+            FocusGameWindow();
+            bool GameHasFocus() =>
+                GetWindowThreadProcessId(GetForegroundWindow(), out uint foregroundPid) != 0 &&
+                foregroundPid == gamePid;
+
+            var focusTimer = Stopwatch.StartNew();
+            while (!GameHasFocus())
+            {
+                if (!_isAttached || _attachedPid != gamePid)
+                    return Report("Game attachment changed. No key was sent.");
+                if (focusTimer.Elapsed >= TimeSpan.FromSeconds(SpeedPotionTestFocusTimeoutSeconds))
+                    return Report($"Game did not receive focus within {SpeedPotionTestFocusTimeoutSeconds} seconds. No key was sent.");
+                await Task.Delay(50);
+            }
+            await Task.Delay(SpeedPotionTestFocusSettleMs);
+
+            if (!_isAttached || _attachedPid != gamePid ||
+                !memory.TryGetPlayerAddress(out ulong focusedPlayer) || focusedPlayer != playerAddress)
+                return Report("Game attachment or player changed. No key was sent.");
+            if (!TryEnsureNoActiveCameraRuntime("Speed potion test", prefix + " "))
+                return "Stop the active bot or diagnostic first.";
+
+            int map = memory.GetMapNumber();
+            var before = memory.ReadSpeedPotionSnapshot();
+            if (before is null)
+                return Report("Buff slots unreadable.");
+            if (!before.HasFreeSlot)
+                return Report("Buff slots are full.");
+            if (memory.ReadSpeedPotionCounts() is not { } stock)
+                return Report("Potion counts unreadable.");
+            if (!GameMemoryService.CanUseSpeedPotion(key, stock.Red, stock.White))
+                return Report($"Stock does not meet the potion reserve rules (red={stock.Red}, white={stock.White}).");
+
+            byte scan = key == GameInput.RedPotionKey ? GameInput.RedPotionScan : GameInput.WhitePotionScan;
+            var neighborhoodBefore = memory.ReadBuffSlotNeighborhood();
+            if (!GameHasFocus())
+                return Report("Game lost focus before the key press. No key was sent.");
+            if (!memory.TryExecuteSpeedPotionInput(
+                () => GameInput.PressKey(key, scan, SpeedPotionTestKeyHoldMs), () => DateTime.UtcNow))
+                return Report("Potion input is busy. No key was sent.");
+            AppendBotLog($"{prefix} Held key {GameInput.FormatVirtualKey(key)} for {SpeedPotionTestKeyHoldMs} ms on map {map} " +
+                         $"after {focusTimer.ElapsedMilliseconds} ms of focus preparation.");
+            updateStatus("Checking potion counts and buff slots…");
+
+            var observation = Stopwatch.StartNew();
+            await Task.Delay(BotConstants.SpeedPotion.BuffConfirmationDelayMs);
+
+            (short Red, short White)? after;
+            while (true)
+            {
+                if (!_isAttached || _attachedPid != gamePid ||
+                    !memory.TryGetPlayerAddress(out ulong currentPlayer) || currentPlayer != playerAddress ||
+                    memory.GetMapNumber() != map)
+                    return Report("Player or map changed during the test.");
+
+                after = memory.ReadSpeedPotionCounts();
+                if (after is { } counts && (counts.Red < stock.Red || counts.White < stock.White))
+                {
+                    _lastSpeedPotionTestPid = gamePid;
+                    _lastSpeedPotionTestConsumptionAt = DateTime.UtcNow;
+                    break;
+                }
+
+                if (observation.Elapsed >= SpeedPotionTestObservation)
+                    break;
+                await Task.Delay(100);
+            }
+
+            memory.RecordSpeedPotionAttempt(key, $"Tools map={map}", before, stock, after, DateTime.UtcNow);
+            memory.LogBuffSlotNeighborhoodChanges(key, neighborhoodBefore);
+            if (after is not { } result)
+                return Report("Potion counts unreadable after the key press.");
+            bool redKey = key == GameInput.RedPotionKey;
+            int beforeCount = redKey ? stock.Red : stock.White;
+            int afterCount = redKey ? result.Red : result.White;
+            string potion = redKey ? "Red Pot" : "White Pot";
+            if (redKey ? result.White < stock.White : result.Red < stock.Red)
+                return Report($"Key {GameInput.FormatVirtualKey(key)} consumed the other potion. Check the game binding.");
+            return Report(afterCount < beforeCount
+                ? $"{potion} consumed ({beforeCount} → {afterCount}). See the Log tab for buff slots."
+                : $"{potion} count did not drop ({beforeCount} → {afterCount}) within {SpeedPotionTestObservation.TotalSeconds:F0} s.");
+        }
+
         public async Task<bool> TestOperationAsync(string operationName)
         {
+            using var cts = CreateToolsCancellation();
             if (!_isAttached) { AppendLog("[Operation Test] Attach first."); return false; }
             if (BlockNormalActionForMovementDiagnostic("Operation Test", "[Operation Test] "))
                 return false;
@@ -5114,7 +5382,6 @@ namespace DriverScanTester.ViewModels
                 wKeyCameraController);
             var operationRunner = new OperationRunnerService(operationContext, AppendBotLog);
 
-            using var cts = new CancellationTokenSource();
             bool ok;
             try
             {
@@ -5122,6 +5389,11 @@ namespace DriverScanTester.ViewModels
                 ok = diagnostic == null
                     ? await operationRunner.RunOnceAsync(operationName, cts.Token)
                     : await diagnostic(operationContext, cts.Token);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                AppendBotLog($"[Operation Test] '{operationName}' cancelled.");
+                return false;
             }
             finally
             {
@@ -5144,6 +5416,7 @@ namespace DriverScanTester.ViewModels
         public async Task<LootSystem.LootDiagnosticResult> RunLootDiagnosticScanAsync(
             LootSystem.LootDiagnosticMode mode)
         {
+            using var cts = CreateToolsCancellation();
             string label = mode == LootSystem.LootDiagnosticMode.SodSopPink ? "SOD/SOP" : "normal";
             if (MovementDiagnostic.BlocksOtherRuntimes)
             {
@@ -5197,7 +5470,7 @@ namespace DriverScanTester.ViewModels
             var memoryService = new GameMemoryService(
                 _attachedPid, DriverRead, DriverWrite, baseAddr, GetPointerSize(), AppendBotLog);
             using var lootSystem = new LootSystem(memoryService, AppendBotLog);
-            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            cts.CancelAfter(TimeSpan.FromMinutes(2));
 
             // The loot scan moves the cursor once per probe. MouseOperations.Log writes a
             // main-log + file line for every move, which would flood the log and slow the
@@ -5218,6 +5491,18 @@ namespace DriverScanTester.ViewModels
         {
             _profileLoader ??= new BotProfileLoader(AppendBotLog);
             return _profileLoader.ListProfiles();
+        }
+
+        internal (PlayerClass Class, int MapId) ReadDefaultProfileContext()
+        {
+            var memory = TryCreateRecoveryMemoryService(out _);
+            if (memory == null || memory.ReadRepotVitals() is not { MaxHp: > 0 })
+                return (PlayerClass.Unknown, 0);
+
+            var snapshot = memory.GetPlayerStateSnapshot();
+            return snapshot.HasCoherentState
+                ? (memory.GetPlayerClass(), snapshot.Map)
+                : (PlayerClass.Unknown, 0);
         }
 
         public BotProfile? LoadProfile(string name)

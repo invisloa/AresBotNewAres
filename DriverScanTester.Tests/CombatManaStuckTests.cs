@@ -613,5 +613,39 @@ namespace DriverScanTester.Tests
 
             Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, 120f, 100f));
         }
+
+        [Fact]
+        public void RepeatedStallIgnoreSurvivesCombatAndRepositionResetsUntilOneMinute()
+        {
+            var stub = new MemoryStub { TargetId = 5000, Mana = 1400 };
+            var clock = new CombatClock();
+            var handler = new CombatHandler(NoLog, clock);
+            GameMemoryService memory = stub.Create(NoLog);
+
+            handler.IgnoreStalledTarget(5000);
+            handler.ClearTargetAvoidance();
+            handler.ResetState();
+            Assert.Equal(CombatAction.TabTarget, Evaluate(handler, memory, 100f, 100f));
+
+            stub.TargetId = 6000;
+            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, 100f, 100f));
+            clock.Now += TimeSpan.FromSeconds(10);
+            handler.IgnoreStalledTarget(6000);
+            clock.Now += TimeSpan.FromSeconds(49);
+            Assert.True(handler.IsIgnoringStalledTarget(5000));
+            Assert.True(handler.IsIgnoringStalledTarget(6000));
+
+            clock.Now += TimeSpan.FromSeconds(1);
+            stub.TargetId = 5000;
+            handler.ResetState();
+            Assert.Equal(CombatAction.Attack, Evaluate(handler, memory, 100f, 100f));
+            Assert.True(handler.IsIgnoringStalledTarget(6000));
+        }
+
+        private sealed class CombatClock : TimeProvider
+        {
+            public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
+            public override DateTimeOffset GetUtcNow() => Now;
+        }
     }
 }

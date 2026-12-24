@@ -132,6 +132,7 @@ namespace DriverScanTester.Tests
 
             Assert.True((bool)GetPrivateField(loot, "_playerMarkerConfirmationPending")!);
             Assert.Equal(1, (int)GetPrivateField(loot, "_playerMarkerChecksConfirmed")!);
+            Assert.True(loot.IsNearbyPlayerLootPaused);
         }
 
         [Fact]
@@ -153,6 +154,76 @@ namespace DriverScanTester.Tests
         }
 
         // ───────────────────── combat-time presence scanner ─────────────────────
+
+        [Fact]
+        public void FreshIgnoredCombatDetectionsExtendTheLootPauseWithoutStoppingAttacks()
+        {
+            long elapsedMs = 0;
+            using var loot = new LootSystem(CreateStubMemory(), _ => { }, null,
+                LootScanCameraSettings.Shared, () => elapsedMs);
+            var scanner = new ScreenCombatPlayerPresenceScanner(
+                _ => { },
+                now: () => DateTime.UnixEpoch.AddMilliseconds(elapsedMs),
+                captureFrame: CreateEmpireMarkerFrame,
+                scanIntervalMs: 1000,
+                shouldIgnoreOtherPlayer: _ => true,
+                otherPlayerObserved: loot.RefreshNearbyPlayerLootPause);
+            var safety = new CombatTargetSafety(() => 744, scanner, () => false, _ => { },
+                now: () => DateTime.UnixEpoch.AddMilliseconds(elapsedMs));
+
+            Assert.True(safety.Validate(forcePlayerScan: true).AttackAllowed);
+            Assert.Equal(0, loot.BeginMandatoryLootRequest(LootBarrierReason.PostKill));
+
+            elapsedMs = 20_000;
+            Assert.True(safety.Validate(forcePlayerScan: true).AttackAllowed);
+            elapsedMs = 20_500;
+            Assert.True(safety.Validate(forcePlayerScan: false).AttackAllowed);
+
+            elapsedMs = 49_999;
+            Assert.True(loot.IsNearbyPlayerLootPaused);
+            elapsedMs = 50_000;
+            Assert.False(loot.IsNearbyPlayerLootPaused);
+            Assert.True(loot.BeginMandatoryLootRequest(LootBarrierReason.PostKill) > 0);
+        }
+
+        [Fact]
+        public void LootRecheckDetectsAnIgnoredPlayerDuringPickupWithoutReplacingProbeGeometry()
+        {
+            long elapsedMs = 0;
+            using var loot = new PlayerRecheckLootSystem(() => elapsedMs);
+            loot.ShouldIgnoreOtherPlayerMarker = _ => true;
+            var probeGeometry = new LootClientGeometry((nint)1, new Rectangle(450, 100, 320, 240),
+                new Point(450, 100), new Size(320, 240));
+            var geometryField = typeof(LootSystem).GetField("_lastStableCaptureGeometry",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            geometryField.SetValue(loot, probeGeometry);
+
+            loot.PollNearbyPlayerPresence();
+            Assert.False(loot.IsNearbyPlayerLootPaused);
+
+            // A player arrives while loot owns input and combat is not scanning.
+            loot.MarkerVisible = true;
+            elapsedMs = BotConstants.CombatSafety.PlayerScanIntervalMs;
+            loot.PollNearbyPlayerPresence();
+
+            Assert.True(loot.IsNearbyPlayerLootPaused);
+            Assert.Equal(0, loot.BeginMandatoryLootRequest(LootBarrierReason.PostKill));
+            Assert.Equal(probeGeometry, Assert.IsType<LootClientGeometry>(geometryField.GetValue(loot)));
+        }
+
+        [Fact]
+        public void LootRecheckDoesNotCaptureWhenAutomaticLootOrPlayerDetectionIsDisabled()
+        {
+            using var loot = new PlayerRecheckLootSystem(() => 0) { MarkerVisible = true };
+            loot.AutomaticLootDisabled = true;
+            loot.PollNearbyPlayerPresence();
+            loot.AutomaticLootDisabled = false;
+            loot.IsPlayerDetectionEnabled = () => false;
+            loot.PollNearbyPlayerPresence();
+
+            Assert.Equal(0, loot.CaptureCount);
+            Assert.False(loot.IsNearbyPlayerLootPaused);
+        }
 
         [Fact]
         public void CombatPresenceScannerTreatsAnIgnoredEmpireMarkerAsNoPlayer()
@@ -503,6 +574,22 @@ namespace DriverScanTester.Tests
 
         private static PlayerMarkerCandidate EmpireMarker()
             => new("Empire/yellow", new Rectangle(180, 80, 18, 18), 280, 0.7f, 1.0f, new PointF(189, 89));
+
+        private sealed class PlayerRecheckLootSystem(Func<long> tickCountMs)
+            : LootSystem(CreateStubMemory(), _ => { }, null, LootScanCameraSettings.Shared, tickCountMs)
+        {
+            public bool MarkerVisible { get; set; }
+            public int CaptureCount { get; private set; }
+
+            internal override Bitmap CaptureNearbyPlayerFrame(out Point referenceClientOrigin)
+            {
+                CaptureCount++;
+                referenceClientOrigin = Point.Empty;
+                return MarkerVisible
+                    ? CreateEmpireMarkerFrame()
+                    : new Bitmap(320, 240, PixelFormat.Format32bppArgb);
+            }
+        }
 
         private static LootSystem CreateLoot(Action<string> log)
         {

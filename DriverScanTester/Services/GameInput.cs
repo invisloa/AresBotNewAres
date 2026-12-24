@@ -9,8 +9,16 @@ namespace DriverScanTester.Services
     /// </summary>
     internal static class GameInput
     {
-        [DllImport("user32.dll")]
-        internal static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
+        internal static readonly GameInputTarget Target = new();
+
+        [DllImport("user32.dll", EntryPoint = "keybd_event")]
+        private static extern void SendKey(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
+
+        internal static void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo)
+        {
+            if ((dwFlags & KEYEVENTF_KEYUP) != 0 || Target.CanSend())
+                SendKey(bVk, bScan, dwFlags, dwExtraInfo);
+        }
 
         [DllImport("user32.dll")]
         private static extern short GetKeyState(int virtualKey);
@@ -87,6 +95,31 @@ namespace DriverScanTester.Services
             keybd_event(vk, scan, (uint)KEYEVENTF_KEYUP, 0);
         }
 
+        internal static bool TryPressKey(byte vk, byte scan, Func<bool> canSend)
+        {
+            if (!TrySendKeyDown(vk, scan, canSend))
+                return false;
+
+            try
+            {
+                Thread.Sleep(BotConstants.Keyboard.PressKeyGapMs);
+            }
+            finally
+            {
+                SendKey(vk, scan, KEYEVENTF_KEYUP, 0);
+            }
+            return true;
+        }
+
+        private static bool TrySendKeyDown(byte vk, byte scan, Func<bool> canSend)
+        {
+            if (!canSend() || Target.IsShutdown)
+                return false;
+
+            SendKey(vk, scan, 0, 0);
+            return true;
+        }
+
         /// <summary>
         /// Types a plain-text string by pressing each character's virtual-key code.
         /// Supports letters, digits, space and a few common punctuation characters;
@@ -97,6 +130,7 @@ namespace DriverScanTester.Services
 
         internal static bool TryTypeText(string text, Func<bool>? canTypeCharacter, Action<string>? log = null)
         {
+            Func<bool> canSend = canTypeCharacter ?? Target.CanSend;
             bool capsLockOn = (GetKeyState(0x14) & 1) != 0;
             foreach (char c in text)
             {
@@ -110,16 +144,19 @@ namespace DriverScanTester.Services
                 bool isAsciiLetter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
                 bool wantsUppercase = c >= 'A' && c <= 'Z';
                 bool holdShift = isAsciiLetter && (wantsUppercase ^ capsLockOn);
-                if (canTypeCharacter != null && !canTypeCharacter())
+                if (holdShift && !TrySendKeyDown(0x10, 0x2A, canSend))
                     return false;
 
-                if (holdShift)
-                    keybd_event(0x10, 0x2A, 0, 0); // VK_SHIFT down
-
-                PressKey(vk, 0);
-
-                if (holdShift)
-                    keybd_event(0x10, 0x2A, (uint)KEYEVENTF_KEYUP, 0); // VK_SHIFT up
+                try
+                {
+                    if (!TryPressKey(vk, 0, canSend))
+                        return false;
+                }
+                finally
+                {
+                    if (holdShift)
+                        SendKey(0x10, 0x2A, KEYEVENTF_KEYUP, 0);
+                }
 
                 Thread.Sleep(BotConstants.Keyboard.PressKeyGapMs);
             }

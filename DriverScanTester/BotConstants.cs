@@ -213,14 +213,12 @@ namespace DriverScanTester
         public static class SpeedPotion
         {
             /// <summary>Attack speed at which the red potion (key 6) is due.</summary>
-            public const short AttackSpeedThreshold = 16384; //16341 +2 speed //16384 +3 speed (archer bos+giko)
 
             /// <summary>Interval in seconds between attack-speed and run-speed checks.</summary>
             public const double CheckIntervalSeconds = 5.0;
 
             /// <summary>Delay before checking red potion consumption.</summary>
-            public const int PostPotionDelayMs = 500;
-            public const int WhitePotionDelayMs = 1000;
+            public const int BuffConfirmationDelayMs = 1000;
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -1140,6 +1138,8 @@ namespace DriverScanTester
             public const int FirstBuffSlot = 0x12C;
             public const int BuffSlotSize = 0x50;
             public const int BuffSlotCount = 6;
+            public const int TimedBuffIdOffset = 0x04;
+            public const int TimedBuffRemainingSecondsOffset = 0x0C;
 
             // Loot
             public const ulong CurrentItemHighlightedType = 0x8C9Fd0;
@@ -1460,8 +1460,7 @@ namespace DriverScanTester
             /// recovery. When it cannot be loaded the previously active profile is used.</summary>
             public const string RecoveryMainProfileName = "MainCOT";
 
-            /// <summary>Profile that is started automatically after the Bot Window
-            /// "Start Client" sequence when no profile is selected in that window.</summary>
+            /// <summary>Fallback when a workflow starts without a selected profile or matching default rule.</summary>
             public const string StartupDefaultProfileName = "MainCOT";
 
             /// <summary>Number of attach attempts when the bot attaches to the freshly started
@@ -1517,6 +1516,9 @@ namespace DriverScanTester
 
             /// <summary>Delay from the second to the third consecutive other-player marker check.</summary>
             public const int OtherPlayerMarkerFinalConfirmMs = 10_000;
+
+            /// <summary>Time after the last nearby-player detection before automatic loot resumes.</summary>
+            public const int NearbyPlayerLootPauseMs = 30_000;
 
             /// <summary>Initial full-profile cooldown after another player marker is confirmed.</summary>
             public const int OtherPlayerInitialCooldownMs = 10 * 60 * 1000;

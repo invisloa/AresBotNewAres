@@ -1,4 +1,4 @@
-﻿using DriverScanTester.ViewModels;
+using DriverScanTester.ViewModels;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -24,16 +24,20 @@ namespace DriverScanTester
             InitializeComponent();
             _viewModel = new MainViewModel();
             this.DataContext = _viewModel;
+            ContentRendered += async (_, _) => await _viewModel.AttachRunningGameAsync();
         }
 
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
+            base.OnClosing(e);
+            if (e.Cancel) return;
+            Services.GameInput.Target.Shutdown();
             _viewModel.CancelAutomaticGameOperationForShutdown();
             // Bounded diagnostic cleanup even when the application itself terminates.
             // The service logs if it could not finish rather than claiming success.
             try { _viewModel.StopMovementDiagnosticForApplicationExit(); }
             catch { }
-            base.OnClosing(e);
+            _viewModel.StopAllActions("application shutdown");
         }
         private void LogBox_TextChanged(object sender, TextChangedEventArgs e)
         {

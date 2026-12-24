@@ -22,7 +22,6 @@ namespace DriverScanTester.Services
         public DotOpeningPhase Phase { get; private set; }
         public bool IsOpeningActive => Phase == DotOpeningPhase.Sweeping;
         public bool HasEncounter => Phase != DotOpeningPhase.WaitingForTarget;
-        public bool HasStartedNormalCombat { get; private set; }
         public int ActiveTargetId { get; private set; }
         public PlayerClass ActiveClass { get; private set; }
         public bool CastConfirmed { get; private set; }
@@ -40,9 +39,7 @@ namespace DriverScanTester.Services
             ActiveClass = playerClass;
             Phase = DotOpeningPhase.Sweeping;
             _skippedTargets.Clear();
-            log(HasStartedNormalCombat
-                ? "[DoT] Applying DoT to a new target. Route movement suspended."
-                : "[DoT] Multi-target sweep started. Route movement suspended.");
+            log("[DoT] Multi-target sweep started. Route movement suspended.");
             SelectTarget(targetId, durationMs);
         }
 
@@ -83,7 +80,9 @@ namespace DriverScanTester.Services
                 {
                     CastConfirmed = true;
                     _holdStartedAt = now;
-                    log($"[DoT] Target 0x{ActiveTargetId:X8} confirmed at action {action}, mana {previous} -> {mana}. Holding skill 4 for {_remaining.TotalMilliseconds:F0} ms.");
+                    _dottedTargets.Add(ActiveTargetId);
+                    log($"[DoT] Target 0x{ActiveTargetId:X8} confirmed at action {action}, mana {previous} -> {mana}. Holding the opening skill for {_remaining.TotalMilliseconds:F0} ms.");
+                    log($"[DoT] Target 0x{ActiveTargetId:X8} registered. Total dotted targets: {_dottedTargets.Count}.");
                 }
                 else
                 {
@@ -96,12 +95,6 @@ namespace DriverScanTester.Services
 
         public bool IsSequenceComplete(DateTime now) => CastConfirmed &&
             (_remaining <= TimeSpan.Zero || (_holdStartedAt is DateTime startedAt && now - startedAt >= _remaining));
-
-        public void RegisterTarget()
-        {
-            _dottedTargets.Add(ActiveTargetId);
-            log($"[DoT] Target 0x{ActiveTargetId:X8} registered. Total dotted targets: {_dottedTargets.Count}.");
-        }
 
         public bool TrySkipTarget(int targetId, string reason)
         {
@@ -134,15 +127,8 @@ namespace DriverScanTester.Services
             Phase = DotOpeningPhase.NormalCombat;
             SelectTarget(0, 0);
             _skippedTargets.Clear();
-            if (!HasStartedNormalCombat)
-                log($"[DoT] Previously dotted target 0x{targetId:X8} selected. Sweep completed with {_dottedTargets.Count} dotted targets.");
+            log($"[DoT] Previously dotted target 0x{targetId:X8} selected. Sweep completed with {_dottedTargets.Count} dotted targets.");
             log($"[DoT] Normal combat resumed on target 0x{targetId:X8}.");
-        }
-
-        public void NotifyNormalAttackStarted()
-        {
-            if (HasEncounter)
-                HasStartedNormalCombat = true;
         }
 
         public void InterruptSweep(string reason)
@@ -159,7 +145,6 @@ namespace DriverScanTester.Services
                 return;
 
             Phase = DotOpeningPhase.WaitingForTarget;
-            HasStartedNormalCombat = false;
             ActiveClass = PlayerClass.Unknown;
             _dottedTargets.Clear();
             _skippedTargets.Clear();

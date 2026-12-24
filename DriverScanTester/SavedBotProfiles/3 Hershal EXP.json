@@ -143,6 +143,11 @@
       "Enabled": true,
       "AttackIntervalMs": 777,
       "IsValid": true
+    },
+    "Spear": {
+      "Enabled": true,
+      "SkillKey": 3,
+      "AttackIntervalMs": 1000
     }
   },
   "AutoBuffByClass": {

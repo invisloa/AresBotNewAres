@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -595,14 +595,17 @@ namespace DriverScanTester.Services
             {
                 _lootSystemRef = value;
                 if (value != null)
+                {
                     value.ShouldWithholdPostKillNormalLoot = () =>
                         IsPostKillCloseMobCheckPending || _postKillNormalLootWithheld;
+                    value.ShouldIgnoreCombatTarget = _combatHandler.IsIgnoringStalledTarget;
+                }
             }
         }
 
         /// <summary>True while the post-kill TAB search holds the combined scan.</summary>
         internal bool IsPostKillCloseMobCheckPending =>
-            _postKillCloseMobCheckActive && !IsAutomaticLootDisabled;
+            _postKillCloseMobCheckActive && !IsAutomaticLootSuppressed;
 
         /// <summary>
         /// Profile-level override for the current run. When true this MovementSystem
@@ -633,6 +636,13 @@ namespace DriverScanTester.Services
         /// </summary>
         public bool IsAutomaticLootDisabled =>
             _movementDesyncActive || DisableAllLootOverride || CurrentWaypointDisableAllLoot;
+
+        private bool IsAutomaticLootSuppressed =>
+            IsAutomaticLootDisabled || LootSystemRef?.IsNearbyPlayerLootPaused == true;
+
+        private string AutomaticLootSuppressionReason => IsAutomaticLootDisabled
+            ? "automatic loot disabled by profile/path policy"
+            : "automatic loot paused due to a nearby player";
 
         /// <summary>
         /// Path-level flag of the effective waypoint. Standby uses the final waypoint that
@@ -705,7 +715,7 @@ namespace DriverScanTester.Services
         /// (or when no obligation is armed, or loot is disabled by policy).
         /// </summary>
         public bool IsLootNavigationBlocked =>
-            !IsAutomaticLootDisabled && _lootBarrier.IsBlockingNavigation;
+            !IsAutomaticLootSuppressed && _lootBarrier.IsBlockingNavigation;
 
         /// <summary>Barrier state exposed for regression tests and host diagnostics.</summary>
         internal LootNavigationBarrier LootBarrier => _lootBarrier;
@@ -721,7 +731,7 @@ namespace DriverScanTester.Services
         /// with no active collection still forbids grouping movement.
         /// </summary>
         internal bool IsMandatoryLootBarrierActive =>
-            !IsAutomaticLootDisabled &&
+            !IsAutomaticLootSuppressed &&
             RequiresMandatoryLootBarrier(CurrentMode) && _lootBarrier.IsBlockingNavigation;
 
         /// <summary>
@@ -730,7 +740,7 @@ namespace DriverScanTester.Services
         /// Disabled loot never blocks grouping.
         /// </summary>
         internal bool IsMobGroupingLootHoldActive =>
-            !IsAutomaticLootDisabled &&
+            !IsAutomaticLootSuppressed &&
             (IsMandatoryLootBarrierActive ||
              (LootSystemRef != null &&
               (LootSystemRef.IsCollecting || LootSystemRef.IsPinkScanPendingOrActive ||
@@ -1612,7 +1622,7 @@ namespace DriverScanTester.Services
         // map/teleport invalidates the navigation context, or ordinary route movement
         // proves real progress toward the waypoint (the previous blockage is resolved).
         // Recovery displacement alone never resets it.
-        private const int STUCK_MAX_ATTEMPTS_OUTSIDE = 2;
+        private const int STUCK_MAX_ATTEMPTS_OUTSIDE = 3;
         // In the city the unstuck must not hammer the same spot: after 2 failed attempts
         // the route is stopped and the coordinator waits 10 minutes, resets and restarts
         // from the Repot step (go repot → start again).
@@ -1740,13 +1750,12 @@ namespace DriverScanTester.Services
 
         private bool _isMovingForward = false;
         private bool _isSkillThreeHeld = false;
-        private bool _isSkillFourHeld = false;
         private DateTime _attackRetryStartedAt = DateTime.MinValue;
         private bool _attackRetryHasManaBaseline;
         private int _attackRetryTargetId;
         private bool _attackSuppressedForCurrentWaypoint = false;
 
-        // ── DoT opening attack (skill 4 → skill 3, Sorcerer/Archer/Spearman) ──
+        // ── DoT opening attack (Sorcerer/Archer/Spearman) ──
         // Configuration is route-scoped (assigned by PathRunnerService) and the live class
         // is resolved from GameMemoryService during the hold. The controller only
         // holds sequence state; all input and safety checks stay in this movement loop.
@@ -1890,7 +1899,8 @@ namespace DriverScanTester.Services
                 () => memoryService.GetSelectedTargetId(),
                 new ScreenCombatPlayerPresenceScanner(
                     log,
-                    shouldIgnoreOtherPlayer: ShouldIgnoreOtherPlayerMarker),
+                    shouldIgnoreOtherPlayer: ShouldIgnoreOtherPlayerMarker,
+                    otherPlayerObserved: () => LootSystemRef?.RefreshNearbyPlayerLootPause()),
                 () => memoryService.GetIsInCity(),
                 log,
                 shouldIgnoreOtherPlayer: ShouldIgnoreOtherPlayerMarker);
@@ -1921,6 +1931,7 @@ namespace DriverScanTester.Services
             if (customPath != null)
             {
                 _initialPath = customPath.ToList();
+                _routeHasCombatWaypoints = _initialPath.Any(IsCombatTrailWaypoint);
                 _routeHasPreciseWaypoints = _initialPath.Any(point => point.UsesPrecisePosition);
                 foreach (var p in _initialPath)
                 {
@@ -1963,7 +1974,7 @@ namespace DriverScanTester.Services
             }
         }
 
-        internal readonly record struct SpeedPotionPlan(bool PressRed, bool PressWhite, bool WhiteFirst = false);
+        internal readonly record struct SpeedPotionPlan(bool PressRed, bool PressWhite);
 
         // ========================================================================
         //  MANA REGEN — AUTOMATIC SORCERER MANA RESTORATION (key 6, EXP hunting only)
@@ -2080,7 +2091,7 @@ namespace DriverScanTester.Services
             if (IsMobGroupingSequenceActive)
                 return true;
 
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
                 return false;
 
             LootSystem? loot = LootSystemRef;
@@ -2346,13 +2357,10 @@ namespace DriverScanTester.Services
 
             try
             {
-                if (plan.WhiteFirst && !await UseSpeedPotionAsync(GameInput.WhitePotionKey, GameInput.WhitePotionScan, token))
-                    return;
+                if (plan.PressRed)
+                    await UseSpeedPotionAsync(GameInput.RedPotionKey, GameInput.RedPotionScan, token);
 
-                if (plan.PressRed && !await UseSpeedPotionAsync(GameInput.RedPotionKey, GameInput.RedPotionScan, token))
-                    return;
-
-                if (plan.PressWhite && !plan.WhiteFirst)
+                if (plan.PressWhite)
                     await UseSpeedPotionAsync(GameInput.WhitePotionKey, GameInput.WhitePotionScan, token);
             }
             finally
@@ -2361,50 +2369,36 @@ namespace DriverScanTester.Services
             }
         }
 
-        private async Task<bool> UseSpeedPotionAsync(byte key, byte scan, CancellationToken token)
+        private async Task UseSpeedPotionAsync(byte key, byte scan, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (_memoryService.ReadSpeedPotionCounts() is not { } before ||
-                !_memoryService.CanUseSpeedPotion(key, before.Red, before.White))
-                return false;
+                !GameMemoryService.CanUseSpeedPotion(key, before.Red, before.White))
+                return;
 
-            // Sample again after any red potion delay and immediately before key 7.
-            int? runSpeedBeforeUse = key == GameInput.WhitePotionKey ? _memoryService.GetRunSpeed() : null;
-            if (!PressSpeedPotion(key, scan, runSpeedBeforeUse))
-                return false;
+            var snapshot = _memoryService.ReadSpeedPotionSnapshot();
+            if (snapshot is null || !_memoryService.NeedsSpeedPotion(key, snapshot, AutoBuffNow) ||
+                !PressSpeedPotion(key, scan))
+                return;
 
             ReleaseTurnKey("speed potion wait", preserveWaypointHeading: true);
             string potion = key == GameInput.RedPotionKey ? "red" : "white";
             _log($"[Key] {GameInput.FormatVirtualKey(key)} ({potion} potion, red={before.Red}, white={before.White}).");
-            await DelaySpeedPotionAsync(runSpeedBeforeUse.HasValue
-                ? BotConstants.SpeedPotion.WhitePotionDelayMs
-                : BotConstants.SpeedPotion.PostPotionDelayMs, token);
-            int speedAfter = runSpeedBeforeUse.HasValue ? _memoryService.GetRunSpeed() : 0;
-
-            var after = _memoryService.ReadSpeedPotionCounts();
-            if (after is { } counts &&
-                !_memoryService.ObserveSpeedPotionConsumption(key, counts.Red < before.Red, counts.White < before.White))
-                return false;
-
-            if (runSpeedBeforeUse is int speedBefore)
-                _memoryService.RecordWhitePotionSpeed(speedBefore, speedAfter);
-
-            return after.HasValue;
+            var after = await _memoryService.WaitForSpeedPotionConsumptionAsync(key, before, DelaySpeedPotionAsync, token);
+            _memoryService.RecordSpeedPotionAttempt(key, $"Route map={_currentMapId}", snapshot, before, after, AutoBuffNow);
         }
 
         /// <summary>
-        /// White is independent of attack speed. Keep the existing red-potion reserve
-        /// rules and recheck both counts and key bindings before each press.
+        /// Apply the class rules and each potion's own reserve to the buff renewal plan.
         /// </summary>
         internal static SpeedPotionPlan PlanSpeedPotions(PlayerClass playerClass, int redPots, int whitePots,
-            bool attackSpeedDue, bool runSpeedDue)
+            bool redBuffDue, bool whiteBuffDue)
         {
             const int reserve = BotConstants.Repot.PotionSlotReserve;
             bool whiteAvailable = whitePots > reserve;
-            bool red = attackSpeedDue && playerClass != PlayerClass.Mage && redPots > reserve && whiteAvailable;
-            bool white = runSpeedDue && whiteAvailable;
-            // Drinking the second-to-last red first would lock out an unconfirmed key 7.
-            return new SpeedPotionPlan(red, white, WhiteFirst: red && white && redPots == reserve + 1);
+            bool red = redBuffDue && playerClass != PlayerClass.Mage && redPots > reserve;
+            bool white = whiteBuffDue && whiteAvailable;
+            return new SpeedPotionPlan(red, white);
         }
 
         /// <summary>
@@ -2454,16 +2448,17 @@ namespace DriverScanTester.Services
         /// </summary>
         private void ApplyAutomaticLootDisabledPolicy()
         {
-            if (!IsAutomaticLootDisabled)
+            if (!IsAutomaticLootSuppressed)
                 return;
 
             bool resumePostKillSearchWithoutLoot = _postKillRetargetRequestId > 0;
-            CancelCombatGateWaypointReturn("automatic loot disabled by profile/path policy");
+            string reason = AutomaticLootSuppressionReason;
+            CancelCombatGateWaypointReturn(reason);
 
             if (_combatRecoveryMovementAuthorized)
-                EndCombatRecoveryMovement("automatic loot disabled by profile/path policy");
+                EndCombatRecoveryMovement(reason);
 
-            ReleaseLootBarrierForDisabledPolicy("automatic loot disabled by profile/path policy");
+            ReleaseLootBarrierForDisabledPolicy(reason);
 
             _lootWaitActive = false;
             _lootWaitDeadline = DateTime.MinValue;
@@ -2545,9 +2540,9 @@ namespace DriverScanTester.Services
 
         private void ArmMandatoryLootBarrierCore(LootBarrierReason reason, bool freshPostKill)
         {
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
-                ReleaseLootBarrierForDisabledPolicy("automatic loot disabled by profile/path policy");
+                ReleaseLootBarrierForDisabledPolicy(AutomaticLootSuppressionReason);
                 return;
             }
 
@@ -2627,10 +2622,10 @@ namespace DriverScanTester.Services
         /// </summary>
         private void RefreshLootBarrier()
         {
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
                 bool resumePostKillSearchWithoutLoot = _postKillRetargetRequestId > 0;
-                ReleaseLootBarrierForDisabledPolicy("automatic loot disabled by profile/path policy");
+                ReleaseLootBarrierForDisabledPolicy(AutomaticLootSuppressionReason);
                 if (resumePostKillSearchWithoutLoot)
                 {
                     _postKillRetargetRequestId = 0;
@@ -2775,9 +2770,9 @@ namespace DriverScanTester.Services
         /// </summary>
         private async Task<bool> HoldNavigationForMandatoryLootAsync(CancellationToken token)
         {
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
-                ReleaseLootBarrierForDisabledPolicy("automatic loot disabled by profile/path policy");
+                ReleaseLootBarrierForDisabledPolicy(AutomaticLootSuppressionReason);
                 return false;
             }
 
@@ -2826,7 +2821,7 @@ namespace DriverScanTester.Services
         /// </summary>
         private bool TryBeginCombatRecoveryMovement(string reason)
         {
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
                 return false;
 
             if (!RequiresMandatoryLootBarrier(CurrentMode))
@@ -2890,7 +2885,7 @@ namespace DriverScanTester.Services
             if (!_combatRecoveryMovementAuthorized)
                 return false;
 
-            if (IsAutomaticLootDisabled ||
+            if (IsAutomaticLootSuppressed ||
                 !RequiresMandatoryLootBarrier(CurrentMode) ||
                 _gameUnresponsiveDetected || _isCityStuckFatal)
                 return false;
@@ -3433,10 +3428,7 @@ namespace DriverScanTester.Services
 
             if (_postKillTargetReleaseAttempts >= PostKillTargetReleaseMaximumClicks)
             {
-                _log($"[PostKillTarget] LeftClick release failed target={targetId} after {PostKillTargetReleaseMaximumClicks} attempts; loot obligation preserved.");
-                _postKillTargetReleaseId = 0;
-                _postKillTargetReleaseAttempts = 0;
-                _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
+                FailPostKillTargetRelease(targetId, token);
                 return;
             }
 
@@ -3465,14 +3457,36 @@ namespace DriverScanTester.Services
 
             if (_postKillTargetReleaseAttempts >= PostKillTargetReleaseMaximumClicks)
             {
-                _log($"[PostKillTarget] LeftClick release failed target={targetId} after {PostKillTargetReleaseMaximumClicks} attempts; loot obligation preserved.");
-                _postKillTargetReleaseId = 0;
-                _postKillTargetReleaseAttempts = 0;
-                _postKillTargetReleaseRetryAtUtc = DateTime.MinValue;
+                FailPostKillTargetRelease(targetId, token);
                 return;
             }
 
             _postKillTargetReleaseRetryAtUtc = DateTime.UtcNow.AddMilliseconds(PostKillTargetReleaseRetryDelayMs);
+        }
+
+        private void FailPostKillTargetRelease(int targetId, CancellationToken token)
+        {
+            long stalledRequestId = _stalledTargetLootRequestId;
+            QueuePostKillTargetRelease(0);
+            _log($"[PostKillTarget] LeftClick release failed target={targetId} after {PostKillTargetReleaseMaximumClicks} attempts; loot obligation preserved.");
+            if (stalledRequestId <= 0 || token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
+                return;
+
+            RefreshLootBarrier();
+            if (_lootBarrier.RequestId != stalledRequestId || _lootBarrier.Reason != LootBarrierReason.PostKill ||
+                _lootBarrier.Phase != LootBarrierPhase.Deferred || _memoryService.GetSelectedTargetId() != targetId ||
+                !_waypoints.TryPeek(out var waypoint) || !IsGameClientForegroundForRecovery() ||
+                !TryBeginCombatRecoveryMovement("stalled target could not be released"))
+                return;
+
+            try
+            {
+                TryQueueExpReturn(waypoint, $"stalled target {targetId} could not be released", token);
+            }
+            finally
+            {
+                EndCombatRecoveryMovement("stalled target release fallback checked");
+            }
         }
 
         private void CompletePostKillTargetRelease(int selectedTargetId, CancellationToken token)
@@ -3487,7 +3501,7 @@ namespace DriverScanTester.Services
             // A verified release after a combat stall already identifies the owner
             // and its request. Resume that exact request even if the generic orphan
             // detection still sees queued work or stale combat bookkeeping.
-            if (stalledRequestId > 0 && !IsAutomaticLootDisabled &&
+            if (stalledRequestId > 0 && !IsAutomaticLootSuppressed &&
                 RequiresMandatoryLootBarrier(CurrentMode) &&
                 LootSystemRef?.RequestPostKillLootResume(stalledRequestId, "stalled combat target released") == true)
             {
@@ -3694,7 +3708,7 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
                 failure = "automatic loot was disabled";
                 return false;
@@ -3718,9 +3732,9 @@ namespace DriverScanTester.Services
         {
             denialReason = string.Empty;
 
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
-                denialReason = "automatic loot disabled by profile/path policy";
+                denialReason = AutomaticLootSuppressionReason;
                 return false;
             }
 
@@ -4180,7 +4194,7 @@ namespace DriverScanTester.Services
         private void ResumeWithheldPostKillLootAfterCombatGateReturn(long requestId)
         {
             if (requestId <= 0 ||
-                IsAutomaticLootDisabled ||
+                IsAutomaticLootSuppressed ||
                 !RequiresMandatoryLootBarrier(CurrentMode) ||
                 !_postKillNormalLootWithheld ||
                 _postKillCloseMobCheckActive ||
@@ -4352,7 +4366,7 @@ namespace DriverScanTester.Services
                                        _recoveryOwnershipHeld;
 
             bool exactDeadlock =
-                !IsAutomaticLootDisabled &&
+                !IsAutomaticLootSuppressed &&
                 !_finalStandbyActive &&
                 _attackSuppressedForCurrentWaypoint &&
                 _waypoints.Count > 0 &&
@@ -4430,7 +4444,7 @@ namespace DriverScanTester.Services
         /// </summary>
         private bool ShouldSuppressPeriodicTargetCycle(CombatAction action)
         {
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
                 return false;
 
             if (action != CombatAction.TabTarget ||
@@ -4710,7 +4724,7 @@ namespace DriverScanTester.Services
                         _log($"[Tick {_tickCount}] OnlyMove active — ignoring loot (mandatory move, no loot/attack).");
                 }
             }
-            else if (!IsAutomaticLootDisabled)
+            else if (!IsAutomaticLootSuppressed)
             {
             // ── Loot collection interrupts combat/movement ──
             // The loot system scans for ground items WHILE the character keeps attacking
@@ -4719,7 +4733,7 @@ namespace DriverScanTester.Services
             // character auto-walks to it (IsCollecting) — are the attack and waypoint
             // movement suspended, so the pickup is not fought over. Combat and movement
             // resume as soon as the collection finishes.
-            if (LootSystemRef != null && LootSystemRef.IsCollecting)
+            if (!IsAutomaticLootSuppressed && LootSystemRef != null && LootSystemRef.IsCollecting)
             {
                 PauseDotSweepInput();
                 CancelCombatGateWaypointReturn("loot collection owns input");
@@ -4756,7 +4770,7 @@ namespace DriverScanTester.Services
 
             // ── Post-kill SOD/SOP pink-scan hold ──
             // MoveAndAttack holds combat and movement during its post-kill loot request.
-            if (LootSystemRef != null && LootSystemRef.IsPinkScanPendingOrActive)
+            if (!IsAutomaticLootSuppressed && LootSystemRef != null && LootSystemRef.IsPinkScanPendingOrActive)
             {
                 if (_pinkScanHoldSince == DateTime.MinValue)
                     _pinkScanHoldSince = DateTime.UtcNow;
@@ -4796,7 +4810,7 @@ namespace DriverScanTester.Services
             // attack) and must NOT move to the next waypoint — loot is the priority:
             // targeting and movement wait until the loot scan is finished and no loot
             // is found.
-            if (LootPriorityMode && LootSystemRef != null && LootSystemRef.IsLootingActive)
+            if (!IsAutomaticLootSuppressed && LootPriorityMode && LootSystemRef != null && LootSystemRef.IsLootingActive)
             {
                 PauseDotSweepInput();
                 CancelCombatGateWaypointReturn("loot-priority hold");
@@ -4865,6 +4879,7 @@ namespace DriverScanTester.Services
                 _log($"[Tick {_tickCount}] Map: {oldMapId} → {currentMapId}");
                 _localNavigationMap.ChangeMap(currentMapId);
                 _currentMapId = currentMapId;
+                _combatHandler.ClearStalledTargetIgnores();
                 // Teleport / map change invalidates everything from the old map:
                 // bearings, stuck positions and progress baselines. Discard them so the
                 // old Exp unstuck never continues on the new (city) map.
@@ -4873,14 +4888,16 @@ namespace DriverScanTester.Services
 
             // Check both effects independently in every mode, including city/repot routes.
             bool dotSweepActive = _dotOpeningController.IsOpeningActive;
-            if (AllowSpeedPotionBuff && !dotSweepActive)
+            var potionCheckTime = AutoBuffNow;
+            if (AllowSpeedPotionBuff && !dotSweepActive && _combatHandler.ShouldCheckSpeedPotions(potionCheckTime))
             {
                 PlayerClass playerClass = ResolvePlayerClassForPotions();
-                bool whiteDue = _combatHandler.CheckRunSpeed(_memoryService, AutoBuffNow);
+                var snapshot = _memoryService.ReadSpeedPotionSnapshot();
+                bool whiteDue = _memoryService.NeedsSpeedPotion(GameInput.WhitePotionKey, snapshot, potionCheckTime);
                 bool redDue = playerClass != PlayerClass.Mage &&
                     (playerClass != PlayerClass.Unknown ||
                      AutoBuffController?.HasEnabledKey(PlayerClass.Mage, GameInput.RedPotionKey) != true) &&
-                    _combatHandler.CheckAttackSpeed(_memoryService);
+                    _memoryService.NeedsSpeedPotion(GameInput.RedPotionKey, snapshot, potionCheckTime);
 
                 if ((whiteDue || redDue) && _memoryService.ReadSpeedPotionCounts() is { } stock)
                 {
@@ -4981,6 +4998,9 @@ namespace DriverScanTester.Services
                 _initialResyncDone = true;
             }
 
+            if (_initialResyncDone)
+                BeginTravelStartTrail(legacyX, legacyY);
+
             if (!ExpContextReturnActive &&
                 (_finalStandbyActive || _waypoints.Count > 0))
             {
@@ -5015,7 +5035,7 @@ namespace DriverScanTester.Services
                 : default;
             if (targetId <= 0)
                 AutoBuffController?.IsCastSelection(_currentMapId, targetId);
-            bool confirmedMonsterTarget = targetValidation.IsConfirmedMonster;
+            bool confirmedMonsterTarget = targetValidation.IsConfirmedMonster && !_combatHandler.IsIgnoringStalledTarget(targetId);
             if (_manaRegenActive)
             {
                 if (confirmedMonsterTarget || !ExpHuntLoopMode)
@@ -5111,8 +5131,13 @@ namespace DriverScanTester.Services
                 bool isAttackMode = currentMode is BotMode.MoveAndAttack or BotMode.MoveAndAttackAndLoot;
                 bool targetAlreadySuppressed = IsCombatGateTargetSuppressionActive &&
                                                targetId == _combatGateSuppressedTargetId;
+                // The DoT sweep can move the player while the route still points to the old waypoint.
+                // Let the held attack on that confirmed monster run under the combat watchdog.
+                bool finishingDotTarget = HasUnresolvedDotCombat && targetValidation.AttackAllowed &&
+                    targetValidation.TargetId == targetId && _isSkillThreeHeld && _attackRetryTargetId == targetId &&
+                    _dotOpeningController.IsDotted(targetId) && !_combatHandler.IsAvoidingTarget(targetId);
                 if (!ExpContextReturnActive && isAttackMode && manhattanDistanceToTarget > currentWaypoint.AttackDisengageDistance &&
-                    !IsMobGroupingSequenceActive)
+                    !IsMobGroupingSequenceActive && !finishingDotTarget)
                 {
                     if (!_attackSuppressedForCurrentWaypoint)
                     {
@@ -5186,7 +5211,7 @@ namespace DriverScanTester.Services
                 if (!canUseCombatRetargetSearch)
                     ClearCombatRetargetSearch();
 
-                bool lootScanning = !IsAutomaticLootDisabled &&
+                bool lootScanning = !IsAutomaticLootSuppressed &&
                                     canUseCombatRetargetSearch &&
                                     LootSystemRef != null &&
                                     LootSystemRef.IsLootCycleActive;
@@ -5337,17 +5362,18 @@ namespace DriverScanTester.Services
             // During a return that never established an attack, this cannot prove a kill.
             if (combatAction == CombatAction.TabAfterKill && SkipStalledExpContextTarget(targetId))
                 return;
+            if (_isSkillThreeHeld && _combatHandler.StalledTargetWithoutMana is > 0 and var stalledTarget &&
+                IsGameClientForegroundForRecovery() &&
+                _memoryService.TryGetSelectedTargetId(out int selectedTarget) && selectedTarget == stalledTarget &&
+                TryHandleCombatManaStall(stalledTarget, token))
+                return;
+
             if (confirmedMonsterTarget && TryContinueCotRouteAfterStalledAttack(combatAction, targetId, currX, currY))
             {
                 currentMode = BotMode.OnlyMove;
                 hasCombatContext = false;
                 combatAction = CombatAction.None;
             }
-            else if (_isSkillThreeHeld && _combatHandler.StalledTargetWithoutMana is > 0 and var stalledTarget &&
-                IsGameClientForegroundForRecovery() &&
-                _memoryService.TryGetSelectedTargetId(out int selectedTarget) && selectedTarget == stalledTarget &&
-                TryHandleCombatManaStall(stalledTarget, token))
-                return;
 
             if (combatAction == CombatAction.Unstuck || combatAction == CombatAction.RepositionAndRetry)
                 CancelMobGrouping($"{combatAction} has priority");
@@ -5434,7 +5460,7 @@ namespace DriverScanTester.Services
                     _resumeCombatSkillAfterGrouping = false;
                     // A kill starts a fresh SOD/SOP, target and normal-loot generation.
                     _postKillNormalLootWithheld = CurrentMode == BotMode.MoveAndAttackAndLoot &&
-                        !IsAutomaticLootDisabled;
+                        !IsAutomaticLootSuppressed;
                     _manaRegenActive = false;
                     ClearManaRegenCastOpportunity("new kill", log: false);
                     ArmMandatoryLootBarrierCore(LootBarrierReason.PostKill, freshPostKill: true);
@@ -5445,7 +5471,7 @@ namespace DriverScanTester.Services
                         ReleaseCombatKeys();
                         StopMoving();
 
-                        if (!IsAutomaticLootDisabled)
+                        if (!IsAutomaticLootSuppressed)
                         {
                             long requestId = _lootBarrier.RequestId;
                             LootSystem? loot = LootSystemRef;
@@ -5490,7 +5516,7 @@ namespace DriverScanTester.Services
                         return;
                     }
 
-                    if (!IsAutomaticLootDisabled &&
+                    if (!IsAutomaticLootSuppressed &&
                         currentMode == BotMode.MoveAndAttack && LootSystemRef?.PinkLootOnlyMode == true)
                     {
                         // First cycle TAB at the closest retarget camera. Keep fighting if
@@ -5539,7 +5565,7 @@ namespace DriverScanTester.Services
                     if (!TryPressTargetCycleKey())
                     {
                         _postPinkScanTargetCheckPending =
-                            !IsAutomaticLootDisabled && currentMode == BotMode.MoveAndAttack;
+                            !IsAutomaticLootSuppressed && currentMode == BotMode.MoveAndAttack;
                         _combatHandler.SuspendForExternalMovement();
                         return;
                     }
@@ -5656,9 +5682,11 @@ namespace DriverScanTester.Services
             // Skipped entirely while the unstuck routine is active — the recovery runs
             // uninterrupted in the movement section below.
             if (currentMode == BotMode.MoveAndAttack && !_isUnstuckRoutineActive &&
-                !IsAutomaticLootDisabled)
+                !IsAutomaticLootSuppressed)
             {
-                bool mobSelectedNow = !travelTabSent && _memoryService.IsMobSelected();
+                int selectedAfterCombat = _memoryService.GetSelectedTargetId();
+                bool mobSelectedNow = !travelTabSent && GameMemoryService.IsMobTargetId(selectedAfterCombat) &&
+                    !_combatHandler.IsIgnoringStalledTarget(selectedAfterCombat);
 
                 if (mobSelectedNow)
                 {
@@ -5778,9 +5806,11 @@ namespace DriverScanTester.Services
             // run after the mandatory barrier released navigation.
             if (_combatManaBacktrackWaypointsRemaining == 0 && CanRunRouteResyncAfterCombat(
                     _routeResyncPendingAfterCombat,
-                    !IsAutomaticLootDisabled && _lootBarrier.IsBlockingNavigation))
+                    !IsAutomaticLootSuppressed && _lootBarrier.IsBlockingNavigation))
             {
                 _log($"[RouteResync] executing: pos=({currX:F1},{currY:F1}) waypoints={_waypoints.Count}");
+                if (await TryReturnBeforeRouteResyncAsync(token))
+                    return;
                 var resyncResult = RouteResyncFromCurrentPosition(legacyX, legacyY);
 
                 if (ExpHuntLoopMode && resyncResult is RouteResyncResult.Applied or RouteResyncResult.SameTarget)
@@ -5795,6 +5825,7 @@ namespace DriverScanTester.Services
                 if (resyncResult != RouteResyncResult.TemporarySkip)
                 {
                     _routeResyncPendingAfterCombat = false;
+                    _fightTrail = null;
                     _expContextRouteResyncPending = false;
                     _log($"[RouteResync] result={resyncResult} pendingCleared=True");
                 }
@@ -6123,7 +6154,7 @@ namespace DriverScanTester.Services
                 // Returning true only stops this tick. If the mandatory loot barrier
                 // prevented advancement, later ticks re-enter the same check.
                 return advanced || _goalReached ||
-                       (!IsAutomaticLootDisabled && _lootBarrier.IsBlockingNavigation);
+                       (!IsAutomaticLootSuppressed && _lootBarrier.IsBlockingNavigation);
             }
 
             if (_tickCount % _stateLogInterval == 0 && distToTarget <= FINAL_GOAL_SOFT_RADIUS)
@@ -6178,8 +6209,9 @@ namespace DriverScanTester.Services
                     if (!cotApproachPoint && _initialPath.Contains(target))
                     {
                         _lastReachedWaypoint = target;
+                        _lastReachedRouteIndex = GetCurrentWaypointIndex(LoopPath && !IsClosedLoop() && !_loopForward);
                         _nextIndexAfterReturn = -1;
-                        reachedExpBase = ExpHuntLoopMode && !isGhost && _combatManaBacktrackWaypointsRemaining == 0;
+                        reachedExpBase = TrailRecoveryEnabled && !isGhost && _combatManaBacktrackWaypointsRemaining == 0;
                         if (reachedExpBase)
                             ClearExpTrail();
                         _waypointReturnsAttempted.Remove((target.X, target.Y));
@@ -7178,7 +7210,7 @@ namespace DriverScanTester.Services
             // race navigation. The MoveAndAttackAndLoot post-kill close-mob search is the
             // exception: it owns the tick while the normal-loot obligation is Deferred on
             // purpose, so its camera ladder (and the final restore) must be allowed.
-            if (!IsAutomaticLootDisabled && _lootNavigationBarrierHoldsInput &&
+            if (!IsAutomaticLootSuppressed && _lootNavigationBarrierHoldsInput &&
                 !IsPostKillCloseMobCheckPending)
                 return false;
 
@@ -7204,7 +7236,7 @@ namespace DriverScanTester.Services
             writeFailed = false;
             // Same exception as <see cref="TryApplyMovementCameraDistance"/>: the post-kill
             // close-mob search owns the camera while the normal-loot obligation is Deferred.
-            if (!IsAutomaticLootDisabled && _lootNavigationBarrierHoldsInput &&
+            if (!IsAutomaticLootSuppressed && _lootNavigationBarrierHoldsInput &&
                 !IsPostKillCloseMobCheckPending)
                 return false;
 
@@ -7315,7 +7347,7 @@ namespace DriverScanTester.Services
         {
             try
             {
-                if (IsAutomaticLootDisabled)
+                if (IsAutomaticLootSuppressed)
                     return false;
 
                 LootSystem? loot = LootSystemRef;
@@ -8319,7 +8351,7 @@ namespace DriverScanTester.Services
         /// to the item) still owns movement/cursor. Recovery input must wait for it.
         /// </summary>
         private bool LootCollectionStillOwnsInput() =>
-            !IsAutomaticLootDisabled && LootSystemRef?.IsCollecting == true;
+            !IsAutomaticLootSuppressed && LootSystemRef?.IsCollecting == true;
 
         private void LogRecoveryDeferredForLoot()
         {
@@ -8373,6 +8405,7 @@ namespace DriverScanTester.Services
                     _connectionWatchdog.Reset();
                     _localNavigationMap.ChangeMap(ExpectedMap);
                     _currentMapId = ExpectedMap;
+                    _combatHandler.ClearStalledTargetIgnores();
                 }
 
                 if (_mapTransitionGuardActive)
@@ -8488,6 +8521,7 @@ namespace DriverScanTester.Services
             EndCombatRecoveryMovement($"unstuck reset: {reason}");
             ReleaseRecoveryOwnership($"unstuck reset: {reason}");
             _lastReachedWaypoint = null;
+            _lastReachedRouteIndex = -1;
             _nextIndexAfterReturn = -1;
             _waypointReturnsAttempted.Clear();
             _isUnstuckRoutineActive = false;
@@ -9647,32 +9681,37 @@ namespace DriverScanTester.Services
         {
             if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0 || _memoryService.GetIsInCity())
                 return false;
-            if (SkipStalledExpContextTarget(targetId))
-                return true;
 
             bool stalledOnTwoTargets = _combatManaStallRecovery.RecordStalledAttack(targetId);
             _log($"[CombatRecovery] No mana drop on target {targetId}. " +
                  $"verified repositions={_combatManaStallRecovery.Repositions}, " +
                  $"distinct stalled targets={_combatManaStallRecovery.StalledTargets}/{CombatManaStallRecovery.RequiredTargets}.");
-            if (!stalledOnTwoTargets || InternalRepotEnabled)
+            if (_combatManaStallRecovery.ConsecutiveStallsOnTarget >= 2)
             {
-                if (_combatManaStallRecovery.ConsecutiveStallsOnTarget <= CombatManaStallRecovery.RequiredRepositions)
-                    return false;
+                _combatHandler.IgnoreStalledTarget(targetId);
+                _combatManaStallRecovery.ResetObservations();
+                _repositionRetryCount = 0;
+                _lastRepositionPos = null;
+                CancelDotOpening("target ignored after repeated attack stall");
+                ReleaseCombatKeys();
+                _combatHandler.ResetState();
+                ClearCombatRetargetSearch();
+                _log($"[CombatRecovery] Ignoring target {targetId} for 60 seconds after two attacks without a verified mana drop.");
 
                 RefreshLootBarrier();
-                if (_lootBarrier.Reason != LootBarrierReason.PostKill || _lootBarrier.Phase != LootBarrierPhase.Deferred)
-                    return false;
-
-                _log($"[CombatRecovery] Repeated stalls on target {targetId} while post-kill loot waits. Releasing target with a center click.");
-                _combatManaStallRecovery.ResetConsecutiveStalls();
-                ReleaseCombatKeys();
-                StopMoving();
-                _combatHandler.ResetState();
-                _combatHandler.AvoidTarget(targetId);
-                QueuePostKillTargetRelease(targetId, _lootBarrier.RequestId);
-                ProcessPostKillTargetRelease(token);
+                if (_lootBarrier.Reason == LootBarrierReason.PostKill && _lootBarrier.Phase == LootBarrierPhase.Deferred)
+                {
+                    EndPostKillCloseMobCheck(releaseNormalLoot: true, "stalled target ignored");
+                    _postKillNormalLootWithheld = false;
+                    LootSystemRef?.RequestPostKillLootResume(_lootBarrier.RequestId, "stalled target ignored");
+                }
                 return true;
             }
+
+            if (SkipStalledExpContextTarget(targetId))
+                return true;
+            if (!stalledOnTwoTargets || InternalRepotEnabled)
+                return false;
 
             if (!_combatManaStallRecovery.BacktrackCompleted)
             {
@@ -10405,20 +10444,20 @@ namespace DriverScanTester.Services
         public bool IsAttackKeyHeld => _isSkillThreeHeld;
 
         /// <summary>
-        /// Releases combat-owned held keys (the attack skill 3 and any unfinished
-        /// skill-4 DoT opening press).
+        /// Releases any held normal attack or DoT opening key.
         /// Idempotent: calling it when no combat key is held sends nothing and
         /// leaves the next combat cycle unaffected.
         /// Must be called before another workflow phase takes control (e.g. the
         /// EXP → Repot handoff) so a combat key held at interruption time can
-        /// never leak across the phase boundary. Uses the existing
-        /// <see cref="_isSkillThreeHeld"/> ownership flag and the existing
-        /// "[Key] 3 up" release logging — no second tracking, no per-tick key-ups.
+        /// never leak across the phase boundary.
         /// </summary>
         public void ReleaseCombatKeys()
         {
-            ReleaseSkillFour();
-            ReleaseSkillThree();
+            lock (_inputLock)
+            {
+                ReleaseDotSkill();
+                ReleaseSkillThree();
+            }
         }
 
         protected virtual void SendSkillFourKeyEvent(bool keyUp)
@@ -10431,6 +10470,7 @@ namespace DriverScanTester.Services
         {
             if (_routeResyncPendingAfterCombat)
                 return;
+            BeginFightTrail();
             _routeResyncPendingAfterCombat = true;
             _log($"[RouteResync] pending set: reason={reason}");
         }
@@ -10443,7 +10483,7 @@ namespace DriverScanTester.Services
                     return;
 
                 // ── Central attack safety gate ──
-                // Every code path that presses 3 funnels through here. Only a CONFIRMED
+                // Every normal attack funnels through here. Only a CONFIRMED
                 // monster may be attacked; a player/NPC/invalid/unknown target never is.
                 // A new target always triggers a fresh other-player scan first.
                 CombatTargetValidation validation = ValidateCurrentTarget();
@@ -10454,14 +10494,14 @@ namespace DriverScanTester.Services
                 }
 
                 _attackRetryTargetId = _memoryService.GetSelectedTargetId();
-                if (expectedTargetId > 0 && _attackRetryTargetId != expectedTargetId)
+                if (_combatHandler.IsIgnoringStalledTarget(_attackRetryTargetId) ||
+                    (expectedTargetId > 0 && _attackRetryTargetId != expectedTargetId))
                     return;
                 _attackRetryHasManaBaseline = _memoryService.TryGetMana(out short mana);
                 _log("[Key] 3 hold (attack skill)");
                 SendSkillThreeKeyEvent(keyUp: false);
                 _isSkillThreeHeld = true;
                 MarkRouteResumeAfterCombat("Attack");
-                _dotOpeningController.NotifyNormalAttackStarted();
                 _attackRetryStartedAt = DateTime.UtcNow;
                 _combatHandler.NotifyAttackInputPressed(_attackRetryHasManaBaseline ? mana : null);
                 _log("[Combat] Attack key 3 activated; retry check in 1000ms.");
@@ -10481,6 +10521,7 @@ namespace DriverScanTester.Services
                 // confirmed monster (e.g. the player that TAB selected next). The current target
                 // is validated even when it changed since the key was pressed.
                 CombatTargetValidation validation = targetId > 0 ? ValidateCurrentTarget() : default;
+                bool ignoredTarget = _combatHandler.IsIgnoringStalledTarget(targetId);
                 bool targetRejected = targetId > 0 && !validation.AttackAllowed;
 
                 string? cancelReason = null;
@@ -10492,18 +10533,20 @@ namespace DriverScanTester.Services
                     cancelReason = "unstuck active";
                 else if (IsMobGroupingSequenceActive)
                     cancelReason = "grouping owns movement";
-                else if (!IsAutomaticLootDisabled &&
+                else if (!IsAutomaticLootSuppressed &&
                          (LootSystemRef?.IsCollecting == true || LootSystemRef?.IsPinkScanPendingOrActive == true))
                     cancelReason = "loot owns input";
                 else if (targetRejected)
                     cancelReason = $"target not attackable ({validation.Kind}: {validation.Source})";
+                else if (ignoredTarget)
+                    cancelReason = "stalled target ignored";
                 else if (!GameMemoryService.IsMobTargetId(targetId) || targetId != _attackRetryTargetId)
                     cancelReason = "target lost or changed";
 
                 if (cancelReason != null)
                 {
                     CancelAttackKeyRetry(cancelReason);
-                    if (targetRejected)
+                    if (targetRejected || ignoredTarget)
                         ReleaseSkillThree();
                     return;
                 }
@@ -10717,9 +10760,9 @@ namespace DriverScanTester.Services
             if (!_postKillCloseMobCheckActive)
                 return false;
 
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
-                EndPostKillCloseMobCheck(releaseNormalLoot: false, "automatic loot disabled by profile/path policy");
+                EndPostKillCloseMobCheck(releaseNormalLoot: false, AutomaticLootSuppressionReason);
                 return false;
             }
 
@@ -10750,7 +10793,8 @@ namespace DriverScanTester.Services
 
             // A selected entity keeps this tick for combat/target validation. Only the
             // TAB search below is allowed to look for the next mob.
-            if (_memoryService.IsMobSelected())
+            int selectedTarget = _memoryService.GetSelectedTargetId();
+            if (GameMemoryService.IsMobTargetId(selectedTarget) && !_combatHandler.IsIgnoringStalledTarget(selectedTarget))
                 return false;
 
             // Never send TAB input while another window owns the foreground: the mob check
@@ -10911,7 +10955,7 @@ namespace DriverScanTester.Services
             requestId = 0;
             detail = string.Empty;
 
-            if (IsAutomaticLootDisabled || !RequiresMandatoryLootBarrier(CurrentMode))
+            if (IsAutomaticLootSuppressed || !RequiresMandatoryLootBarrier(CurrentMode))
                 return false;
 
             if (!_lootBarrier.IsActive ||
@@ -10979,7 +11023,7 @@ namespace DriverScanTester.Services
                 return false;
             }
 
-            if (IsAutomaticLootDisabled)
+            if (IsAutomaticLootSuppressed)
             {
                 _postKillRetargetRequestId = 0;
                 _postKillTargetReleaseId = 0;
@@ -11018,7 +11062,8 @@ namespace DriverScanTester.Services
                 if (currentTargetId > 0 && !currentTarget.IsConfirmedMonster)
                     return false;
 
-                bool liveMonsterSelected = currentTarget.IsConfirmedMonster;
+                bool liveMonsterSelected = currentTarget.IsConfirmedMonster &&
+                    !_combatHandler.IsIgnoringStalledTarget(currentTargetId);
                 if (!liveMonsterSelected && _lootBarrier.IsBlockingNavigation && !_combatGateReturnActive)
                     return await HoldNavigationForMandatoryLootAsync(token);
 
@@ -11115,7 +11160,7 @@ namespace DriverScanTester.Services
                     stage == CombatRetargetCameraStage.VeryLowSearch &&
                     CurrentMode == BotMode.MoveAndAttack &&
                     currentMode == BotMode.MoveAndAttack &&
-                    !IsAutomaticLootDisabled &&
+                    !IsAutomaticLootSuppressed &&
                     LootSystemRef?.PinkLootOnlyMode == true;
                 if (shouldRunPinkCheck)
                 {
@@ -11237,7 +11282,8 @@ namespace DriverScanTester.Services
         }
 
         private bool ShouldSkipAvoidedRetargetCandidate(int targetId)
-            => !IsPostKillCloseMobCheckPending && _combatHandler.IsAvoidingTarget(targetId);
+            => _combatHandler.IsIgnoringStalledTarget(targetId) ||
+               (!IsPostKillCloseMobCheckPending && _combatHandler.IsAvoidingTarget(targetId));
 
         private short GetRetargetRestoreCameraDistance()
             => _finalStandbyActive

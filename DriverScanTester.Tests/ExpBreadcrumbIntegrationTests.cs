@@ -16,9 +16,10 @@ public sealed partial class ExpBreadcrumbIntegrationTests
     private short _x = 100;
     private short _y = 100;
     private readonly GameMemoryService _memory;
-    private readonly SimulatedMovement _movement;
+    private SimulatedMovement _movement;
     private const uint Camera = 0x200000;
     private int _angle;
+    private short _verticalLock = BotConstants.Camera.StationaryVerticalLock;
     private bool _cameraAvailable = true;
     private readonly List<string> _log = new();
 
@@ -32,8 +33,9 @@ public sealed partial class ExpBreadcrumbIntegrationTests
         };
     }
 
-    private sealed class SimulatedMovement(GameMemoryService memory, Action<string> log, Waypoint[] path)
-        : MovementSystem(memory, log, 140, 100, customPath: path, loopPath: true)
+    private sealed class SimulatedMovement(GameMemoryService memory, Action<string> log, Waypoint[] path,
+        WKeyCameraController? camera = null)
+        : MovementSystem(memory, log, 140, 100, customPath: path, loopPath: true, wKeyCameraController: camera)
     {
         public bool Foreground = true;
         public bool Walking;
@@ -59,9 +61,14 @@ public sealed partial class ExpBreadcrumbIntegrationTests
     private bool Write(uint pid, ulong address, byte[] buffer, out uint count)
     {
         count = 0;
-        if (!_cameraAvailable || address != Camera + Offsets.CameraAngle)
+        if (!_cameraAvailable)
             return false;
-        _angle = BitConverter.ToInt32(buffer);
+        if (address == Camera + Offsets.CameraAngle)
+            _angle = BitConverter.ToInt32(buffer);
+        else if (address == Camera + Offsets.CameraVerticalLockOffset)
+            _verticalLock = BitConverter.ToInt16(buffer);
+        else
+            return false;
         count = (uint)buffer.Length;
         return true;
     }
@@ -75,6 +82,7 @@ public sealed partial class ExpBreadcrumbIntegrationTests
             Offsets.PlayerPtr => BitConverter.GetBytes(Player),
             Offsets.CameraPtr => BitConverter.GetBytes(Camera),
             Camera + Offsets.CameraAngle => BitConverter.GetBytes(_angle),
+            Camera + Offsets.CameraVerticalLockOffset => BitConverter.GetBytes(_verticalLock),
             Player + Offsets.Hp => BitConverter.GetBytes((short)1000),
             Player + Offsets.IsInCity => BitConverter.GetBytes(0),
             Player + Offsets.CurrentMap => BitConverter.GetBytes(_map),
@@ -219,7 +227,29 @@ public sealed partial class ExpBreadcrumbIntegrationTests
     }
 
     [Fact]
-    public async Task OrdinaryRouteDoesNotRecordCombat()
+    public async Task TravelOnlyRecordsLegsWithCombatEnabled()
+    {
+        _movement.ExpHuntLoopMode = false;
+        _movement.LoopPath = false;
+        var path = (List<Waypoint>)Field("_initialPath").GetValue(_movement)!;
+        path[1] = path[1] with { Mode = BotMode.OnlyMove };
+        path[2] = path[2] with { Mode = BotMode.MoveAndAttackAndLoot };
+        var queue = (Queue<Waypoint>)Field("_waypoints").GetValue(_movement)!;
+        queue.Clear();
+        foreach (var point in path)
+            queue.Enqueue(point);
+
+        await Reach(100);
+        Assert.Null(Trail);
+        await Reach(120);
+        Sample(124);
+        Combat(5000);
+        Assert.Equal(new Vector2(120, 100), Trail!.Leg.Base);
+        Assert.Equal(1, Trail.AttackCount);
+    }
+
+    [Fact]
+    public async Task NonExpLoopDoesNotRecordCombat()
     {
         _movement.ExpHuntLoopMode = false;
         await Reach(100);

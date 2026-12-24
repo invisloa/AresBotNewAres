@@ -316,15 +316,15 @@ namespace DriverScanTester.Services
             internal HashSet<short> Values { get; }
             internal bool HasFreeSlot { get; }
 
-            private Snapshot(short[] slots)
+            private Snapshot(GameMemoryService.SpeedPotionSnapshot snapshot)
             {
-                Slots = slots;
-                Values = slots.Where(value => value != 0).ToHashSet();
-                HasFreeSlot = slots.Contains((short)0);
+                Slots = snapshot.Slots.Select(slot => slot.SpellValue).ToArray();
+                Values = Slots.Where(value => value != 0).ToHashSet();
+                HasFreeSlot = snapshot.HasFreeSlot;
             }
 
             internal static Snapshot? Read(GameMemoryService memory) =>
-                memory.TryGetBuffSlotValues(out var slots) ? new Snapshot(slots) : null;
+                memory.ReadSpeedPotionSnapshot() is { } snapshot ? new Snapshot(snapshot) : null;
         }
 
         internal sealed class BuffState(Guid id, string name, bool enabled, int key)

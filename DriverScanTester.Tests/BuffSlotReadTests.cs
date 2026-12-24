@@ -79,6 +79,32 @@ namespace DriverScanTester.Tests
             Assert.Equal(0, value);
         }
 
+        [Fact]
+        public void PotionScanIncludesBothEdgesOfTheOverlappingSlotWindows()
+        {
+            const int radius = 100;
+            ulong start = MemoryFixture.SlotAddress(0) - radius;
+            int length = (int)(MemoryFixture.SlotAddress(5) - start) + radius + sizeof(short);
+            var memory = new MemoryFixture();
+            var log = new List<string>();
+            var service = memory.CreateService(log.Add);
+            memory.Set(start, new byte[length]);
+
+            var before = Assert.IsType<GameMemoryService.BuffSlotNeighborhood>(service.ReadBuffSlotNeighborhood());
+            Assert.Equal(start, before.StartAddress);
+            Assert.Equal(length, before.Bytes.Length);
+
+            var after = new byte[length];
+            after[0] = 27;
+            after[^2] = 42;
+            memory.Set(start, after);
+            service.LogBuffSlotNeighborhoodChanges(GameInput.WhitePotionKey, before);
+
+            Assert.Contains(log, line => line.Contains("slot 1 offset -100 bytes: 0→27"));
+            Assert.Contains(log, line => line.Contains("slot 6 offset +100 bytes: 0→42"));
+            Assert.Contains(log, line => line.Contains("2 changed 16-bit values"));
+        }
+
         internal sealed class MemoryFixture
         {
             private readonly Dictionary<ulong, byte[]> _memory = new();

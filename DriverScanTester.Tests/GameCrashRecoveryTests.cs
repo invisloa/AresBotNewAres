@@ -22,6 +22,19 @@ namespace DriverScanTester.Tests
     {
         private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
 
+        [Theory]
+        [InlineData(-1, -1, -1, true, false)]
+        [InlineData(0, 0, 0, true, false)]
+        [InlineData(5, -1, -1, true, true)]
+        [InlineData(5, 120, 200, false, false)]
+        [InlineData(5, 120, 200, true, true)]
+        public void WorldReadyRequiresAnInGameMapAndAllowsCoordinatesPendingRefresh(
+            int map, short x, short y, bool attackReadable, bool expected)
+        {
+            var snapshot = new PlayerStateSnapshot(true, 0x1000, true, map, true, x, y, DateTime.UtcNow);
+            Assert.Equal(expected, MainViewModel.IsGameWorldReady(snapshot, attackReadable));
+        }
+
         private sealed class Rig
         {
             public readonly ConcurrentQueue<string> Events = new();
@@ -679,6 +692,29 @@ namespace DriverScanTester.Tests
             Assert.Equal(GameCrashRecoveryOutcome.Completed, await StartAsync(rig.CreateService(), selected));
             Assert.Same(selected, rig.StartedProfile);
             Assert.Equal(new[] { "attach:123", "map", "start-profile" }, rig.Actions);
+        }
+
+        [Fact]
+        public async Task AutomaticDefaultIsResolvedAfterWorldReadiness()
+        {
+            var rig = new Rig();
+            rig.AddProcess(123);
+            BotProfile etana = Profile("Etana");
+            using var timeout = new CancellationTokenSource(TestTimeout);
+
+            var outcome = await rig.CreateService().StartAutomaticallyAsync(
+                null, LoginCharacter.Mage, timeout.Token, resolveProfile: () =>
+                {
+                    if (rig.MapChecks == 0)
+                        return null;
+
+                    rig.Events.Enqueue("resolve-profile");
+                    return etana;
+                });
+
+            Assert.Equal(GameCrashRecoveryOutcome.Completed, outcome);
+            Assert.Same(etana, rig.StartedProfile);
+            Assert.Equal(new[] { "attach:123", "map", "resolve-profile", "start-profile" }, rig.Actions);
         }
 
         [Fact]

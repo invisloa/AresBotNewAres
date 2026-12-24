@@ -30,7 +30,7 @@ namespace DriverScanTester.Tests
 
 
         [Fact]
-        public async Task Dump_DrinksBuffsFirstThenAlternatesEqualStacksAndRemembersConfirmedKeys()
+        public async Task Dump_DrinksBuffsFirstThenAlternatesEqualStacks()
         {
             var simulation = new SimulatedPotions
             {
@@ -62,12 +62,9 @@ namespace DriverScanTester.Tests
         }
 
         [Theory]
-        [InlineData(false, 1, 2)]
-        [InlineData(false, 2, 1)]
-        [InlineData(true, 1, 2)]
-        [InlineData(true, 2, 1)]
-        public async Task Dump_PreservesTheLastPotionBeforeEitherBindingIsConfirmed(
-            bool swapBuffKeys, int white, int red)
+        [InlineData(1, 2, "Red")]
+        [InlineData(2, 1, "White")]
+        public async Task Dump_PreservesEachPotionReserveIndependently(int white, int red, string buffKey)
         {
             var simulation = new SimulatedPotions
             {
@@ -76,16 +73,16 @@ namespace DriverScanTester.Tests
                 WhitePotions = white,
                 RedPotions = red
             };
-            var service = new RecordingWeightDumpService(simulation, _ => { }) { SwapBuffKeys = swapBuffKeys };
+            var service = new RecordingWeightDumpService(simulation, _ => { });
 
             var dumped = await service.TryDumpSurplusAsync(CancellationToken.None);
 
             Assert.Equal(WeightDumpResult.Consumed, dumped);
             Assert.Equal(4, simulation.HpPotions);
             Assert.Equal(4, simulation.ManaPotions);
-            Assert.Equal(white, simulation.WhitePotions);
-            Assert.Equal(red, simulation.RedPotions);
-            Assert.Equal(new[] { "Hp", "Mana" }, service.Presses);
+            Assert.Equal(1, simulation.WhitePotions);
+            Assert.Equal(1, simulation.RedPotions);
+            Assert.Equal(new[] { buffKey, "Hp", "Mana" }, service.Presses);
         }
 
         [Theory]
@@ -108,21 +105,42 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task Dump_SuspendsBuffPotionsAfterDetectingSwappedKeys()
+        public async Task Dump_WaitsForWhiteWhenAnEarlierRedCountUpdateArrivesFirst()
         {
-            var simulation = new SimulatedPotions { HpPotions = 4, ManaPotions = 4, WhitePotions = 3, RedPotions = 3 };
-            var log = new List<string>();
-            var service = new RecordingWeightDumpService(simulation, log.Add) { SwapBuffKeys = true };
+            var simulation = new SimulatedPotions { WhitePotions = 3, RedPotions = 4, WeightThreshold = 13 };
+            var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var whiteUpdateAt = DateTime.MaxValue;
+            Action<string> log = _ => { };
+            var service = new RecordingWeightDumpService(simulation.CreateMemory(log), log, () => now,
+                (ms, _) =>
+                {
+                    now = now.AddMilliseconds(ms);
+                    if (now >= whiteUpdateAt)
+                    {
+                        simulation.WhitePotions--;
+                        whiteUpdateAt = DateTime.MaxValue;
+                    }
+                    return Task.CompletedTask;
+                },
+                key =>
+                {
+                    if (key == "White")
+                    {
+                        simulation.RedPotions--;
+                        whiteUpdateAt = now.AddMilliseconds(200);
+                    }
+                    else
+                    {
+                        Assert.Equal("Red", key);
+                        Assert.Equal(2, simulation.WhitePotions);
+                        simulation.RedPotions--;
+                    }
+                }, simulation.WeightAtLimit);
 
             Assert.Equal(WeightDumpResult.Consumed, await service.TryDumpSurplusAsync(CancellationToken.None));
-            Assert.Equal("White", Assert.Single(service.Presses));
-            Assert.Equal(3, simulation.WhitePotions);
+            Assert.Equal(new[] { "White", "Red" }, service.Presses);
+            Assert.Equal(2, simulation.WhitePotions);
             Assert.Equal(2, simulation.RedPotions);
-            Assert.Contains(log, line => line.Contains("Key 7 consumed the wrong potion"));
-
-            service.Presses.Clear();
-            Assert.Equal(WeightDumpResult.NoPotionConsumed, await service.TryDumpSurplusAsync(CancellationToken.None));
-            Assert.Empty(service.Presses);
         }
 
         [Fact]
@@ -397,7 +415,6 @@ namespace DriverScanTester.Tests
 
         /// <summary>
         /// Records drink keys and applies their simulated potion consumption.
-        /// Buff keys can be mapped to either potion stack.
         /// </summary>
         internal sealed class RecordingWeightDumpService : LootPriorityWeightDumpService
         {
@@ -411,7 +428,6 @@ namespace DriverScanTester.Tests
 
             /// <summary>False simulates a red-potion key that cannot be consumed.</summary>
             public bool RedKeyConsumes { get; init; } = true;
-            public bool SwapBuffKeys { get; init; }
 
             private sealed class TestClock
             {
@@ -444,13 +460,11 @@ namespace DriverScanTester.Tests
                         case "Mana" when simulation.ManaPotions > 0:
                             simulation.ManaPotions--;
                             break;
-                        case "Red" when RedKeyConsumes:
-                        case "White" when WhiteKeyConsumes:
-                            bool white = (key == "White") != SwapBuffKeys;
-                            if (white && simulation.WhitePotions > 0)
-                                simulation.WhitePotions--;
-                            if (!white && simulation.RedPotions > 0)
-                                simulation.RedPotions--;
+                        case "Red" when RedKeyConsumes && simulation.RedPotions > 0:
+                            simulation.RedPotions--;
+                            break;
+                        case "White" when WhiteKeyConsumes && simulation.WhitePotions > 0:
+                            simulation.WhitePotions--;
                             break;
                     }
                 };

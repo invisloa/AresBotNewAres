@@ -42,15 +42,14 @@ namespace DriverScanTester.Services
 
         protected virtual void SendSpeedPotionInput(byte key, byte scan) => GameInput.PressKey(key, scan);
 
-        internal bool PressSpeedPotion(byte key, byte scan, int? runSpeedBeforeUse = null)
+        internal bool PressSpeedPotion(byte key, byte scan)
         {
             bool sent;
             lock (_inputLock)
                 sent = _memoryService.TryExecuteSpeedPotionInput(
-                    () => SendSpeedPotionInput(key, scan), () => AutoBuffNow, runSpeedBeforeUse);
+                    () => SendSpeedPotionInput(key, scan), () => AutoBuffNow);
 
-            bool blockedByAutoBuff = !sent &&
-                (runSpeedBeforeUse is not int before || _memoryService.ShouldUseWhitePotion(before));
+            bool blockedByAutoBuff = !sent;
             if (blockedByAutoBuff && !_speedPotionDeferralReported)
                 _log("[SpeedPot] Deferred: Automatic Buffs owns buff input.");
             _speedPotionDeferralReported = blockedByAutoBuff;

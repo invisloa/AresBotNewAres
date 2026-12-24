@@ -1,0 +1,58 @@
+<Window x:Class="DriverScanTester.Views.DefaultProfilesWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Default Profiles" Width="650" Height="390" MinWidth="590" MinHeight="330"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="FallbackText" Margin="0,0,0,8" TextWrapping="Wrap"/>
+        <DataGrid Grid.Row="1" x:Name="RulesGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                  CanUserAddRows="False" SelectionMode="Single" HeadersVisibility="Column"
+                  SelectionChanged="SelectRule">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Class" Binding="{Binding Class}" Width="*"/>
+                <DataGridTextColumn Header="Map ID" Binding="{Binding MapId}" Width="*"/>
+                <DataGridTextColumn Header="Default profile" Binding="{Binding ProfileName}" Width="2*"/>
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <Grid Grid.Row="2" Margin="0,8,0,6">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="2*"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Margin="0,0,8,0">
+                <Label Content="_Class" Target="{Binding ElementName=ClassBox}"/>
+                <ComboBox x:Name="ClassBox"/>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Margin="0,0,8,0">
+                <Label Content="_Map ID" Target="{Binding ElementName=MapIdBox}"/>
+                <TextBox x:Name="MapIdBox" Padding="4"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <Label Content="_Profile" Target="{Binding ElementName=ProfileBox}"/>
+                <ComboBox x:Name="ProfileBox"/>
+            </StackPanel>
+        </Grid>
+
+        <StackPanel Grid.Row="3">
+            <TextBlock x:Name="KnownMapsText" Margin="0,0,0,5" Foreground="DimGray"/>
+            <StackPanel Orientation="Horizontal">
+                <Button Content="Use Current Class and Map" Click="UseCurrentContext"
+                        Style="{StaticResource SecondaryActionButtonStyle}"/>
+                <Button Content="Save Rule" Click="SaveRule" IsDefault="True"
+                        Style="{StaticResource PrimaryActionButtonStyle}"/>
+                <Button x:Name="RemoveButton" Content="Remove Selected" Click="RemoveRule" IsEnabled="False"
+                        Style="{StaticResource SecondaryActionButtonStyle}"/>
+            </StackPanel>
+            <TextBlock x:Name="StatusText" Margin="0,5,0,0" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+    </Grid>
+</Window>

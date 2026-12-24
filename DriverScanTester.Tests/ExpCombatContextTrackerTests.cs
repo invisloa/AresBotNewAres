@@ -120,6 +120,8 @@ public sealed class ExpCombatContextTrackerTests
         Assert.Equal(1, combat.VerifiedAttackManaSpendCount);
         combat.ObserveMana(420, 139);
         Assert.Equal(2, combat.VerifiedAttackManaSpendCount);
+        combat.ObserveMana(400, 90);
+        Assert.Equal(3, combat.VerifiedAttackManaSpendCount);
     }
 
     [Fact]

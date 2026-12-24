@@ -600,7 +600,7 @@ namespace DriverScanTester.Tests
             Assert.Contains(lines, line => line.Contains("configured=Operation"));
             Assert.Contains(lines, line => line.Contains("Special recovery failed"));
 
-            // Advance before the second failure stops the route at the two-attempt limit.
+            // Advance before a repeated failure can consume more of the recovery budget.
             // SpecialRecoveryIsNotRepeatedWithoutRealProgress covers the repeated stall.
             var guard = typeof(MovementSystem).GetField("_specialRecoveryAttempted",
                 BindingFlags.Instance | BindingFlags.NonPublic)!;

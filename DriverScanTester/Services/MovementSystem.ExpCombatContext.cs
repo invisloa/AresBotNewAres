@@ -35,14 +35,15 @@ namespace DriverScanTester.Services
 
         private (float X, float Y, bool Success) ReadMovementPosition()
         {
-            if (!ExpHuntLoopMode && !_routeHasPreciseWaypoints)
+            bool trackMovement = TrailRecoveryEnabled || CanHaveLargeRouteJump;
+            if (!trackMovement && !_routeHasPreciseWaypoints)
                 return _memoryService.GetPlayerPosition();
 
             var player = _memoryService.GetPlayerStateSnapshot();
             if (_routeHasPreciseWaypoints)
                 _preciseRoutePosition = _memoryService.ReadPrecisePlayerPosition(player, _currentMapId);
 
-            if (!ExpHuntLoopMode)
+            if (!trackMovement)
                 return (player.X, player.Y, player.PositionReadSucceeded);
 
             if (player.HasCoherentState && !ExpCombatContextTracker.SamePlayer(_expContextPlayer, player))
@@ -63,6 +64,7 @@ namespace DriverScanTester.Services
             {
                 _expContextPlayer = player;
                 ObserveExpTrail(player.X, player.Y);
+                ObserveFightTrail();
             }
 
             // Normal EXP movement has its own map guard. Missing map data must not start
@@ -278,6 +280,7 @@ namespace DriverScanTester.Services
                 ResetNavigationProgressTracking();
                 ResetActionStuckTracking();
                 _lastReachedWaypoint = null;
+                _lastReachedRouteIndex = -1;
                 _nextIndexAfterReturn = -1;
                 RearmInitialHeadingAlignment("exp combat recovered");
                 _combatHandler.ClearTargetAvoidance();
@@ -340,6 +343,7 @@ namespace DriverScanTester.Services
 
         private void ResetExpCombatContext()
         {
+            _fightTrail = null;
             ClearExpTrail();
             _expContextRouteResyncPending = false;
             _expContextPostKillGraceUntil = null;

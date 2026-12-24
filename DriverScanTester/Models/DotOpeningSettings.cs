@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace DriverScanTester.Models
 {
-    /// <summary>Per-class skill-4 opening duration for combat waypoints.</summary>
+    /// <summary>Per-class opening skill and duration for combat waypoints.</summary>
     public class DotOpeningSettings
     {
         public const int MinAttackDurationMs = 500;
@@ -10,11 +10,13 @@ namespace DriverScanTester.Models
         public const int DefaultAttackDurationMs = 1000;
 
         public bool Enabled { get; set; }
+        public int SkillKey { get; set; } = 4;
 
         // Preserve the setting in existing saved profiles.
         [JsonPropertyName("AttackIntervalMs")]
         public int AttackDurationMs { get; set; } = DefaultAttackDurationMs;
 
-        public bool IsValid => AttackDurationMs is >= MinAttackDurationMs and <= MaxAttackDurationMs;
+        public bool IsValid => SkillKey is 3 or 4 &&
+            AttackDurationMs is >= MinAttackDurationMs and <= MaxAttackDurationMs;
     }
 }

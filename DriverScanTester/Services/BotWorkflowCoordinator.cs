@@ -1773,39 +1773,28 @@ namespace DriverScanTester.Services
 
             try
             {
-                int speed = _memoryService.GetRunSpeed();
-                if (!_memoryService.ShouldUseWhitePotion(speed))
-                {
-                    _log(speed > 0
-                        ? $"[Repot] White potion skipped: run speed {speed} matches the target."
-                        : "[Repot] White potion skipped: run speed unreadable.");
-                    return;
-                }
-
                 const byte key = GameInput.WhitePotionKey;
+                var snapshot = _memoryService.ReadSpeedPotionSnapshot();
+                if (!_memoryService.NeedsSpeedPotion(key, snapshot, DateTime.UtcNow) || snapshot is null)
+                    return;
                 if (_memoryService.ReadSpeedPotionCounts() is not { } before ||
-                    !_memoryService.CanUseSpeedPotion(key, before.Red, before.White))
+                    !GameMemoryService.CanUseSpeedPotion(key, before.Red, before.White))
                 {
-                    _log("[Repot] White potion skipped: stock or key binding check failed.");
+                    _log("[Repot] White potion skipped: stock unreadable or at reserve.");
                     return;
                 }
 
                 token.ThrowIfCancellationRequested();
                 if (!_memoryService.TryExecuteSpeedPotionInput(
-                    () => GameInput.PressKey(key, GameInput.WhitePotionScan), () => DateTime.UtcNow, speed))
+                    () => GameInput.PressKey(key, GameInput.WhitePotionScan), () => DateTime.UtcNow))
                 {
                     _log("[Repot] White potion input deferred.");
                     return;
                 }
 
-                _log($"[Repot] [Key] 7 (white potion, run speed={speed}, white={before.White}).");
-                await Task.Delay(BotConstants.SpeedPotion.WhitePotionDelayMs, token);
-                int speedAfter = _memoryService.GetRunSpeed();
-                if (_memoryService.ReadSpeedPotionCounts() is { } after &&
-                    !_memoryService.ObserveSpeedPotionConsumption(key, after.Red < before.Red, after.White < before.White))
-                    return;
-
-                _memoryService.RecordWhitePotionSpeed(speed, speedAfter);
+                _log($"[Repot] [Key] 7 (white potion, white={before.White}).");
+                var after = await _memoryService.WaitForSpeedPotionConsumptionAsync(key, before, Task.Delay, token);
+                _memoryService.RecordSpeedPotionAttempt(key, "Repot", snapshot, before, after, DateTime.UtcNow);
             }
             finally
             {

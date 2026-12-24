@@ -105,6 +105,7 @@ namespace DriverScanTester.Services
         private readonly PlayerMarkerPixelDetector _detector = new();
         private readonly int _scanIntervalMs;
         private readonly Func<PlayerMarkerCandidate, bool> _shouldIgnoreOtherPlayer;
+        private readonly Action? _otherPlayerObserved;
         private readonly object _gate = new();
 
         private CombatPlayerPresence _last = new(
@@ -118,13 +119,15 @@ namespace DriverScanTester.Services
             Func<DateTime>? now = null,
             Func<Bitmap?>? captureFrame = null,
             int scanIntervalMs = BotConstants.CombatSafety.PlayerScanIntervalMs,
-            Func<PlayerMarkerCandidate, bool>? shouldIgnoreOtherPlayer = null)
+            Func<PlayerMarkerCandidate, bool>? shouldIgnoreOtherPlayer = null,
+            Action? otherPlayerObserved = null)
         {
             _log = log ?? (_ => { });
             _now = now ?? (() => DateTime.UtcNow);
             _captureFrame = captureFrame ?? (() => ScreenshotService.CaptureGameClientFrame());
             _scanIntervalMs = Math.Max(0, scanIntervalMs);
             _shouldIgnoreOtherPlayer = shouldIgnoreOtherPlayer ?? OtherPlayerIgnoreSettings.ShouldIgnore;
+            _otherPlayerObserved = otherPlayerObserved;
         }
 
         public CombatPlayerPresence Observe(bool forceCapture)
@@ -161,15 +164,7 @@ namespace DriverScanTester.Services
                         "game client frame could not be captured");
                 }
 
-                PointF anchor = PlayerMarkerPixelDetector.GetCombatLocalCharacterAnchor(frame.Width, frame.Height);
-                float radius = PlayerMarkerPixelDetector.GetCombatLocalCharacterExclusionRadius(frame.Height);
-
-                _lastMarkers = _detector.FindOtherPlayerMarkers(
-                    frame,
-                    Rectangle.Empty,
-                    anchor,
-                    radius,
-                    allowClassEmblems: true);
+                _lastMarkers = _detector.FindCombatOtherPlayerMarkers(frame);
 
                 if (_lastMarkers.First is not { } first)
                 {
@@ -179,6 +174,8 @@ namespace DriverScanTester.Services
                         "no other-player faction marker on screen");
                 }
 
+                // Loot reacts to every fresh detection, even when combat ignores the faction.
+                _otherPlayerObserved?.Invoke();
                 if (_lastMarkers.FirstNotIgnored(_shouldIgnoreOtherPlayer) is not { } candidate)
                 {
                     // The ignore option for this faction is enabled: report the marker as
@@ -201,6 +198,8 @@ namespace DriverScanTester.Services
                 }
 
                 _loggedIgnoredFaction = string.Empty;
+                PointF anchor = PlayerMarkerPixelDetector.GetCombatLocalCharacterAnchor(frame.Width, frame.Height);
+                float radius = PlayerMarkerPixelDetector.GetCombatLocalCharacterExclusionRadius(frame.Height);
                 float dx = candidate.Center.X - anchor.X;
                 float dy = candidate.Center.Y - anchor.Y;
                 float distance = MathF.Sqrt((dx * dx) + (dy * dy));

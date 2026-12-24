@@ -2885,7 +2885,7 @@ namespace DriverScanTester.Tests
                     .GetValue(movement)!;
                 var timers = new[]
                 {
-                    "_lastNonIdleActionTime", "_lastMoveModeTabTime", "_lastAttackSpeedCheck",
+                    "_lastNonIdleActionTime", "_lastMoveModeTabTime", "_nextSpeedPotionCheck",
                     "_combatIdleStartTime", "_lastManaChangeAt", "_lastCombatPosChangeAt"
                 };
                 DateTime baseline = DateTime.Now.AddSeconds(-30);

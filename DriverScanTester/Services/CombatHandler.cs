@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -79,6 +80,9 @@ namespace DriverScanTester.Services
         /// window the bot would immediately attack it again and burn another stall timeout.
         /// </summary>
         private const double AVOID_TARGET_SECONDS = 5.0;
+        private static readonly TimeSpan StalledTargetIgnoreDuration = TimeSpan.FromMinutes(1);
+        private readonly ConcurrentDictionary<int, DateTimeOffset> _stalledTargetIgnoreUntil = new();
+        private readonly TimeProvider _clock;
 
         /// <summary>Minimum spacing between avoidance TAB presses so the key is never spammed.</summary>
         private const double AVOID_TARGET_TAB_INTERVAL_MS = 1000.0;
@@ -95,8 +99,6 @@ namespace DriverScanTester.Services
         private int _currentTargetId;
         private DateTime _lastNonIdleActionTime = DateTime.MinValue;
         private DateTime _lastMoveModeTabTime = DateTime.MinValue;
-        private DateTime _lastAttackSpeedCheck = DateTime.MinValue;
-        private DateTime _lastRunSpeedCheck = DateTime.MinValue;
         private DateTime _combatIdleStartTime = DateTime.MinValue;
 
         // ── Combat stuck detection (mana + position based) ──
@@ -163,50 +165,21 @@ namespace DriverScanTester.Services
         // ── Logging ──
         private readonly Action<string> _log;
 
-        public CombatHandler(Action<string> log)
+        public CombatHandler(Action<string> log, TimeProvider? clock = null)
         {
             _log = log;
+            _clock = clock ?? TimeProvider.System;
         }
 
-        /// <summary>Last attack-speed value read by <see cref="CheckAttackSpeed"/> (short.MinValue = never read).</summary>
-        public short LastAttackSpeed { get; private set; } = short.MinValue;
+        private DateTime _nextSpeedPotionCheck;
 
-        /// <summary>
-        /// Checks whether the red attack-speed potion is due.
-        /// </summary>
-        public bool CheckAttackSpeed(GameMemoryService memoryService)
+        internal bool ShouldCheckSpeedPotions(DateTime now)
         {
-            if (_externallySuspended)
+            if (_externallySuspended || now < _nextSpeedPotionCheck)
                 return false;
 
-            if ((DateTime.Now - _lastAttackSpeedCheck).TotalSeconds >= BotConstants.SpeedPotion.CheckIntervalSeconds)
-            {
-                short attackSpeed = memoryService.GetAttackSpeed();
-                LastAttackSpeed = attackSpeed;
-                _lastAttackSpeedCheck = DateTime.Now;
-                return attackSpeed == BotConstants.SpeedPotion.AttackSpeedThreshold;
-            }
-            return false;
-        }
-
-        /// <summary>Last run-speed value read by <see cref="CheckRunSpeed"/> (0 = never read).</summary>
-        public int LastRunSpeed { get; private set; }
-
-        /// <summary>
-        /// Compare the current speed to the session target for every class.
-        /// </summary>
-        public bool CheckRunSpeed(GameMemoryService memoryService, DateTime? utcNow = null)
-        {
-            if (_externallySuspended)
-                return false;
-
-            DateTime now = utcNow ?? DateTime.UtcNow;
-            if ((now - _lastRunSpeedCheck).TotalSeconds < BotConstants.SpeedPotion.CheckIntervalSeconds)
-                return false;
-
-            _lastRunSpeedCheck = now;
-            LastRunSpeed = memoryService.GetRunSpeed();
-            return memoryService.ShouldUseWhitePotion(LastRunSpeed, logCheck: true);
+            _nextSpeedPotionCheck = now.AddSeconds(BotConstants.SpeedPotion.CheckIntervalSeconds);
+            return true;
         }
 
         /// <summary>
@@ -627,8 +600,7 @@ namespace DriverScanTester.Services
             TimeSpan suspension = DateTime.Now - _externalSuspensionStartedAt;
             ShiftTimestamp(ref _lastNonIdleActionTime, suspension);
             ShiftTimestamp(ref _lastMoveModeTabTime, suspension);
-            ShiftTimestamp(ref _lastAttackSpeedCheck, suspension);
-            ShiftTimestamp(ref _lastRunSpeedCheck, suspension);
+            ShiftTimestamp(ref _nextSpeedPotionCheck, suspension);
             ShiftTimestamp(ref _combatIdleStartTime, suspension);
             ShiftTimestamp(ref _lastManaChangeAt, suspension);
             ShiftTimestamp(ref _lastCombatPosChangeAt, suspension);
@@ -690,8 +662,11 @@ namespace DriverScanTester.Services
         {
             // The live ranged combat trace reports 137 through the mana-consuming swing.
             const byte rangedAttackAction = 137;
+            // Both Spearman skill animations are observed during mana-consuming swings.
+            const byte spearmanSkillAttackAction = 90;
+            const byte alternateSpearmanSkillAttackAction = 91;
             int baseAction = action >= 100 ? action - 100 : action;
-            return action == rangedAttackAction ||
+            return action is rangedAttackAction or spearmanSkillAttackAction or alternateSpearmanSkillAttackAction ||
                    baseAction is BotConstants.ActionValues.Attacking or BotConstants.ActionValues.AttackingNoWeapon;
         }
 
@@ -759,7 +734,24 @@ namespace DriverScanTester.Services
             return CombatAction.RepositionAndRetry;
         }
 
-        internal bool IsAvoidingTarget(int targetId) => targetId == _avoidTargetId && DateTime.Now < _avoidTargetUntil;
+        internal bool IsAvoidingTarget(int targetId) =>
+            IsIgnoringStalledTarget(targetId) || (targetId == _avoidTargetId && DateTime.Now < _avoidTargetUntil);
+
+        internal bool IsIgnoringStalledTarget(int targetId) =>
+            _stalledTargetIgnoreUntil.TryGetValue(targetId, out var until) && _clock.GetUtcNow() < until;
+
+        internal void IgnoreStalledTarget(int targetId)
+        {
+            DateTimeOffset now = _clock.GetUtcNow();
+            foreach (var target in _stalledTargetIgnoreUntil)
+            {
+                if (target.Value <= now)
+                    _stalledTargetIgnoreUntil.TryRemove(target);
+            }
+            _stalledTargetIgnoreUntil[targetId] = now + StalledTargetIgnoreDuration;
+        }
+
+        internal void ClearStalledTargetIgnores() => _stalledTargetIgnoreUntil.Clear();
 
         internal void AvoidTarget(int targetId)
         {

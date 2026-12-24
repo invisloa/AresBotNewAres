@@ -9,12 +9,13 @@ internal sealed class ExpTrailReturn
 {
     internal static readonly TimeSpan Limit = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan StallLimit = TimeSpan.FromSeconds(5);
+    private const int LocalUnstuckLimit = 2;
     private const float Reach = 1f;
     private const float MaxSkipDistance = 3f;
     private readonly IReadOnlyList<Vector2> _points;
     private float _bestDistance = float.PositiveInfinity;
     private TimeSpan _lastProgress;
-    private bool _unstuckUsed;
+    private int _unstuckAttempts;
     private bool _previousSkipped;
 
     public ExpTrailReturn(IReadOnlyList<Vector2> snapshot)
@@ -26,6 +27,7 @@ internal sealed class ExpTrailReturn
 
     public int Index { get; private set; }
     public Vector2 Target => _points[Index];
+    internal int UnstuckAttempt => _unstuckAttempts;
 
     // Aim farther along a straight run of rounded coordinates. Update still requires
     // arrival at each sample in order, including corners and the actual origin.
@@ -78,9 +80,9 @@ internal sealed class ExpTrailReturn
             }
             if (elapsed - _lastProgress < StallLimit)
                 return ExpReturnStep.Walk;
-            if (!_unstuckUsed)
+            if (_unstuckAttempts < LocalUnstuckLimit)
             {
-                _unstuckUsed = true;
+                _unstuckAttempts++;
                 return ExpReturnStep.Unstuck;
             }
             if (!CanSkip(position))
@@ -89,14 +91,14 @@ internal sealed class ExpTrailReturn
         }
     }
 
-    // Give the same point a fresh progress window, without granting another maneuver.
+    // Give the same point a fresh progress window while keeping its maneuver count.
     public void ResumeAfterUnstuck() => _bestDistance = float.PositiveInfinity;
 
     private void Advance(bool skipped)
     {
         Index++;
         _bestDistance = float.PositiveInfinity;
-        _unstuckUsed = false;
+        _unstuckAttempts = 0;
         _previousSkipped = skipped;
     }
 

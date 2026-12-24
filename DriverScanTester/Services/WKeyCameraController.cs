@@ -40,11 +40,13 @@ namespace DriverScanTester.Services
         public int ActiveWOwnerCount { get { lock (_gate) return _wOwners.Count; } }
 
         // Preflight only. TryAcquireW still checks ownership under the same lock at W-down.
-        internal bool CanUseExclusiveMovement(WKeyCameraOwner owner)
+        internal bool CanUseExclusiveMovement(WKeyCameraOwner owner, bool authorizedDuringLootBarrier = false)
         {
             lock (_gate)
                 return IsCurrentOwner(owner) && IsCurrentGeneration() && !_closing && !_ended &&
-                       _unresolvedWUpOwner == null && _mandatoryLootBarrierOwners.Count == 0 &&
+                       _unresolvedWUpOwner == null && (_mandatoryLootBarrierOwners.Count == 0 ||
+                       (authorizedDuringLootBarrier && _mandatoryLootBarrierOwners.Count == 1 &&
+                        _mandatoryLootBarrierOwners.Contains(owner))) &&
                        _externalCameraOwners.Count == 0 &&
                        (_wOwners.Count == 0 || (_wOwners.Count == 1 && _wOwners.Contains(owner)));
         }

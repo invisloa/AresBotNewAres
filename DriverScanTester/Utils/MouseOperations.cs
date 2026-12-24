@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
+using DriverScanTester.Services;
 
 namespace DriverScanTester.Utils
 {
@@ -21,7 +22,10 @@ namespace DriverScanTester.Utils
 
         [DllImport("user32.dll", EntryPoint = "SetCursorPos", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool SetCursorPos(int x, int y);
+        private static extern bool SetCursorPosNative(int x, int y);
+
+        private static bool SetCursorPos(int x, int y)
+            => GameInput.Target.CanSend() && SetCursorPosNative(x, y);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -69,7 +73,9 @@ namespace DriverScanTester.Utils
 
         public static void MouseEvent(MouseEventFlags value)
         {
-            mouse_event((int)value, 0, 0, 0, 0);
+            const MouseEventFlags releases = MouseEventFlags.LeftUp | MouseEventFlags.RightUp | MouseEventFlags.MiddleUp;
+            if ((value & ~releases) == 0 || GameInput.Target.CanSend())
+                mouse_event((int)value, 0, 0, 0, 0);
         }
 
         public static void LeftClick()
@@ -130,11 +136,20 @@ namespace DriverScanTester.Utils
             int screenY,
             int delay,
             out string failureReason,
-            Func<bool>? canClick)
+            Func<bool>? canClick,
+            bool launcher = false)
         {
             failureReason = string.Empty;
             Log?.Invoke($"[Mouse] TryMoveAndLeftClickAbsolute -> screen ({screenX},{screenY}) [no offset applied]");
-            if (!SetCursorPos(screenX, screenY))
+            // Launcher actions precede attachment and validate their own target window.
+            bool CanSend() => !GameInput.Target.IsShutdown &&
+                (launcher ? canClick?.Invoke() == true : GameInput.Target.CanSend() && (canClick?.Invoke() ?? true));
+            if (!CanSend())
+            {
+                failureReason = "Input target unavailable or inactive.";
+                return false;
+            }
+            if (!SetCursorPosNative(screenX, screenY))
             {
                 failureReason = $"SetCursorPos failed (Win32Error={Marshal.GetLastWin32Error()}).";
                 Log?.Invoke($"[Mouse] SetCursorPos failed for ({screenX},{screenY}); click skipped (Win32Error={Marshal.GetLastWin32Error()}).");
@@ -156,13 +171,13 @@ namespace DriverScanTester.Utils
                 return false;
             }
 
-            if (canClick != null && !canClick())
+            if (!CanSend())
             {
                 failureReason = "The target window lost focus, moved, or is covered at the click position.";
                 return false;
             }
 
-            MouseEvent(MouseEventFlags.LeftDown);
+            mouse_event((int)MouseEventFlags.LeftDown, 0, 0, 0, 0);
             try
             {
                 Thread.Sleep(50);

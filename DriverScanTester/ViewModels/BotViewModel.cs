@@ -5,6 +5,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
@@ -102,6 +103,8 @@ namespace DriverScanTester.ViewModels
             CaptureNpcMouseOverCommand = new RelayCommand(_ => _main.CaptureNpcMouseOver(), _ => _main.IsAttached);
             CaptureItemMouseOverCommand = new RelayCommand(_ => _main.CaptureItemMouseOver(), _ => _main.IsAttached);
             TestOperationCommand = new RelayCommand(_ => RunOperationTest(), _ => _main.IsAttached && !IsOperationTestRunning && !_main.MovementDiagnostic.BlocksOtherRuntimes);
+            TestRedPotionCommand = new RelayCommand(_ => RunSpeedPotionTest(GameInput.RedPotionKey), _ => CanTestSpeedPotion());
+            TestWhitePotionCommand = new RelayCommand(_ => RunSpeedPotionTest(GameInput.WhitePotionKey), _ => CanTestSpeedPotion());
             // Movement/loot/workflow own the camera and cursor, so they must be stopped.
             // The heal bot is independent (potions/HP only) and may keep running.
             TestLootSodSopCommand = new RelayCommand(
@@ -148,7 +151,7 @@ namespace DriverScanTester.ViewModels
                 _ => _main.MovementDiagnostic.HasCurrentSession);
 
             // Route Workflow commands
-            StartWorkflowCommand = new RelayCommand(_ => StartWorkflowWithProfile(), _ => _main.IsAttached && CanStartWorkflow && !IsBotPaused && !_main.MovementDiagnostic.BlocksOtherRuntimes);
+            StartWorkflowCommand = new RelayCommand(_ => StartWorkflowWithProfile(), _ => _main.IsAttached && !IsBotPaused && !_main.MovementDiagnostic.BlocksOtherRuntimes);
             StopWorkflowCommand = new RelayCommand(_ => _main.StopWorkflow(), _ => IsWorkflowRunning);
             PauseWorkflowCommand = new RelayCommand(_ => PauseBots(), _ => !IsBotPaused && IsWorkflowRunning);
             ResumeWorkflowCommand = new RelayCommand(_ => ResumeBots(), _ => IsBotPaused && IsWorkflowRunning);
@@ -467,6 +470,8 @@ namespace DriverScanTester.ViewModels
         public ICommand CaptureNpcMouseOverCommand { get; }
         public ICommand CaptureItemMouseOverCommand { get; }
         public ICommand TestOperationCommand { get; }
+        public ICommand TestRedPotionCommand { get; }
+        public ICommand TestWhitePotionCommand { get; }
         public ICommand TestLootSodSopCommand { get; }
         public ICommand TestLootNormalCommand { get; }
         public ICommand ClearBotLogCommand { get; }
@@ -949,7 +954,6 @@ namespace DriverScanTester.ViewModels
             {
                 if (SetProperty(ref _selectedProfileName, value))
                 {
-                    OnPropertyChanged(nameof(CanStartWorkflow));
                     System.Windows.Input.CommandManager.InvalidateRequerySuggested();
                 }
             }
@@ -991,9 +995,6 @@ namespace DriverScanTester.ViewModels
             }
             return 0;
         }
-
-        public bool CanStartWorkflow =>
-            !string.IsNullOrWhiteSpace(SelectedProfileName);
 
         // �������������������� Test Method control ��������������������
 
@@ -1045,6 +1046,42 @@ namespace DriverScanTester.ViewModels
             {
                 if (SetProperty(ref _isLootScanTestRunning, value))
                     System.Windows.Input.CommandManager.InvalidateRequerySuggested();
+            }
+        }
+
+        private bool _speedPotionTestRunning;
+        private string _speedPotionTestStatus = string.Empty;
+
+        public string SpeedPotionTestStatus
+        {
+            get => _speedPotionTestStatus;
+            private set => SetProperty(ref _speedPotionTestStatus, value);
+        }
+
+        private bool CanTestSpeedPotion() =>
+            _main.IsAttached && !_speedPotionTestRunning && !IsOperationTestRunning &&
+            !IsLootScanTestRunning && !IsAnyRuntimeActive && !_main.MovementDiagnostic.BlocksOtherRuntimes;
+
+        private async void RunSpeedPotionTest(byte key)
+        {
+            if (!CanTestSpeedPotion())
+                return;
+
+            _speedPotionTestRunning = true;
+            CommandManager.InvalidateRequerySuggested();
+            SpeedPotionTestStatus = "Preparing potion test…";
+            try
+            {
+                SpeedPotionTestStatus = await _main.TestSpeedPotionAsync(key, status => SpeedPotionTestStatus = status);
+            }
+            catch (Exception ex)
+            {
+                SpeedPotionTestStatus = ex.Message;
+            }
+            finally
+            {
+                _speedPotionTestRunning = false;
+                CommandManager.InvalidateRequerySuggested();
             }
         }
 
@@ -1182,40 +1219,30 @@ namespace DriverScanTester.ViewModels
         }
 
         /// <summary>
-        /// Starts and attaches to the client automatically, using the profile selected in
-        /// this window. When nothing is selected the default profile (MainCOT) is used.
+        /// Starts and attaches to the client automatically, resolving defaults after the world loads.
         /// </summary>
         private async Task StartGameClientAsync(CancellationTokenSource startupCts, LoginCharacter loginCharacter)
         {
             try
             {
-                string profileName = ResolveStartupProfileName(out bool isDefaultProfile);
-                if (string.IsNullOrEmpty(profileName))
-                    return;
+                string? selected = SelectedProfileName?.Trim();
+                BotProfile? profile = null;
+                Func<BotProfile?>? resolveProfile = null;
+                if (!string.IsNullOrEmpty(selected))
+                {
+                    profile = _main.LoadProfile(selected);
+                    if (profile == null)
+                        AppendBotLog($"[Startup] Selected profile '{selected}' could not be loaded. Checking default profiles.");
+                    else if (!ValidateStartupProfile(profile))
+                        return;
+                    else
+                        AppendBotLog($"[Startup] Using selected profile '{profile.Name}'.");
+                }
 
-                BotProfile? profile = _main.LoadProfile(profileName);
                 if (profile == null)
-                {
-                    AppendBotLog($"[Startup] Terminal configuration error. Profile '{profileName}' could not be loaded.");
-                    return;
-                }
+                    resolveProfile = ResolveValidatedDefaultProfile;
 
-                var errors = _main.ValidateProfile(profile);
-                if (errors.Count > 0)
-                {
-                    AppendBotLog($"[Startup] Terminal configuration error. Profile '{profile.Name}' failed validation.");
-                    foreach (string error in errors)
-                        AppendBotLog(" - " + error);
-                    return;
-                }
-
-                // Mirror the automatic choice in the window so the user sees which profile runs.
-                SelectedProfileName = profileName;
-                AppendBotLog(isDefaultProfile
-                    ? $"[Startup] Using default profile '{profile.Name}'."
-                    : $"[Startup] Using selected profile '{profile.Name}'.");
-
-                if (!await _main.StartAutomaticGameAsync(profile, loginCharacter, startupCts.Token))
+                if (!await _main.StartAutomaticGameAsync(profile, loginCharacter, startupCts.Token, resolveProfile))
                     return;
 
                 startupCts.Token.ThrowIfCancellationRequested();
@@ -1237,39 +1264,55 @@ namespace DriverScanTester.ViewModels
             }
         }
 
-        /// <summary>
-        /// Returns the profile that the automatic start should use: the profile selected in
-        /// this window when it can be loaded, otherwise the configured default (MainCOT).
-        /// Returns an empty string when neither is available.
-        /// </summary>
-        private string ResolveStartupProfileName(out bool isDefaultProfile)
+        private bool ValidateStartupProfile(BotProfile profile)
         {
-            isDefaultProfile = false;
+            var errors = _main.ValidateProfile(profile);
+            if (errors.Count == 0)
+                return true;
 
-            string? selected = SelectedProfileName?.Trim();
-            if (!string.IsNullOrEmpty(selected))
-            {
-                if (_main.LoadProfile(selected) != null)
-                    return selected;
-
-                AppendBotLog(
-                    $"[Startup] Selected profile '{selected}' could not be loaded; " +
-                    $"falling back to the default '{BotConstants.Connection.StartupDefaultProfileName}'.");
-            }
-
-            string defaultName = BotConstants.Connection.StartupDefaultProfileName;
-            if (_main.LoadProfile(defaultName) != null)
-            {
-                isDefaultProfile = true;
-                return defaultName;
-            }
-
-            AppendBotLog(
-                $"[Startup] Terminal configuration error. No loadable profile is selected and " +
-                $"the default profile '{defaultName}' could not be loaded.");
-            return string.Empty;
+            AppendBotLog($"[Startup] Profile '{profile.Name}' failed validation.");
+            foreach (string error in errors)
+                AppendBotLog(" - " + error);
+            return false;
         }
 
+        private BotProfile? ResolveValidatedDefaultProfile()
+        {
+            var profile = ResolveDefaultProfile();
+            return profile != null && ValidateStartupProfile(profile) ? profile : null;
+        }
+
+        private BotProfile? ResolveDefaultProfile()
+        {
+            List<DefaultProfileRule> rules;
+            try
+            {
+                rules = DefaultProfileSettings.Shared.Read();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                AppendBotLog($"[Startup] Could not read default profile settings. {ex.Message}");
+                return null;
+            }
+
+            var (playerClass, mapId) = ReadDefaultProfileContext();
+            var rule = rules.Find(entry => entry.Class == playerClass && entry.MapId == mapId);
+            string name = rule?.ProfileName ?? BotConstants.Connection.StartupDefaultProfileName;
+            string context = mapId > 0 ? $"{playerClass} on map {mapId}" : "unavailable class and map";
+            var profile = _main.LoadProfile(name);
+            if (profile == null)
+                AppendBotLog($"[Startup] Could not load default profile '{name}' for {context}.");
+            else
+                AppendBotLog(rule == null
+                    ? $"[Startup] No default rule for {context}. Using '{name}'."
+                    : $"[Startup] Matched {context}. Using '{name}'.");
+            return profile;
+        }
+
+        internal (PlayerClass Class, int MapId) ReadDefaultProfileContext() =>
+            _main.IsAttached ? _main.ReadDefaultProfileContext() : (PlayerClass.Unknown, 0);
+
+        internal List<string> ListDefaultProfileChoices() => _main.ListProfiles();
 
         private void FinishGameStartup(CancellationTokenSource startupCts)
         {
@@ -1341,8 +1384,7 @@ namespace DriverScanTester.ViewModels
         }
 
         /// <summary>
-        /// Starts the route workflow for the selected profile: requires a selection,
-        /// loads and validates the profile, starts the workflow and logs the three stages.
+        /// Starts the route workflow for the selected profile or the live default.
         /// </summary>
         private void StartWorkflowWithProfile()
         {
@@ -1353,18 +1395,14 @@ namespace DriverScanTester.ViewModels
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(SelectedProfileName))
-            {
-                AppendBotLog("No profile selected. Workflow cannot start.");
-                ValidationText = "No profile selected.";
-                return;
-            }
-
-            var profile = _main.LoadProfile(SelectedProfileName);
+            string? selected = SelectedProfileName?.Trim();
+            var profile = string.IsNullOrEmpty(selected) ? ResolveDefaultProfile() : _main.LoadProfile(selected);
             if (profile == null)
             {
-                AppendBotLog($"Failed to load profile '{SelectedProfileName}'.");
-                ValidationText = $"Failed to load profile '{SelectedProfileName}'.";
+                ValidationText = string.IsNullOrEmpty(selected)
+                    ? "Could not resolve a default profile. Check the bot log."
+                    : $"Failed to load profile '{selected}'.";
+                AppendBotLog(ValidationText);
                 return;
             }
 

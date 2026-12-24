@@ -22,12 +22,13 @@ namespace DriverScanTester.Services
         private int _dotSweepTabFrom;
         private DateTime? _dotSweepTabAt;
         private int? _dotPendingTabFor;
+        private int? _dotRetriedUnchangedTabFor;
         private int? _dotSelectionSample;
         private DateTime _dotSelectionSampleAt;
-        private int _dotEmptyTabResults;
         private DateTime _dotReadRetryAt;
         private DateTime _dotLastAttackProgressAt;
         private DateTime? _dotAttackVerifiedAt;
+        private int? _dotHeldSkillKey;
         private (float X, float Y)? _dotLastPosition;
         private DateTime? _dotTargetUnverifiedSince;
         private DateTime? _dotPositionSettlingSince;
@@ -66,7 +67,7 @@ namespace DriverScanTester.Services
                 if (_dotOpeningController.HasManaComparison && TryHandleCombatManaStall(stalledTargetId, token))
                     return true;
 
-                _log($"[DoT] Skill 4 stalled on 0x{stalledTargetId:X8} without a verified cast or movement progress. Starting combat recovery.");
+                _log($"[DoT] The opening skill stalled on 0x{stalledTargetId:X8} without a verified cast or movement progress. Starting combat recovery.");
                 RefreshLootBarrier();
                 await RunCombatRecoveryAsync(CombatAction.RepositionAndRetry, x, y, token);
             }
@@ -216,23 +217,32 @@ namespace DriverScanTester.Services
                 _dotLastPosition = (x, y);
 
                 _lastCombatSeenAt = DateTime.UtcNow;
+                if (!readable)
+                {
+                    _dotSelectionSample = null;
+                    ReleaseDotSkill();
+                    _dotReadRetryAt = now + DotTabSettle;
+                    return true;
+                }
+
+                // Release the previous target's input before inspecting the new selection.
+                // The client can change the selection again when it receives the key-up.
+                if (_dotHeldSkillKey.HasValue && targetId != _dotOpeningController.ActiveTargetId)
+                {
+                    ReleaseDotSkill();
+                    if (!_memoryService.TryGetSelectedTargetId(out int targetAfterRelease) || targetAfterRelease != targetId)
+                        return true;
+                }
+
                 if (!EnsureDotSweepCamera())
                 {
-                    ReleaseSkillFour();
+                    ReleaseDotSkill();
                     if (_dotSweepCameraFailures >= CombatRetargetCameraMaximumAttempts)
                         EndDotSweepForRecovery("camera verification failed");
                     return true;
                 }
 
-                if (!readable)
-                {
-                    _dotSelectionSample = null;
-                    ReleaseSkillFour();
-                    _dotReadRetryAt = now + DotTabSettle;
-                    return true;
-                }
-
-                TickDotSweepSelection(targetId, settings!.AttackDurationMs, mode, x, y, positionChanged, now, token,
+                TickDotSweepSelection(targetId, settings!, mode, x, y, positionChanged, now, token,
                     out stalledTargetId);
                 return true;
             }
@@ -240,7 +250,7 @@ namespace DriverScanTester.Services
 
         private bool HasUnresolvedDotCombat => _dotOpeningController.HasEncounter && _routeResyncPendingAfterCombat;
 
-        private void TickDotSweepSelection(int targetId, int durationMs, BotMode mode, float x, float y,
+        private void TickDotSweepSelection(int targetId, DotOpeningSettings settings, BotMode mode, float x, float y,
             bool positionChanged, DateTime now, CancellationToken token, out int stalledTargetId)
         {
             stalledTargetId = 0;
@@ -266,14 +276,29 @@ namespace DriverScanTester.Services
 
                 _dotSweepTabAt = null;
                 _dotSelectionSample = null;
-                if (targetId <= 0 && ++_dotEmptyTabResults >= 2)
+                if (targetId > 0 && targetId == _dotSweepTabFrom && encounter.IsDotted(targetId))
+                {
+                    if (_dotRetriedUnchangedTabFor != targetId)
+                    {
+                        _dotRetriedUnchangedTabFor = targetId;
+                        _log($"[DoT] Tab left dotted target 0x{targetId:X8} selected. Retrying once.");
+                        CycleDotTarget(targetId);
+                        return;
+                    }
+                }
+                else
+                {
+                    _dotRetriedUnchangedTabFor = null;
+                }
+
+                if (targetId <= 0)
                 {
                     bool lootDue = _dotSweepSawKill;
                     CancelDotOpening("no available targets after Tab acquisition");
                     if (lootDue)
                     {
                         ArmMandatoryLootBarrierCore(LootBarrierReason.PostKill, freshPostKill: true);
-                        if (mode == BotMode.MoveAndAttack && !IsAutomaticLootDisabled && LootSystemRef?.PinkLootOnlyMode == true)
+                        if (mode == BotMode.MoveAndAttack && !IsAutomaticLootSuppressed && LootSystemRef?.PinkLootOnlyMode == true)
                             LootSystemRef.RequestPinkScan();
                     }
                     return;
@@ -282,7 +307,7 @@ namespace DriverScanTester.Services
 
             if (targetId <= 0)
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 if (encounter.ActiveTargetId > 0)
                 {
                     if (!ObserveDotSelection(0, now, DotTabSettle))
@@ -294,18 +319,17 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            _dotEmptyTabResults = 0;
             _dotSelectionSample = null;
             CombatTargetValidation validation = ValidateDotTarget(targetId);
             if (!_memoryService.TryGetSelectedTargetId(out int verifiedTarget) || verifiedTarget != targetId)
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 return;
             }
 
             if (validation.TargetId != targetId || validation.Kind == TargetEntityKind.Unknown && !validation.IsAutoBuffCastSelection)
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 _dotTargetUnverifiedSince ??= now;
                 if ((now - _dotTargetUnverifiedSince.Value).TotalMilliseconds < BotConstants.Combat.CombatManaStuckTimeoutMs)
                     return;
@@ -317,7 +341,7 @@ namespace DriverScanTester.Services
 
             if (!validation.AttackAllowed || _combatHandler.IsAvoidingTarget(targetId))
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 if (validation.Kind == TargetEntityKind.OtherPlayer)
                     ReportRejectedCombatPlayer(validation);
                 if (encounter.IsOpeningActive)
@@ -325,7 +349,8 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            if (encounter.IsDotted(targetId))
+            // A confirmed cast is remembered immediately, but its current hold still needs to finish.
+            if (targetId != encounter.ActiveTargetId && encounter.IsDotted(targetId))
             {
                 if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
                     return;
@@ -340,18 +365,18 @@ namespace DriverScanTester.Services
             }
 
             if (encounter.ActiveTargetId != targetId)
-                SelectDotTarget(targetId, durationMs);
+                SelectDotTarget(targetId, settings.AttackDurationMs);
 
             if (!_memoryService.TryGetCurrentAction(out byte action))
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 return;
             }
             // A new running action before key-down can still be the tail of route movement.
             byte baseAction = action >= 100 ? (byte)(action - 100) : action;
             bool running = baseAction is BotConstants.ActionValues.RunningWeapon or BotConstants.ActionValues.RunningNoWeapon;
             bool attacking = CombatHandler.IsSkillAttackAction(action);
-            if (running && !_dotWasRunning && !_isSkillFourHeld)
+            if (running && !_dotWasRunning && !_dotHeldSkillKey.HasValue)
                 _dotPositionSettlingSince = now;
             _dotWasRunning = running;
             if (_dotPositionSettlingSince is DateTime settlingSince && now - settlingSince < DotMovementSettle)
@@ -360,13 +385,13 @@ namespace DriverScanTester.Services
             short? mana = _memoryService.TryGetMana(out short sampledMana) ? sampledMana : null;
             if (!_memoryService.TryGetSelectedTargetId(out verifiedTarget) || verifiedTarget != targetId)
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 return;
             }
             if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0)
                 return;
 
-            if (!_isSkillFourHeld)
+            if (!_dotHeldSkillKey.HasValue)
             {
                 // Tab can settle while the previous target's animation and mana spend are still pending.
                 if (attacking)
@@ -382,17 +407,18 @@ namespace DriverScanTester.Services
                 }
 
                 _dotWaitingForPreviousAttackSince = null;
-                _log($"[Key] 4 down (DoT target 0x{targetId:X8}, action {action}, mana {mana?.ToString() ?? "unreadable"})");
-                _isSkillFourHeld = true;
+                int skillKey = settings.SkillKey;
+                _log($"[Key] {skillKey} down (DoT target 0x{targetId:X8}, action {action}, mana {mana?.ToString() ?? "unreadable"})");
+                _dotHeldSkillKey = skillKey;
                 _dotPositionSettlingSince = null;
                 _dotLastAttackProgressAt = DotOpeningNowProvider();
                 _dotAttackVerifiedAt = _dotLastAttackProgressAt;
                 encounter.StartHold(_dotLastAttackProgressAt, mana);
-                try { SendSkillFourKeyEvent(keyUp: false); }
-                catch { ReleaseSkillFour(); throw; }
+                try { SendDotSkillKeyEvent(skillKey, keyUp: false); }
+                catch { ReleaseDotSkill(); throw; }
                 MarkRouteResumeAfterCombat("DoT attack");
                 if (!_memoryService.TryGetSelectedTargetId(out verifiedTarget) || verifiedTarget != targetId)
-                    ReleaseSkillFour();
+                    ReleaseDotSkill();
                 return;
             }
 
@@ -407,20 +433,14 @@ namespace DriverScanTester.Services
             }
             if (encounter.IsSequenceComplete(now))
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 if (!token.IsCancellationRequested && Volatile.Read(ref _stopRequested) == 0 &&
                     _memoryService.TryGetSelectedTargetId(out verifiedTarget) && verifiedTarget == targetId)
-                {
-                    encounter.RegisterTarget();
-                    if (encounter.HasStartedNormalCombat)
-                        ResumeNormalCombatAfterDot(targetId, x, y);
-                    else
-                        CycleDotTarget(targetId);
-                }
+                    CycleDotTarget(targetId);
                 return;
             }
 
-            // Skill 4 can make the client walk to the selected mob before it consumes mana.
+            // The opening skill can make the client walk to the selected mob before it consumes mana.
             // Keep the hold and give the cast a full timeout after the last displacement.
             if (positionChanged)
                 _dotLastAttackProgressAt = now;
@@ -429,14 +449,14 @@ namespace DriverScanTester.Services
                 ? BotConstants.Combat.CombatManaStuckTimeoutMs : BotConstants.Combat.CombatNoAnimationTimeoutMs;
             if (!encounter.CastConfirmed && (now - _dotLastAttackProgressAt).TotalMilliseconds >= timeoutMs)
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 stalledTargetId = targetId;
             }
         }
 
         private void ResumeNormalCombatAfterDot(int targetId, float x, float y)
         {
-            ReleaseSkillFour();
+            ReleaseDotSkill();
             _dotOpeningController.ResumeNormalCombat(targetId);
             ClearDotSweepSelectionState();
             ResetDotMovementProgress();
@@ -460,7 +480,7 @@ namespace DriverScanTester.Services
 
         private void SelectDotTarget(int targetId, int durationMs)
         {
-            ReleaseSkillFour();
+            ReleaseDotSkill();
             _dotOpeningController.SelectTarget(targetId, durationMs);
             _dotTargetHadAnimation = false;
             _dotWaitingForPreviousAttackSince = null;
@@ -469,11 +489,11 @@ namespace DriverScanTester.Services
 
         private void SkipOrCycleDotTarget(int targetId, string reason)
         {
-            ReleaseSkillFour();
+            ReleaseDotSkill();
             if (!_dotOpeningController.TrySkipTarget(targetId, reason))
             {
                 _combatHandler.AvoidTarget(targetId);
-                CancelDotOpening("no eligible targets in the Tab cycle");
+                EndDotSweepForRecovery("no eligible targets in the Tab cycle");
                 return;
             }
 
@@ -550,7 +570,7 @@ namespace DriverScanTester.Services
         {
             lock (_inputLock)
             {
-                ReleaseSkillFour();
+                ReleaseDotSkill();
                 ReleaseDotSweepOwnership();
                 _dotSelectionSample = null;
                 if (_dotOpeningController.IsOpeningActive)
@@ -592,7 +612,7 @@ namespace DriverScanTester.Services
         private void EndDotSweepForRecovery(string reason)
         {
             int targetId = _dotOpeningController.ActiveTargetId;
-            ReleaseSkillFour();
+            ReleaseDotSkill();
             ReleaseDotSweepOwnership();
             _dotOpeningController.InterruptSweep(reason);
             ClearDotSweepSelectionState();
@@ -605,6 +625,7 @@ namespace DriverScanTester.Services
         {
             _dotSweepTabAt = null;
             _dotPendingTabFor = null;
+            _dotRetriedUnchangedTabFor = null;
             _dotSelectionSample = null;
             _dotTargetUnverifiedSince = null;
             _dotWaitingForPreviousAttackSince = null;
@@ -612,7 +633,6 @@ namespace DriverScanTester.Services
             _dotPositionSettlingSince = null;
             _dotWasRunning = false;
             _dotTargetHadAnimation = false;
-            _dotEmptyTabResults = 0;
             _dotReadRetryAt = DateTime.MinValue;
             _dotSweepCameraFailures = 0;
         }
@@ -633,7 +653,7 @@ namespace DriverScanTester.Services
                 }
                 finally
                 {
-                    ReleaseSkillFour();
+                    ReleaseDotSkill();
                     ReleaseDotSweepOwnership();
                     _dotOpeningController.Cancel(reason, log);
                     ClearDotSweepSelectionState();
@@ -652,26 +672,34 @@ namespace DriverScanTester.Services
             }
         }
 
-        private void ReleaseSkillFour()
+        private void ReleaseDotSkill()
         {
             lock (_inputLock)
             {
-                if (!_isSkillFourHeld)
+                if (_dotHeldSkillKey is not int skillKey)
                     return;
 
-                _isSkillFourHeld = false;
+                _dotHeldSkillKey = null;
                 _dotOpeningController.Suspend(_dotAttackVerifiedAt);
                 _dotAttackVerifiedAt = null;
                 try
                 {
-                    _log("[Key] 4 up (DoT sweep)");
-                    SendSkillFourKeyEvent(keyUp: true);
+                    _log($"[Key] {skillKey} up (DoT sweep)");
+                    SendDotSkillKeyEvent(skillKey, keyUp: true);
                 }
                 catch (Exception ex)
                 {
-                    _log($"[DoT] Skill 4 cleanup key-up failed: {ex.Message}");
+                    _log($"[DoT] Skill {skillKey} cleanup key-up failed: {ex.Message}");
                 }
             }
+        }
+
+        private void SendDotSkillKeyEvent(int skillKey, bool keyUp)
+        {
+            if (skillKey == 3)
+                SendSkillThreeKeyEvent(keyUp);
+            else
+                SendSkillFourKeyEvent(keyUp);
         }
     }
 }

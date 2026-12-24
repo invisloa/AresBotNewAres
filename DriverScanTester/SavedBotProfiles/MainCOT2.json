@@ -10,6 +10,7 @@
       "CompletionMode": 0,
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "",
+      "SelectRepotRouteByStartPosition": false,
       "RepotPaths": [
         {
           "PathFile": "Etana Repot 01.json",
@@ -61,7 +62,9 @@
           "ProtectionMapNumber": 0,
           "StartPositionTolerance": 5
         }
-      ]
+      ],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 0,
@@ -113,7 +116,10 @@
       "CompletionMode": 0,
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "",
-      "RepotPaths": []
+      "SelectRepotRouteByStartPosition": false,
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 2,
@@ -124,7 +130,10 @@
       "CompletionMode": 0,
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "GoInsideCOT",
-      "RepotPaths": []
+      "SelectRepotRouteByStartPosition": false,
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 0,
@@ -146,7 +155,10 @@
       "CompletionMode": 1,
       "ExpectedDestinationMapNumber": 37,
       "OperationName": "",
-      "RepotPaths": []
+      "SelectRepotRouteByStartPosition": false,
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 2,
@@ -157,7 +169,10 @@
       "CompletionMode": 0,
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "GoInsideCOT2",
-      "RepotPaths": []
+      "SelectRepotRouteByStartPosition": false,
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 3,
@@ -179,13 +194,19 @@
       "CompletionMode": 0,
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "",
-      "RepotPaths": []
+      "SelectRepotRouteByStartPosition": false,
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     }
   ],
   "MinHpPotions": 2,
   "MinManaPotions": 2,
   "MaxWeightRatio": 0.9,
   "MinMana": 100,
+  "HpPotionPercent": null,
+  "ManaPotionPercent": null,
+  "PotionUseByClass": {},
   "HpBuyTarget": 33,
   "ManaBuyTarget": 45,
   "RedBuyTarget": 4,
@@ -223,6 +244,17 @@
       "ManaBuyTarget": 18,
       "RedBuyTarget": 4,
       "WhiteBuyTarget": 4
+    },
+    "Spear": {
+      "MinHpPotions": 2,
+      "MinManaPotions": 2,
+      "MaxWeightRatio": 0.9,
+      "MaxWeightValue": 1970,
+      "MinMana": 100,
+      "HpBuyTarget": 33,
+      "ManaBuyTarget": 111,
+      "RedBuyTarget": 4,
+      "WhiteBuyTarget": 4
     }
   },
   "DotOpeningByClass": {
@@ -230,6 +262,11 @@
       "Enabled": true,
       "AttackIntervalMs": 800,
       "IsValid": true
+    },
+    "Spear": {
+      "Enabled": true,
+      "SkillKey": 3,
+      "AttackIntervalMs": 1000
     }
   },
   "AutoBuffByClass": {
@@ -266,9 +303,21 @@
           "VirtualKey": 53
         }
       ]
+    },
+    "Spear": {
+      "Enabled": true,
+      "Buffs": [
+        {
+          "Id": "6ae1600c-ceb8-4ff6-ac09-783244eba84b",
+          "Name": "Accuracy",
+          "Enabled": true,
+          "VirtualKey": 52
+        }
+      ]
     }
   },
   "DryRunRepot": false,
+  "StorageHouseEnabled": false,
   "EnableStartPositionCheck": true,
   "StartPositionX": 214,
   "StartPositionY": 213,

@@ -69,85 +69,143 @@ namespace DriverScanTester.Services
         private bool _weightDumpInputReserved;
         private bool _speedPotionRebuffReserved;
         private int _speedPotionInputsInProgress;
-        private bool _redPotionKeyConfirmed;
-        private bool _whitePotionKeyConfirmed;
-        private bool _speedPotionBindingMismatch;
         private long _lastSpeedPotionInputTicks;
         internal DateTime LastSpeedPotionInputAt => new(Interlocked.Read(ref _lastSpeedPotionInputTicks), DateTimeKind.Utc);
 
-        // A bot start creates a fresh service. Routes (including repot) share its calibration.
-        // Zero means the first successful post-use measurement is still needed.
-        private int _whitePotionTargetSpeed;
+        private readonly SpeedPotionBuff _redPotionBuff = new();
+        private readonly SpeedPotionBuff _whitePotionBuff = new();
 
-        internal bool ShouldUseWhitePotion(int runSpeed, bool logCheck = false)
+        private sealed class SpeedPotionBuff
         {
-            int target;
-            lock (_buffInputGate)
-                target = _whitePotionTargetSpeed;
-
-            bool due = runSpeed > 0 && runSpeed != target;
-            if (logCheck)
-                _log($"[SpeedPot] White potion check: run speed={runSpeed}, target={target}, due={due}.");
-            return due;
+            internal HashSet<uint> Values { get; } = new();
+            internal DateTime RetryAfter;
+            internal string? LastDecision;
         }
 
-        // Only the sender samples the effect. A subsequent route poll is never a calibration.
-        internal void RecordWhitePotionSpeed(int before, int runSpeed)
+        private SpeedPotionBuff GetSpeedPotionBuff(byte key) =>
+            key == GameInput.RedPotionKey ? _redPotionBuff : _whitePotionBuff;
+
+        internal bool NeedsSpeedPotion(byte key, SpeedPotionSnapshot? snapshot, DateTime now)
         {
-            int target;
-            lock (_buffInputGate)
+            var buff = GetSpeedPotionBuff(key);
+            bool active = snapshot?.ActiveIds.Overlaps(buff.Values) == true;
+            if (active)
+                buff.RetryAfter = DateTime.MinValue;
+
+            string decision = snapshot switch
             {
-                if (_whitePotionTargetSpeed == 0 && runSpeed > 0)
-                    _whitePotionTargetSpeed = runSpeed;
-                target = _whitePotionTargetSpeed;
+                null => "buff slots unreadable",
+                _ when active => "buff active",
+                _ when !snapshot.HasFreeSlot => "buff slots full",
+                _ when now < buff.RetryAfter => "waiting to retry",
+                _ when buff.Values.Count == 0 => "learning needed",
+                _ => "buff missing"
+            };
+            if (buff.LastDecision != decision)
+            {
+                buff.LastDecision = decision;
+                _log($"[SpeedPot] Key {GameInput.FormatVirtualKey(key)} check: {decision}, " +
+                     $"expected={FormatPotionBuffIds(buff.Values)}, slots={FormatPotionBuffSlots(snapshot)}.");
             }
-            _log(runSpeed > 0
-                ? $"[SpeedPot] White potion run speed {before}->{runSpeed} after 1s, target={target}."
-                : $"[SpeedPot] White potion speed unreadable after 1s, target unchanged ({target}).");
+
+            return snapshot?.HasFreeSlot == true && !active && now >= buff.RetryAfter;
         }
 
-        internal bool CanUseSpeedPotion(byte key, int red, int white)
-        {
-            lock (_buffInputGate)
-            {
-                if (_speedPotionBindingMismatch || red < 0 || white < 0)
-                    return false;
+        private static string FormatPotionBuffSlots(SpeedPotionSnapshot? snapshot) =>
+            snapshot is null ? "unreadable" : $"[{string.Join(",", snapshot.Slots.Select(slot => $"{slot.Id}/{slot.RemainingSeconds:F1}s"))}]";
 
-                const int reserve = BotConstants.Repot.PotionSlotReserve;
-                // Confirm a key while a mistaken press cannot empty the other stack.
-                return key switch
-                {
-                    GameInput.RedPotionKey => red > reserve && (_redPotionKeyConfirmed || white == 0 || white > reserve),
-                    GameInput.WhitePotionKey => white > reserve && (_whitePotionKeyConfirmed || red == 0 || red > reserve),
-                    _ => false
-                };
+        private static string FormatPotionBuffIds(IEnumerable<uint> ids) => $"[{string.Join(",", ids)}]";
+
+        private static string FormatSpeedPotionCounts((short Red, short White)? counts) =>
+            counts is { } stock ? $"red={stock.Red}, white={stock.White}" : "unreadable";
+
+        internal async Task<(short Red, short White)?> WaitForSpeedPotionConsumptionAsync(
+            byte key, (short Red, short White) before, Func<int, CancellationToken, Task> delay, CancellationToken token)
+        {
+            const int pollMs = 100;
+            const int maximumWaitMs = 3_000;
+            bool redKey = key == GameInput.RedPotionKey;
+            int elapsed = BotConstants.SpeedPotion.BuffConfirmationDelayMs;
+            await delay(elapsed, token);
+
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var after = ReadSpeedPotionCounts();
+                if (elapsed >= maximumWaitMs ||
+                    after is { } counts && (redKey ? counts.Red < before.Red : counts.White < before.White))
+                    return after;
+
+                await delay(pollMs, token);
+                elapsed += pollMs;
             }
         }
 
-        internal bool ObserveSpeedPotionConsumption(byte key, bool redConsumed, bool whiteConsumed)
+        internal bool RecordSpeedPotionAttempt(byte key, string source, SpeedPotionSnapshot before,
+            (short Red, short White) stockBefore, (short Red, short White)? stockAfter, DateTime now)
         {
-            lock (_buffInputGate)
-            {
-                bool redKey = key == GameInput.RedPotionKey;
-                if (redKey ? whiteConsumed : redConsumed)
-                {
-                    _speedPotionBindingMismatch = true;
-                }
-                else if (redKey)
-                {
-                    _redPotionKeyConfirmed |= redConsumed;
-                }
-                else
-                {
-                    _whitePotionKeyConfirmed |= whiteConsumed;
-                }
+            var after = ReadSpeedPotionSnapshot();
+            _log($"[SpeedPot] {source} key {GameInput.FormatVirtualKey(key)} result: " +
+                 $"stock before=({FormatSpeedPotionCounts(stockBefore)}), after=({FormatSpeedPotionCounts(stockAfter)}), " +
+                 $"slots before={FormatPotionBuffSlots(before)}, after={FormatPotionBuffSlots(after)}.");
 
-                if (!_speedPotionBindingMismatch)
-                    return true;
+            if (after is not null && after.HolderAddress != before.HolderAddress)
+            {
+                var buff = GetSpeedPotionBuff(key);
+                buff.RetryAfter = now + BotConstants.AutoBuff.RetryDelay;
+                _log($"[SpeedPot] Buff slot holder changed from 0x{before.HolderAddress:X} to 0x{after.HolderAddress:X} during the key press. Result discarded.");
+                return false;
             }
 
-            _log($"[SpeedPot] Key {GameInput.FormatVirtualKey(key)} consumed the wrong potion. Set key 6 to red and key 7 to white in the game and reconnect the bot. Automatic speed potions are paused for this attachment.");
-            return false;
+            bool consumed = stockAfter is { } counts && (key == GameInput.RedPotionKey
+                ? counts.Red < stockBefore.Red
+                : counts.White < stockBefore.White);
+            RecordSpeedPotionBuff(key, before, after, consumed, now);
+            return consumed;
+        }
+
+        private void RecordSpeedPotionBuff(byte key, SpeedPotionSnapshot before,
+            SpeedPotionSnapshot? after, bool consumed, DateTime now)
+        {
+            var buff = GetSpeedPotionBuff(key);
+            var label = GameInput.FormatVirtualKey(key);
+            // An already-active variant may keep its ID when the game resets its timer.
+            const float refreshThresholdSeconds = 1f;
+            uint[] changed = after?.Slots
+                .Where(slot => slot.IsActive && !before.Slots.Any(previous =>
+                    previous.IsActive && previous.Id == slot.Id &&
+                    previous.RemainingSeconds + refreshThresholdSeconds >= slot.RemainingSeconds))
+                .Select(slot => slot.Id).Distinct().ToArray() ?? [];
+            if (consumed && changed.Length == 1 && !_redPotionBuff.Values.Contains(changed[0]) &&
+                !_whitePotionBuff.Values.Contains(changed[0]))
+            {
+                buff.Values.Add(changed[0]);
+                buff.RetryAfter = DateTime.MinValue;
+                _log($"[SpeedPot] Learned buff for key {label}: value={changed[0]}.");
+                return;
+            }
+
+            if (after?.ActiveIds.Overlaps(buff.Values) == true)
+            {
+                buff.RetryAfter = DateTime.MinValue;
+                _log($"[SpeedPot] Key {label} buff confirmed: active={FormatPotionBuffIds(after.ActiveIds.Intersect(buff.Values))}.");
+                return;
+            }
+            buff.RetryAfter = now + BotConstants.AutoBuff.RetryDelay;
+            _log($"[SpeedPot] Key {label} buff unconfirmed: expected={FormatPotionBuffIds(buff.Values)}, " +
+                 $"consumptionConfirmed={consumed}, newOrRefreshed=[{string.Join(",", changed)}]. " +
+                 $"Retrying in {BotConstants.AutoBuff.RetryDelay.TotalSeconds:F0}s.");
+        }
+
+        internal static bool CanUseSpeedPotion(byte key, int red, int white)
+        {
+            const int reserve = BotConstants.Repot.PotionSlotReserve;
+            return key switch
+            {
+                GameInput.RedPotionKey => red > reserve,
+                GameInput.WhitePotionKey => white > reserve,
+                _ => false
+            };
         }
 
         internal bool TryReserveSpeedPotionRebuff()
@@ -210,14 +268,11 @@ namespace DriverScanTester.Services
         }
 
         // A press holds a reservation for its full synchronous send.
-        internal bool TryExecuteSpeedPotionInput(Action send, Func<DateTime> utcNow, int? runSpeedBeforeUse = null)
+        internal bool TryExecuteSpeedPotionInput(Action send, Func<DateTime> utcNow)
         {
             lock (_buffInputGate)
             {
                 if (_autoBuffInputReserved)
-                    return false;
-
-                if (runSpeedBeforeUse is int before && !ShouldUseWhitePotion(before))
                     return false;
 
                 _speedPotionInputsInProgress++;
@@ -1517,6 +1572,110 @@ namespace DriverScanTester.Services
             }
 
             return true;
+        }
+
+        internal readonly record struct SpeedPotionSlot(short SpellValue, uint Id, float RemainingSeconds)
+        {
+            internal bool IsActive => Id is not (0 or uint.MaxValue) &&
+                float.IsFinite(RemainingSeconds) && RemainingSeconds > 0;
+        }
+
+        internal sealed class SpeedPotionSnapshot(ulong holderAddress, SpeedPotionSlot[] slots)
+        {
+            internal ulong HolderAddress { get; } = holderAddress;
+            internal SpeedPotionSlot[] Slots { get; } = slots;
+            internal HashSet<uint> ActiveIds { get; } = slots.Where(slot => slot.IsActive).Select(slot => slot.Id).ToHashSet();
+            internal bool HasFreeSlot { get; } = slots.Any(slot => slot.SpellValue == 0 && !slot.IsActive);
+        }
+
+        internal SpeedPotionSnapshot? ReadSpeedPotionSnapshot()
+        {
+            ulong uiWindow = GetUiWindowAddress();
+            if (uiWindow == 0)
+                return null;
+
+            ulong buffHolder = ReadPointer(uiWindow + (ulong)BuffSlotsPtrOffset);
+            if (buffHolder == 0)
+                return null;
+
+            const int idOffset = BotConstants.MemoryOffsets.TimedBuffIdOffset;
+            const int timeOffset = BotConstants.MemoryOffsets.TimedBuffRemainingSecondsOffset;
+            var slots = new SpeedPotionSlot[BotConstants.MemoryOffsets.BuffSlotCount];
+            var bytes = new byte[timeOffset + sizeof(float)];
+            for (int i = 0; i < slots.Length; i++)
+            {
+                ulong address = buffHolder + (ulong)(FirstBuffSlotOffset + i * BuffSlotSize);
+                if (!_read(_pid, address, bytes, out uint bytesRead) || bytesRead != bytes.Length)
+                    return null;
+
+                slots[i] = new SpeedPotionSlot(BitConverter.ToInt16(bytes, 0), BitConverter.ToUInt32(bytes, idOffset),
+                    BitConverter.ToSingle(bytes, timeOffset));
+            }
+
+            return new SpeedPotionSnapshot(buffHolder, slots);
+        }
+
+        private const int BuffSlotScanRadius = 100;
+        internal sealed record BuffSlotNeighborhood(ulong StartAddress, byte[] Bytes);
+
+        internal BuffSlotNeighborhood? ReadBuffSlotNeighborhood()
+        {
+            ulong uiWindow = GetUiWindowAddress();
+            if (uiWindow == 0)
+                return null;
+
+            ulong buffHolder = ReadPointer(uiWindow + (ulong)BuffSlotsPtrOffset);
+            if (buffHolder == 0)
+                return null;
+
+            // The six windows overlap. Read their union, including the 16-bit value
+            // whose start address is 100 bytes after the last known slot.
+            int length = (BotConstants.MemoryOffsets.BuffSlotCount - 1) * BuffSlotSize
+                         + 2 * BuffSlotScanRadius + sizeof(short);
+            ulong start = buffHolder + (ulong)(FirstBuffSlotOffset - BuffSlotScanRadius);
+            var bytes = new byte[length];
+            if (!_read(_pid, start, bytes, out uint bytesRead) || bytesRead != bytes.Length)
+                return null;
+
+            return new BuffSlotNeighborhood(start, bytes);
+        }
+
+        internal void LogBuffSlotNeighborhoodChanges(byte key, BuffSlotNeighborhood? before)
+        {
+            string prefix = $"[SpeedPot Scan] Key {GameInput.FormatVirtualKey(key)}";
+            var after = ReadBuffSlotNeighborhood();
+            if (before is null || after is null)
+            {
+                _log($"{prefix} ±{BuffSlotScanRadius} bytes: sample unreadable " +
+                     $"(before={before is not null}, after={after is not null}).");
+                return;
+            }
+
+            if (before.StartAddress != after.StartAddress)
+            {
+                _log($"{prefix} buff region moved from 0x{before.StartAddress:X} to 0x{after.StartAddress:X}. Comparison skipped.");
+                return;
+            }
+
+            int changed = 0;
+            for (int i = 0; i < before.Bytes.Length; i += sizeof(short))
+            {
+                ushort previous = BitConverter.ToUInt16(before.Bytes, i);
+                ushort current = BitConverter.ToUInt16(after.Bytes, i);
+                if (previous == current)
+                    continue;
+
+                int relative = i - BuffSlotScanRadius;
+                int slot = Math.Clamp((relative + BuffSlotSize / 2) / BuffSlotSize,
+                    0, BotConstants.MemoryOffsets.BuffSlotCount - 1);
+                int offset = relative - slot * BuffSlotSize;
+                _log($"{prefix} 0x{before.StartAddress + (ulong)i:X} slot {slot + 1} " +
+                     $"offset {offset:+0;-0;0} bytes: {previous}→{current} (0x{previous:X4}→0x{current:X4}).");
+                changed++;
+            }
+
+            ulong end = before.StartAddress + (ulong)before.Bytes.Length - 1;
+            _log($"{prefix} ±{BuffSlotScanRadius} bytes, 0x{before.StartAddress:X}–0x{end:X}: {changed} changed 16-bit values.");
         }
 
         public bool IsInventoryOpen()

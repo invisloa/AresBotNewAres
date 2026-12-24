@@ -19,7 +19,7 @@ namespace DriverScanTester.Tests
         {
             "_lastNonIdleActionTime",
             "_lastMoveModeTabTime",
-            "_lastAttackSpeedCheck",
+            "_nextSpeedPotionCheck",
             "_combatIdleStartTime",
             "_lastManaChangeAt",
             "_lastCombatPosChangeAt"

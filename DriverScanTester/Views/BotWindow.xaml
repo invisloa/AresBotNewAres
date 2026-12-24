@@ -223,6 +223,7 @@
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <Grid Grid.Row="0" Margin="0,0,0,7">
                                     <Grid.ColumnDefinitions>
@@ -234,7 +235,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="Profile:" FontWeight="Bold" VerticalAlignment="Center" Margin="2,0,6,0"/>
-                                    <ComboBox Grid.Column="1" ItemsSource="{Binding ProfileNames}"
+                                    <ComboBox x:Name="WorkflowProfileBox" Grid.Column="1" ItemsSource="{Binding ProfileNames}"
                                               SelectedItem="{Binding SelectedProfileName}"
                                               IsEditable="True" IsTextSearchEnabled="True" VerticalAlignment="Center"
                                               Margin="3,0"/>
@@ -347,6 +348,14 @@
                                         <TextBlock Text="{Binding ValidationText}" TextWrapping="Wrap" Foreground="#FF555D65" FontSize="11"/>
                                     </ScrollViewer>
                                 </Border>
+                                <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,5,0,0">
+                                    <Button Content="Default Profiles…" Click="OpenDefaultProfiles"
+                                            Style="{StaticResource SecondaryActionButtonStyle}"/>
+                                    <Button Content="Clear Selection" Click="ClearWorkflowProfile"
+                                            Style="{StaticResource SecondaryActionButtonStyle}"/>
+                                    <TextBlock Text="A blank selection uses the class and map default." VerticalAlignment="Center"
+                                               Margin="6,0,0,0" Foreground="#FF555D65"/>
+                                </StackPanel>
                             </Grid>
                         </GroupBox>
 
@@ -522,6 +531,20 @@
                                 </WrapPanel>
                                 <TextBlock Text="Runs the real loot pickup logic once: zooms the loot camera, captures the game client, scans pixels, probes the mouseover calibration and clicks the matching item. Stop the movement/loot bot and workflow first. Test-loot screenshots are saved to Screenshots/LootTest in the project (visible in Git Changes); details go to the Log tab."
                                            FontSize="10" Foreground="Gray" TextWrapping="Wrap" Margin="4,7,4,0"/>
+                            </StackPanel>
+                        </GroupBox>
+
+                        <GroupBox Header="Speed Potion Test" Margin="0,0,0,10" Padding="7">
+                            <StackPanel>
+                                <WrapPanel>
+                                    <Button Content="Test Red Pot (6)" Command="{Binding TestRedPotionCommand}"
+                                            Style="{StaticResource SecondaryActionButtonStyle}"/>
+                                    <Button Content="Test White Pot (7)" Command="{Binding TestWhitePotionCommand}"
+                                            Style="{StaticResource SecondaryActionButtonStyle}"/>
+                                </WrapPanel>
+                                <TextBlock Text="Stop the bot before testing. Each test presses the selected key once and may consume a potion. After confirmed consumption the next test waits up to 30 seconds. The Log tab shows potion counts, buff slots and changes within ±100 bytes of each slot."
+                                           FontSize="10" Foreground="Gray" TextWrapping="Wrap" Margin="4,7,4,0"/>
+                                <TextBlock Text="{Binding SpeedPotionTestStatus}" TextWrapping="Wrap" Margin="4,4,4,0"/>
                             </StackPanel>
                         </GroupBox>
 

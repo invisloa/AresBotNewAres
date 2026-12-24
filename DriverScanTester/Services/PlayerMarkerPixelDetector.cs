@@ -99,6 +99,14 @@ namespace DriverScanTester.Services
                 localCharacterExclusionRadius, allowClassEmblems, findBothFactions: false,
                 out candidate, out _);
 
+        internal PlayerMarkerCandidates FindCombatOtherPlayerMarkers(Bitmap frame) =>
+            FindOtherPlayerMarkers(
+                frame,
+                Rectangle.Empty,
+                GetCombatLocalCharacterAnchor(frame.Width, frame.Height),
+                GetCombatLocalCharacterExclusionRadius(frame.Height),
+                allowClassEmblems: true);
+
         public PlayerMarkerCandidates FindOtherPlayerMarkers(
             Bitmap bitmap,
             Rectangle lootCharacterExclusionArea,

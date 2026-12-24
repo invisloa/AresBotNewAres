@@ -9,8 +9,11 @@ namespace DriverScanTester.Services
     /// </summary>
     internal enum WeightDumpPotion
     {
-        /// <summary>Red (attack) on key 6 and white (movement) on key 7.</summary>
-        Buff = 0,
+        /// <summary>Red (attack) on key 6.</summary>
+        Red,
+
+        /// <summary>White (movement) on key 7.</summary>
+        White,
 
         /// <summary>Mana potions — key 2.</summary>
         Mana,
@@ -182,10 +185,11 @@ namespace DriverScanTester.Services
 
                     var (press, key) = keys[i];
                     counts = counts with { Red = current.Red, White = current.White };
-                    bool hasSurplus = key == GameInput.RedPotionKey
+                    bool redKey = key == GameInput.RedPotionKey;
+                    bool hasSurplus = redKey
                         ? counts.Red > BotConstants.Repot.LootPriorityWeightDumpKeepRedPotions
                         : counts.White > BotConstants.Repot.LootPriorityWeightDumpKeepWhitePotions;
-                    if (!hasSurplus || !_memoryService.CanUseSpeedPotion(key, counts.Red, counts.White))
+                    if (!hasSurplus || !GameMemoryService.CanUseSpeedPotion(key, counts.Red, counts.White))
                         continue;
 
                     PotionCounts before = counts;
@@ -194,17 +198,13 @@ namespace DriverScanTester.Services
                         return counts;
                     pressed = true;
                     presses++;
-                    counts = await WaitForConsumptionAsync(WeightDumpPotion.Buff, before, weight, token);
+                    var potion = redKey ? WeightDumpPotion.Red : WeightDumpPotion.White;
+                    counts = await WaitForConsumptionAsync(potion, before, weight, token);
                     if (_memoryService.ReadSpeedPotionCounts() is not { } after)
                         return counts;
 
                     counts = counts with { Red = after.Red, White = after.White };
-                    bool whiteConsumed = after.White < before.White;
-                    bool redConsumed = after.Red < before.Red;
-                    if (!_memoryService.ObserveSpeedPotionConsumption(key, redConsumed, whiteConsumed))
-                        return counts;
-
-                    if (whiteConsumed || redConsumed)
+                    if (HasConsumed(potion, before, counts))
                     {
                         stalledPresses[i] = 0;
                     }
@@ -228,8 +228,8 @@ namespace DriverScanTester.Services
 
         private async Task<PotionCounts> DumpHpAndManaAsync(PotionCounts counts, DateTime deadline, CancellationToken token)
         {
-            var presses = new int[3];
-            var stalls = new int[3];
+            var presses = new int[2];
+            var stalls = new int[2];
             while (true)
             {
                 var first = counts.Mana > counts.Hp ? WeightDumpPotion.Mana : WeightDumpPotion.Hp;
@@ -239,7 +239,7 @@ namespace DriverScanTester.Services
                 for (int i = 0; i <= firstCount; i++)
                 {
                     var potion = i < firstCount ? first : second;
-                    int index = (int)potion;
+                    int index = potion == WeightDumpPotion.Hp ? 0 : 1;
                     if (!IsAboveKeep(potion, counts) ||
                         presses[index] >= BotConstants.Repot.LootPriorityWeightDumpMaxPressesPerType ||
                         stalls[index] >= BotConstants.Repot.LootPriorityWeightDumpMaxStalledPresses)
@@ -290,13 +290,8 @@ namespace DriverScanTester.Services
             return current;
         }
 
-        private static bool HasConsumed(WeightDumpPotion potion, PotionCounts before, PotionCounts current)
-        {
-            if (potion == WeightDumpPotion.Buff)
-                return current.White < before.White || current.Red < before.Red;
-
-            return CountOf(potion, current) < CountOf(potion, before);
-        }
+        private static bool HasConsumed(WeightDumpPotion potion, PotionCounts before, PotionCounts current) =>
+            CountOf(potion, current) < CountOf(potion, before);
 
         private static bool IsAboveKeep(WeightDumpPotion potion, PotionCounts counts)
         {
@@ -312,6 +307,8 @@ namespace DriverScanTester.Services
         {
             return potion switch
             {
+                WeightDumpPotion.Red => counts.Red,
+                WeightDumpPotion.White => counts.White,
                 WeightDumpPotion.Mana => counts.Mana,
                 WeightDumpPotion.Hp => counts.Hp,
                 _ => 0
@@ -379,7 +376,6 @@ namespace DriverScanTester.Services
         {
             return potion switch
             {
-                WeightDumpPotion.Buff => "buff",
                 WeightDumpPotion.Mana => "mana",
                 WeightDumpPotion.Hp => "HP",
                 _ => "potion"

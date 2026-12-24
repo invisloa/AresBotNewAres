@@ -177,6 +177,7 @@ namespace DriverScanTester.ViewModels
                     OnPropertyChanged(nameof(SelectedDotOpeningClass));
                     OnPropertyChanged(nameof(DotOpeningEnabled));
                     OnPropertyChanged(nameof(DotOpeningInputsEnabled));
+                    OnPropertyChanged(nameof(DotOpeningSkillKey));
                     OnPropertyChanged(nameof(DotOpeningAttackDurationMs));
                     LoadAutoBuffs();
                     LoadProfileIntoEditor();
@@ -537,6 +538,7 @@ namespace DriverScanTester.ViewModels
                 if (!SetProperty(ref _selectedDotOpeningClass, value)) return;
                 OnPropertyChanged(nameof(DotOpeningEnabled));
                 OnPropertyChanged(nameof(DotOpeningInputsEnabled));
+                OnPropertyChanged(nameof(DotOpeningSkillKey));
                 OnPropertyChanged(nameof(DotOpeningAttackDurationMs));
             }
         }
@@ -570,6 +572,21 @@ namespace DriverScanTester.ViewModels
         /// values are not cleared and remain part of the profile.
         /// </summary>
         public bool DotOpeningInputsEnabled => CurrentProfile != null && DotOpeningEnabled;
+
+        public IReadOnlyList<int> DotOpeningSkillKeys { get; } = new[] { 3, 4 };
+
+        public int DotOpeningSkillKey
+        {
+            get => DisplayedDotOpeningSettings.SkillKey;
+            set
+            {
+                if (CurrentProfile == null || value is not (3 or 4) || DisplayedDotOpeningSettings.SkillKey == value)
+                    return;
+                GetOrCreateDisplayedDotOpeningSettings().SkillKey = value;
+                OnPropertyChanged();
+                RefreshAutoBuffKeyOptions();
+            }
+        }
 
         public int DotOpeningAttackDurationMs
         {

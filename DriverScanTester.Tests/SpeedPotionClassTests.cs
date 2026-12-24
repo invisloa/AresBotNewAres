@@ -70,9 +70,9 @@ namespace DriverScanTester.Tests
         {
             Assert.Equal(new MovementSystem.SpeedPotionPlan(false, true),
                 MovementSystem.PlanSpeedPotions(playerClass, Reserve, 10, true, true));
-            Assert.Equal(new MovementSystem.SpeedPotionPlan(false, false),
+            Assert.Equal(new MovementSystem.SpeedPotionPlan(true, false),
                 MovementSystem.PlanSpeedPotions(playerClass, 10, Reserve, true, true));
-            Assert.Equal(new MovementSystem.SpeedPotionPlan(true, true, WhiteFirst: true),
+            Assert.Equal(new MovementSystem.SpeedPotionPlan(true, true),
                 MovementSystem.PlanSpeedPotions(playerClass, Reserve + 1, Reserve + 1, true, true));
         }
 
@@ -110,57 +110,6 @@ namespace DriverScanTester.Tests
 
             memory.ClassValue = BotConstants.PlayerClassIds.Spear;
             Assert.Equal(PlayerClass.Spear, rig.ResolvePlayerClassForPotions());
-        }
-
-        // ── white potion trigger: run speed ──
-
-        [Theory]
-        [InlineData(128)]
-        [InlineData(179)]
-        [InlineData(205)]
-        public void MageTrigger_UsesAnyReadableSpeedForTheFirstComparison(byte speed)
-        {
-            var memory = new SpeedMemory { RunSpeed = speed };
-            var combat = new CombatHandler(_ => { });
-
-            Assert.True(combat.CheckRunSpeed(memory.Create()));
-            Assert.Equal(speed, combat.LastRunSpeed);
-        }
-
-        [Fact]
-        public void MageTrigger_UnreadableRunSpeedNeverSpamsTheWhitePotion()
-        {
-            var memory = new SpeedMemory { RunSpeedUnreadable = true };
-            var combat = new CombatHandler(_ => { });
-
-            Assert.False(combat.CheckRunSpeed(memory.Create()));
-            Assert.Equal(0, combat.LastRunSpeed);
-        }
-
-        [Fact]
-        public void MageTrigger_IsThrottledToTheSpeedPotionInterval()
-        {
-            GameMemoryService memory = new SpeedMemory().Create();
-            var combat = new CombatHandler(_ => { });
-
-            Assert.True(combat.CheckRunSpeed(memory));
-
-            // The check is throttled even while waiting to make the first comparison.
-            Assert.False(combat.CheckRunSpeed(memory));
-            Assert.False(combat.CheckRunSpeed(memory));
-        }
-
-        [Fact]
-        public void WhitePotionKeepsTheInitialTargetEvenWhenARefreshDoesNotRestoreIt()
-        {
-            GameMemoryService memory = new SpeedMemory { RunSpeed = 203 }.Create();
-            memory.RecordWhitePotionSpeed(162, 203);
-            memory.RecordWhitePotionSpeed(180, 180);
-            Assert.False(new CombatHandler(_ => { }).CheckRunSpeed(memory));
-            Assert.True(memory.ShouldUseWhitePotion(162));
-            Assert.True(memory.ShouldUseWhitePotion(180));
-            Assert.True(memory.ShouldUseWhitePotion(204));
-            Assert.False(memory.ShouldUseWhitePotion(0));
         }
 
         [Fact]

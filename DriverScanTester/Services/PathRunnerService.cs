@@ -173,6 +173,7 @@ namespace DriverScanTester.Services
                     copy[entry.Key] = new DotOpeningSettings
                     {
                         Enabled = entry.Value.Enabled,
+                        SkillKey = entry.Value.SkillKey,
                         AttackDurationMs = entry.Value.AttackDurationMs
                     };
                 }
