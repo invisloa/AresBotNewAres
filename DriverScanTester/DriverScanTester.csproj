@@ -20,6 +20,7 @@
     <Folder Include="Logs\" />
     <Folder Include="GemeRunSS\" />
     <Folder Include="Screenshots\Dead\" />
+    <Folder Include="Screenshots\Launcher\" />
     <Folder Include="Screenshots\LootTest\" />
     <Folder Include="Screenshots\LowHpPotions\" />
     <Folder Include="Screenshots\PlayerPixels\" />

@@ -18,6 +18,85 @@ namespace DriverScanTester.Tests
         private const ulong PlayerBase = 0x2468A000;
 
         [Fact]
+        public void SaleStatisticsDistinguishEmptySlotFromFailedRead()
+        {
+            var memory = new MemoryFixture();
+            memory.SetPlayerBase(PlayerBase);
+            ulong address = PlayerBase + (ulong)BotConstants.MemoryOffsets.SlotFirstSell + 6;
+            memory.Set(address, new byte[] { 0 });
+            var service = memory.CreateService();
+            Assert.Equal(0, service.ReadSellSlotCountOrNull(0));
+            memory.FailRead(address);
+            Assert.Null(service.ReadSellSlotCountOrNull(0));
+        }
+
+        [Fact]
+        public void LiveBalanceIncludesChangesBetweenSalesAndKeepsThemAcrossRestart()
+        {
+            var memory = new MemoryFixture();
+            memory.SetPlayerBase(PlayerBase);
+            var service = memory.CreateService();
+            var stats = new BotStatisticsService(samplerEnabled: false);
+            stats.BeginProfileMoney(service, 1000);
+            stats.UpdateMoney(1200);
+            memory.SetMoney(1350);
+            stats.PollProfileMoney();
+            Assert.Equal(350L, stats.MoneyChangeSinceProfileStart);
+            memory.SetMoney(1300);
+            stats.SampleMoney(service);
+            stats.SampleMoney(service);
+            stats.BeginProfileMoney(service, 1300);
+            memory.FailRead(PlayerBase + BotConstants.MemoryOffsets.MoneySegel);
+            stats.SampleMoney(service);
+            Assert.Equal(300L, stats.MoneyChangeSinceProfileStart);
+        }
+
+        [Fact]
+        public void LateReadAndStopFromOldProfileCannotOverwriteRestartedProfile()
+        {
+            var memory = new MemoryFixture();
+            memory.SetPlayerBase(PlayerBase);
+            memory.SetMoney(150);
+            var old = memory.CreateService();
+            var current = memory.CreateService();
+            var stats = new BotStatisticsService(samplerEnabled: false);
+            stats.BeginProfileMoney(old, 100);
+            Assert.Equal(50L, stats.SampleMoney(old));
+            memory.AfterBalanceRead = () => stats.BeginProfileMoney(current, null);
+            Assert.Null(stats.SampleMoney(old));
+            stats.EndProfileMoney(old);
+            memory.SetMoney(900);
+            Assert.Equal(50L, stats.SampleMoney(current));
+            memory.SetMoney(920);
+            Assert.Equal(70L, stats.SampleMoney(current));
+            stats.EndProfileMoney(current);
+            Assert.Null(stats.SampleMoney(current));
+        }
+
+        [Fact]
+        public void NewerSaleSampleWinsOverPendingPollAndPortalReadsAreIgnored()
+        {
+            var memory = new MemoryFixture();
+            memory.SetPlayerBase(PlayerBase);
+            memory.SetMoney(110);
+            var service = memory.CreateService();
+            var stats = new BotStatisticsService(samplerEnabled: false);
+            stats.BeginProfileMoney(service, 100);
+            memory.AfterBalanceRead = () =>
+            {
+                memory.SetMoney(140);
+                Assert.Equal(40L, stats.SampleMoney(service));
+            };
+            Assert.Null(stats.SampleMoney(service));
+            Assert.True(service.TryBeginPortalTraversal());
+            memory.SetMoney(0);
+            Assert.Null(stats.SampleMoney(service));
+            Assert.Equal(40L, stats.MoneyChangeSinceProfileStart);
+            service.EndPortalTraversal();
+            Assert.Equal(-100L, stats.SampleMoney(service));
+        }
+
+        [Fact]
         public void MoneySegelOffsetMatchesTheLockToolAddress()
         {
             Assert.Equal(0xEBCUL, BotConstants.MemoryOffsets.MoneySegel);
@@ -83,6 +162,7 @@ namespace DriverScanTester.Tests
             private readonly HashSet<ulong> _failedReads = new();
 
             public List<(ulong address, int length)> ReadRequests { get; } = new();
+            public Action? AfterBalanceRead { get; set; }
 
             public void Set(ulong address, byte[] value) => _memory[address] = value;
 
@@ -108,6 +188,12 @@ namespace DriverScanTester.Tests
 
                         Buffer.BlockCopy(value, 0, buffer, 0, buffer.Length);
                         bytesRead = (uint)buffer.Length;
+                        if (address == PlayerBase + BotConstants.MemoryOffsets.MoneySegel)
+                        {
+                            var callback = AfterBalanceRead;
+                            AfterBalanceRead = null;
+                            callback?.Invoke();
+                        }
                         return true;
                     };
 

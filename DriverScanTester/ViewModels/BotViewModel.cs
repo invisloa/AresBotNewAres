@@ -390,9 +390,7 @@ namespace DriverScanTester.ViewModels
         public int StatisticsItemsSold => _main.StatisticsItemsSold;
 
         /// <summary>
-        /// Read-only statistics: money ("segel") gained/lost since the current profile
-        /// started. The zero point is read at profile start and the value is refreshed
-        /// only after an item sell.
+        /// Net balance change accumulated across profile runs in this session.
         /// </summary>
         public string StatisticsMoneyChangeText => _main.StatisticsMoneyChangeText;
 

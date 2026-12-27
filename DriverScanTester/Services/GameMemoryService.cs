@@ -1417,7 +1417,7 @@ namespace DriverScanTester.Services
         /// Reads the money ("segel") 32-bit int from the player structure
         /// (<c>[Ares.exe + 0x489BC8] + 0xEBC</c>, lock-tool name: XMoneySegel,
         /// ValueType = CLong). The bot only observes the value: the difference between
-        /// the value at profile start and the value after each sell is what the
+        /// the value at profile start and the current balance is what the
         /// Statistics section shows.
         /// Returns false when the player pointer or the money value cannot be read, so a
         /// failed read is never reported as a real balance (0 would look like free money).
@@ -1799,11 +1799,14 @@ namespace DriverScanTester.Services
         /// Verified: [Ares.exe + 0x489BC8] + 0x10A0 → slot offset +6.
         /// </summary>
         public int TryGetSellSlotItemCount(int slotIndex)
+            => ReadSellSlotCountOrNull(slotIndex) ?? 0;
+
+        internal int? ReadSellSlotCountOrNull(int slotIndex)
         {
             ulong slotBase = TryGetInventorySlotBase();
-            if (slotBase == 0) return 0;
+            if (slotBase == 0) return null;
             ulong addr = slotBase + (ulong)(slotIndex * BotConstants.GameMagicValues.InventorySlotSize) + 6;
-            return ReadByte(addr);
+            return TryReadByte(addr, out byte count) ? count : null;
         }
 
         /// <summary>

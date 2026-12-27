@@ -254,7 +254,7 @@ namespace DriverScanTester.Services
             // Sum of every sellable item quantity in the inventory. The difference after
             // the run is exactly how many items were really sold: failed sell clicks
             // change nothing and slot reordering does not affect a sum.
-            int quantityBeforeSelling = TotalSellableInventoryQuantity();
+            int? quantityBeforeSelling = TotalSellableInventoryQuantity();
 
             try
             {
@@ -397,10 +397,10 @@ namespace DriverScanTester.Services
 
                 Thread.Sleep(InventoryTabSettleMs);
 
-                int quantityBefore = _memory.TryGetSellSlotItemCount(target.MemorySlot);
+                int? quantityBefore = _memory.ReadSellSlotCountOrNull(target.MemorySlot);
                 SellInventorySlotByMouse(realSlot, target);
                 Thread.Sleep(200);
-                RecordSoldQuantity(quantityBefore, _memory.TryGetSellSlotItemCount(target.MemorySlot));
+                RecordSoldQuantity(quantityBefore, _memory.ReadSellSlotCountOrNull(target.MemorySlot));
                 _log($"ItemSeller: Specific slot {realSlot} sell attempt finished.");
             }
             catch (Exception ex)
@@ -425,29 +425,33 @@ namespace DriverScanTester.Services
         /// before and after a sell run gives exactly how many items were really sold:
         /// failed sell clicks change nothing and slot reordering does not affect a sum.
         /// </summary>
-        private int TotalSellableInventoryQuantity()
+        private int? TotalSellableInventoryQuantity()
         {
-            int total = 0;
+            int? total = 0;
             for (int realSlot = FirstSellableRealSlotTab1; realSlot <= LastSellableRealSlotTab1; realSlot++)
-                total += _memory.TryGetSellSlotItemCount(RealInventorySlotToMemorySlot(realSlot));
+                total += _memory.ReadSellSlotCountOrNull(RealInventorySlotToMemorySlot(realSlot));
             for (int realSlot = FirstRealSlotTab2; realSlot <= LastRealSlotTab2; realSlot++)
-                total += _memory.TryGetSellSlotItemCount(RealInventorySlotToMemorySlot(realSlot));
+                total += _memory.ReadSellSlotCountOrNull(RealInventorySlotToMemorySlot(realSlot));
             return total;
         }
 
         /// <summary>Records the sold quantity of a sell run (or a single specific slot).</summary>
-        private void RecordSoldQuantity(int quantityBefore, int quantityAfter)
+        private void RecordSoldQuantity(int? quantityBefore, int? quantityAfter)
         {
+            if (!quantityBefore.HasValue || !quantityAfter.HasValue)
+            {
+                _log("ItemSeller: Incomplete inventory read. Skipping sold quantity update.");
+                RefreshMoneyProgress();
+                return;
+            }
             if (quantityAfter >= quantityBefore)
                 return;
 
-            int sold = quantityBefore - quantityAfter;
+            int sold = quantityBefore.Value - quantityAfter.Value;
             int total = BotStatisticsService.Instance.AddItemsSold(sold);
             _log($"ItemSeller: Sold {sold} item(s) — {total} item(s) sold in total this session.");
 
-            // The money ("segel") progress is refreshed here — on every sell only — so the
-            // panel keeps showing the difference against the profile start instead of a
-            // value that jumps around while the bot is fighting or looting.
+            // Show the sale immediately, before the next periodic sample.
             RefreshMoneyProgress();
         }
 
@@ -458,17 +462,9 @@ namespace DriverScanTester.Services
         /// </summary>
         private void RefreshMoneyProgress()
         {
-            if (!_memory.TryReadMoneySegel(out int money))
-            {
-                _log("ItemSeller: Money (segel) read failed — money progress not updated.");
-                return;
-            }
-
-            long? change = BotStatisticsService.Instance.UpdateMoney(money);
+            long? change = BotStatisticsService.Instance.SampleMoney(_memory);
             if (change.HasValue)
-                _log($"ItemSeller: Money now {money}; total since tracking started {change.Value:+#,0;-#,0;0}.");
-            else
-                _log($"ItemSeller: Money now {money}; no money zero point yet.");
+                _log($"ItemSeller: Total since tracking started {change.Value:+#,0;-#,0;0}.");
         }
 
         /// <summary>

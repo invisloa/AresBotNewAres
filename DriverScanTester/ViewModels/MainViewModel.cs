@@ -3905,7 +3905,7 @@ namespace DriverScanTester.ViewModels
         /// Money ("segel", <c>[Ares.exe + 0x489BC8] + 0xEBC</c>) gained/lost since money
         /// tracking started in this session (profile restarts and crash recoveries keep the
         /// running total). The zero point is read when the first profile starts and the value
-        /// is refreshed only after an item sell, never polled continuously.
+        /// is refreshed during the workflow, after sales and at shutdown.
         /// </summary>
         public string StatisticsMoneyChangeText => BotStatisticsService.Instance.MoneyChangeText;
 
@@ -3995,19 +3995,19 @@ namespace DriverScanTester.ViewModels
             // a crash recovery) only re-anchors that reference, so the money already shown
             // in the Statistics section is never thrown away.
             bool moneyBaselineRead = memoryService.TryReadMoneySegel(out int moneyAtProfileStart);
-            if (BotStatisticsService.Instance.HasMoneyBaseline)
+            bool hadBaseline = BotStatisticsService.Instance.HasMoneyBaseline;
+            BotStatisticsService.Instance.BeginProfileMoney(memoryService, moneyBaselineRead ? moneyAtProfileStart : null);
+            if (hadBaseline)
             {
-                BotStatisticsService.Instance.RebaseMoney(moneyBaselineRead ? moneyAtProfileStart : (int?)null);
                 AppendBotLog(moneyBaselineRead
                     ? $"Money zero point re-anchored at profile start: {moneyAtProfileStart}; total since tracking started {BotStatisticsService.FormatMoneyChange(BotStatisticsService.Instance.MoneyChangeSinceProfileStart)}."
-                    : "Money (segel) could not be read at profile start — the previous zero point and total are kept.");
+                    : "Money unavailable at restart. Keeping the total until the first successful read establishes the new balance.");
             }
             else
             {
-                BotStatisticsService.Instance.SetMoneyBaseline(moneyBaselineRead ? moneyAtProfileStart : (int?)null);
                 AppendBotLog(moneyBaselineRead
                     ? $"Money baseline captured at profile start: {moneyAtProfileStart}."
-                    : "Money baseline could not be read at profile start — it will be captured on the first sell.");
+                    : "Money baseline unavailable at profile start. Waiting for the first successful read.");
             }
 
             var repotSystem = new RepotSystem(memoryService, AppendBotLog, _wKeyCameraController);
@@ -4103,8 +4103,25 @@ namespace DriverScanTester.ViewModels
                     OnPropertyChanged(nameof(StatisticsCompletedCycles));
                 });
             };
-            _workflowCoordinator.OnStopped = () =>
+            BotWorkflowCoordinator coordinator = _workflowCoordinator;
+            coordinator.OnStopped = () =>
             {
+                // Include changes since the last poll without sampling a replacement client.
+                try
+                {
+                    if (ReferenceEquals(coordinator, _workflowCoordinator) && !IsGameRecoveryActive &&
+                        coordinator.CurrentPhase != BotPhase.Failed && !memoryService.IsPortalTraversalActive &&
+                        memoryService.TryGetAttackSpeed(out _))
+                        BotStatisticsService.Instance.SampleMoney(memoryService);
+                }
+                catch (Exception ex)
+                {
+                    AppendBotLog($"Final balance unavailable: {ex.Message}");
+                }
+                finally
+                {
+                    BotStatisticsService.Instance.EndProfileMoney(memoryService);
+                }
                 System.Windows.Application.Current?.Dispatcher?.Invoke(() =>
                 {
                     OnPropertyChanged(nameof(IsWorkflowRunning));
@@ -4113,7 +4130,6 @@ namespace DriverScanTester.ViewModels
                 StopGameConnectionMonitorIfIdle();
             };
 
-            BotWorkflowCoordinator coordinator = _workflowCoordinator;
             Task workflow = Task.Run(() => coordinator.StartAsync(startupToken, onStarted), startupToken);
             _workflowTask = workflow;
             StartGameConnectionMonitor(memoryService);
@@ -4318,6 +4334,10 @@ namespace DriverScanTester.ViewModels
                     if (memoryService != null && botRuntimeActive && !memoryService.IsPortalTraversalActive)
                     {
                         bool attackReadable = memoryService.TryGetAttackSpeed(out _);
+                        if (attackReadable && !monitorCts.IsCancellationRequested &&
+                            _workflowCoordinator?.IsRunning == true && !IsBotPaused)
+                            BotStatisticsService.Instance.PollProfileMoney();
+
                         if (!attackReadable && !attackReadFailureLogged)
                         {
                             AppendBotLog($"[ConnectionWatchdog] {attackDescription} is unreadable (\"?\"); starting the {BotConstants.Connection.AttackReadFailureTimeoutMs / 1000.0:F0}-second crash timeout.");

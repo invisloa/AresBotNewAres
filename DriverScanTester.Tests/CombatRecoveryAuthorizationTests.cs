@@ -12,6 +12,10 @@ using Xunit;
 
 namespace DriverScanTester.Tests
 {
+    // These tests measure real input deadlines and need an uncontended test worker.
+    [CollectionDefinition("Movement timing", DisableParallelization = true)]
+    public sealed class MovementTimingCollection { }
+
     /// <summary>
     /// Regression coverage for the combat-owned physical recovery authorization.
     ///
@@ -36,6 +40,7 @@ namespace DriverScanTester.Tests
     /// established convention of this project's tests). Player position and the selected
     /// target come from a stubbed memory reader.
     /// </summary>
+    [Collection("Movement timing")]
     public sealed class CombatRecoveryAuthorizationTests
     {
         private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;

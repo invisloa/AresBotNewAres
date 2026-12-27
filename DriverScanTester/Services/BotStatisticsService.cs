@@ -44,11 +44,15 @@ namespace DriverScanTester.Services
         private int _completedCycles;
 
         // Money ("segel") tracking: the value read when the profile started is the zero
-        // point; only the difference is shown and it is refreshed after every sell.
+        // point. Refresh during the workflow and immediately after each sale.
         // The accumulated difference survives a profile restart (crash recovery, manual
         // restart): a re-anchored zero point keeps the running total, otherwise every
         // recovered crash would silently erase the money earned so far.
         private readonly object _moneyGate = new object();
+        private GameMemoryService? _profileMemory;
+        private bool _awaitingProfileBalance;
+        private long _moneyReadSequence;
+        private long _lastAppliedRead;
         private long? _moneyAtProfileStart;
         private long? _moneyChangeSinceProfileStart;
 
@@ -187,8 +191,68 @@ namespace DriverScanTester.Services
             }
         }
 
+        internal void BeginProfileMoney(GameMemoryService memory, int? balance)
+        {
+            lock (_moneyGate)
+            {
+                _profileMemory = memory;
+                _awaitingProfileBalance = !balance.HasValue;
+                RebaseMoney(balance);
+            }
+        }
+
+        internal void EndProfileMoney(GameMemoryService memory)
+        {
+            lock (_moneyGate)
+            {
+                if (ReferenceEquals(memory, _profileMemory))
+                    _profileMemory = null;
+            }
+        }
+
+        // The connection monitor can switch to another bot's memory service.
+        // Keep the profile's own portal state and balance source together.
+        internal void PollProfileMoney()
+        {
+            GameMemoryService? memory;
+            lock (_moneyGate)
+                memory = _profileMemory;
+            if (memory != null)
+                SampleMoney(memory);
+        }
+
+        internal long? SampleMoney(GameMemoryService memory)
+        {
+            long sequence;
+            lock (_moneyGate)
+            {
+                if (!ReferenceEquals(memory, _profileMemory) || memory.IsPortalTraversalActive)
+                    return null;
+                sequence = ++_moneyReadSequence;
+            }
+
+            // Driver calls can finish out of order. Never hold the UI's lock during a read.
+            if (!memory.TryReadMoneySegel(out int money))
+                return null;
+
+            lock (_moneyGate)
+            {
+                if (!ReferenceEquals(memory, _profileMemory) || memory.IsPortalTraversalActive ||
+                    sequence <= _lastAppliedRead)
+                    return null;
+
+                _lastAppliedRead = sequence;
+                if (_awaitingProfileBalance)
+                {
+                    RebaseMoney(money);
+                    _awaitingProfileBalance = false;
+                }
+                return UpdateMoney(money);
+            }
+        }
+
         /// <summary>
-        /// Records the money value read after an item sell and returns the change since money
+        /// Records the current balance and returns the change since money
         /// tracking started. When no zero point was captured (read failed at start, or the
         /// bot was never started) the first reported value becomes the zero point, so the
         /// panel never shows money that was already there before tracking began.
@@ -216,6 +280,7 @@ namespace DriverScanTester.Services
             {
                 _moneyAtProfileStart = null;
                 _moneyChangeSinceProfileStart = null;
+                _lastAppliedRead = _moneyReadSequence;
             }
         }
 

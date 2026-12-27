@@ -16,6 +16,7 @@ namespace DriverScanTester.Tests
     /// coordinates as a wrong route start and teleported to town ~337 ms after entry.
     /// These tests exercise the real position synchronization state machine.
     /// </summary>
+    [Collection("Movement timing")]
     public sealed class PositionSynchronizationTests
     {
         private const BindingFlags PrivateStatic = BindingFlags.Static | BindingFlags.NonPublic;
