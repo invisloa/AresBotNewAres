@@ -316,10 +316,7 @@ namespace DriverScanTester.Services
                         // the window is still there right before clicking.
                         EnsureShopOpenForClick($"inventory tab {target.Tab} click");
 
-                        if (target.Tab == 1)
-                            OpenInventoryTab1();
-                        else
-                            OpenInventoryTab2();
+                        OpenInventoryTab(target.Tab);
 
                         currentOpenedTab = target.Tab;
                         Thread.Sleep(InventoryTabSettleMs);
@@ -365,7 +362,7 @@ namespace DriverScanTester.Services
                     int[] stalledTypes = progress.GetStalledTypes(remaining.Select(RealInventorySlotToMemorySlot));
                     if (stalledTypes.Length > 0)
                     {
-                        SellIgnoreList.Shared.Add(stalledTypes, _log);
+                        IgnoreFailedSales(stalledTypes);
                         _log($"ItemSeller: Added item type(s) {string.Join(", ", stalledTypes)} to the sell ignore list after repeated failed sales.");
                         noProgressPasses = 0;
                         continue;
@@ -390,10 +387,7 @@ namespace DriverScanTester.Services
                 var target = MapRealInventorySlotToTarget(realSlot);
 
                 // Ensure correct tab is open
-                if (target.Tab == 1)
-                    OpenInventoryTab1();
-                else
-                    OpenInventoryTab2();
+                OpenInventoryTab(target.Tab);
 
                 Thread.Sleep(InventoryTabSettleMs);
 
@@ -456,7 +450,7 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Reads the money ("segel") value at <c>[Ares.exe + 0x489BC8] + 0xEBC</c> and
+        /// Reads the money ("segel") value at <c>[Ares.exe + 0x493C58] + 0xEBC</c> and
         /// updates the total gained/lost since money tracking started (profile restarts keep
         /// the running total). A failed read leaves the last shown value untouched.
         /// </summary>
@@ -662,14 +656,31 @@ namespace DriverScanTester.Services
             return true;
         }
 
+        private static readonly Dictionary<int, int[]> CitySaleExceptions = new()
+        {
+            [MapKharon] = new[] { 9324 } // Vital Core
+        };
+
         private bool IsItemNotForSale(int itemType)
         {
-            foreach (var safeItem in BotConstants.GameMagicValues.ItemsNotForSale)
+            if (!BotConstants.GameMagicValues.ItemsNotForSale.Contains(itemType))
+                return SellIgnoreList.Shared.Contains(itemType);
+
+            int map = _memory.GetCurrentMap();
+            return !CitySaleExceptions.TryGetValue(map, out var exceptions)
+                || !exceptions.Contains(itemType)
+                || SellIgnoreList.ForMap(map).Contains(itemType);
+        }
+
+        private void IgnoreFailedSales(IEnumerable<int> types)
+        {
+            int map = _memory.GetCurrentMap();
+            foreach (var group in types.GroupBy(type =>
+                CitySaleExceptions.TryGetValue(map, out var exceptions) && exceptions.Contains(type)))
             {
-                if (itemType == safeItem)
-                    return true;
+                var list = group.Key ? SellIgnoreList.ForMap(map) : SellIgnoreList.Shared;
+                list.Add(group, _log);
             }
-            return SellIgnoreList.Shared.Contains(itemType);
         }
 
         private bool IsEventSnowmanItem(int itemType)
@@ -1115,9 +1126,19 @@ namespace DriverScanTester.Services
                 var target = MapRealInventorySlotToTarget(slot);
                 if (currentTab != target.Tab)
                 {
+                    // OpenInventoryTab already waits 50 ms after releasing the button.
                     OpenInventoryTab(target.Tab);
-                    currentTab = target.Tab;
+                    token.ThrowIfCancellationRequested();
+                    if (!CanTransferStorageSlot(slot))
+                        return false;
+
+                    MouseOperations.LeftClick();
                     await pause.PausableDelayAsync(InventoryTabSettleMs, token);
+
+                    for (int attempt = 0; attempt < 20 && !IsInventoryTabSelected(target.Tab); attempt++)
+                        await pause.PausableDelayAsync(50, token);
+
+                    currentTab = target.Tab;
                     token.ThrowIfCancellationRequested();
                 }
 
@@ -1129,30 +1150,19 @@ namespace DriverScanTester.Services
                     continue;
 
                 int itemType = inventory.ItemTypes[target.MemorySlot];
-                const int clicksPerPass = 3;
-                for (int click = 1; click <= clicksPerPass; click++)
-                {
-                    await pause.WaitIfPausedAsync(token);
-                    token.ThrowIfCancellationRequested();
-                    if (!CanTransferStorageSlot(slot))
-                        return false;
-                    if (!_memory.TryGetInventorySnapshot(out var current))
-                        return StorageDepositFailed($"Could not verify slot {slot} before click {click}.");
-                    if (current.ItemTypes[target.MemorySlot] != itemType || current.ItemCounts[target.MemorySlot] != count)
-                        break;
+                if (!IsInventoryTabSelected(target.Tab))
+                    return StorageDepositFailed($"Cannot confirm inventory tab {target.Tab} before transferring slot {slot}.");
 
-                    _log($"[Storage House] Right-clicking inventory slot {slot} (requested tab {target.Tab}, type={itemType}, count={count}, click={click}/{clicksPerPass}).");
-                    RightClickInventorySlot(target);
-                    bool changed = await WaitForStorageConditionAsync(
-                        () => _memory.TryGetInventorySnapshot(out var after) &&
-                              (after.ItemTypes[target.MemorySlot] != itemType ||
-                               after.ItemCounts[target.MemorySlot] != count),
-                        pause, token, timeoutMs: 2000);
-                    if (changed)
-                        break;
+                _log($"[Storage House] Right-clicking inventory slot {slot} (requested tab {target.Tab}, type={itemType}, count={count}).");
+                RightClickInventorySlot(target);
+                bool changed = await WaitForStorageConditionAsync(
+                    () => _memory.TryGetInventorySnapshot(out var after) &&
+                          (after.ItemTypes[target.MemorySlot] != itemType ||
+                           after.ItemCounts[target.MemorySlot] != count),
+                    pause, token, timeoutMs: 2000);
+                if (!changed)
+                    return StorageDepositFailed($"Slot {slot} unchanged after 2 seconds. Stopping to prevent a wrong-slot transfer.");
 
-                    _log($"[Storage House] Slot {slot} unchanged after click {click}/{clicksPerPass} and 2 seconds.");
-                }
             }
 
             await pause.PausableDelayAsync(200, token);
@@ -1228,7 +1238,7 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Checks for occupied slots below the first row of either inventory tab.
+        /// Checks for occupied slots outside the first row of the first inventory tab.
         /// </summary>
         internal RepotInventoryResult ScanInventoryForDeposit()
         {
@@ -1248,7 +1258,7 @@ namespace DriverScanTester.Services
 
             for (int realSlot = LastRealSlotTab2; realSlot >= 0; realSlot--)
             {
-                if (realSlot % VisualSlotsPerInventoryTab < InventoryColumns)
+                if (realSlot < InventoryColumns)
                     continue;
 
                 int memorySlot = RealInventorySlotToMemorySlot(realSlot);
@@ -1427,6 +1437,9 @@ namespace DriverScanTester.Services
             MouseOperations.MoveAndRightClickAbsolute(pos.X + winX, pos.Y + winY);
         }
 
+        private bool IsInventoryTabSelected(int tab) =>
+            _memory.TryGetCurrentInventoryTab(out int selected) && selected == tab - 1;
+
         private void OpenInventoryTab(int tab)
         {
             if (tab == 1)
@@ -1495,7 +1508,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// ACTIVE MouseOver NPC value compared against S_IsSellerPointed
-        /// (<c>[Ares.exe + 0x4883E8] + 0xC</c>) while the cursor sweeps the game window.
+        /// (<c>[Ares.exe + 0x492468] + 0xC</c>) while the cursor sweeps the game window.
         ///
         /// The ADDRESS CHAIN is stable, but the VALUE stored at that address is the hovered
         /// object's heap address/ID (see MouseOverValues_Log.txt), so it changes between game
@@ -1673,7 +1686,7 @@ namespace DriverScanTester.Services
                _memory.TryGetCameraVerticalLock(out short actualVerticalLock) && actualVerticalLock == expectedVerticalLock;
 
         /// <summary>
-        /// Reads the seller-mouseover int at <c>[Ares.exe + 0x4883E8] + 0xC</c>.
+        /// Reads the seller-mouseover int at <c>[Ares.exe + 0x492468] + 0xC</c>.
         /// 0 is treated as "not pointed" (also returned if the pointer chain fails).
         /// </summary>
         private int ReadIsSellerPointed()
@@ -2231,7 +2244,7 @@ namespace DriverScanTester.Services
             // fail fast instead of sweeping the whole time budget with an unusable chain.
             if (!_memory.TryReadIsSellerPointed(out _))
             {
-                failureReason = "the MouseOver buffer ([Ares.exe + 0x4883E8] + 0xC) could not be read";
+                failureReason = "the MouseOver buffer ([Ares.exe + 0x492468] + 0xC) could not be read";
                 _log($"[NPC Calibration] {failureReason} — slow discovery aborted.");
                 return false;
             }

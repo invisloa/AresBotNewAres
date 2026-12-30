@@ -354,7 +354,6 @@ namespace DriverScanTester.Services
         private bool _isWaypointSpecialRecoveryActive;
         private bool _waypointRepotRequested;
         private readonly CombatManaStallRecovery _combatManaStallRecovery = new();
-        private (float X, float Y)? _combatManaReverseStart;
         private WaypointMobRecovery? _waypointMobRecovery;
         private Waypoint? _activeSpecialRecoveryTarget;
         private bool _specialRecoveryAttempted;
@@ -416,7 +415,15 @@ namespace DriverScanTester.Services
         // State
         private Queue<Waypoint> _waypoints = new Queue<Waypoint>();
         private List<Waypoint> _initialPath = new List<Waypoint>();
-        private int _combatManaBacktrackWaypointsRemaining;
+        private int _failedAttackLastTarget;
+        private BotMode _failedAttackLootMode;
+        private int _failedAttackDistance;
+        private int _manaBacktrackPointsRemaining;
+        private bool _completeManaBacktrackOnReturn;
+        private volatile int _failedAttackPointsRemaining;
+        private bool _returningAfterFailedAttack => _manaBacktrackPointsRemaining > 0;
+        private bool _failedAttackNeedsUnstuck;
+        private bool FailedAttackTravelActive => _failedAttackPointsRemaining > 0;
         private Waypoint? _lastReachedWaypoint;
         private int _nextIndexAfterReturn = -1;
         // A return stays spent until the blocked point is actually reached,
@@ -539,6 +546,7 @@ namespace DriverScanTester.Services
         private int _combatGateTargetReleaseTargetId;
         private int _combatGateTargetReleaseClickCount;
         private DateTime _combatGateTargetReleaseRetryAtUtc = DateTime.MinValue;
+        private DateTime _combatGateTargetReadDeadlineUtc;
         private bool _combatGateTargetReleaseWaitLogged;
         private bool _combatGateTargetReleaseVerified;
 
@@ -598,7 +606,9 @@ namespace DriverScanTester.Services
                 {
                     value.ShouldWithholdPostKillNormalLoot = () =>
                         IsPostKillCloseMobCheckPending || _postKillNormalLootWithheld;
-                    value.ShouldIgnoreCombatTarget = _combatHandler.IsIgnoringStalledTarget;
+                    value.ShouldIgnoreCombatTarget = id => _combatHandler.IsIgnoringStalledTarget(id) ||
+                        (FailedAttackTravelActive && id == _failedAttackLastTarget);
+                    value.SuppressTargetCycle = () => FailedAttackTravelActive;
                 }
             }
         }
@@ -732,7 +742,7 @@ namespace DriverScanTester.Services
         /// </summary>
         internal bool IsMandatoryLootBarrierActive =>
             !IsAutomaticLootSuppressed &&
-            RequiresMandatoryLootBarrier(CurrentMode) && _lootBarrier.IsBlockingNavigation;
+            RequiresMandatoryLootBarrier(CurrentLootMode) && _lootBarrier.IsBlockingNavigation;
 
         /// <summary>
         /// Authoritative "loot owns movement/camera" condition for mob grouping: an active
@@ -772,12 +782,18 @@ namespace DriverScanTester.Services
         /// otherwise the current waypoint's mode). Empty queue defaults to OnlyMove.
         /// Thread-safe for parallel loot-task reads (defaults to OnlyMove on race).
         /// </summary>
-        public BotMode CurrentMode
+        public BotMode CurrentMode => FailedAttackTravelActive ? BotMode.OnlyMove : CurrentLootMode;
+
+        // The temporary return points suppress combat, but a pending scan still
+        // belongs to the waypoint where the attack started.
+        internal BotMode CurrentLootMode
         {
             get
             {
                 if (_movementDesyncActive)
                     return BotMode.OnlyMove;
+                if (FailedAttackTravelActive && _returningAfterFailedAttack)
+                    return _failedAttackLootMode;
 
                 try
                 {
@@ -2546,7 +2562,7 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            if (!RequiresMandatoryLootBarrier(CurrentMode))
+            if (!RequiresMandatoryLootBarrier(CurrentLootMode))
                 return;
 
             LootSystem? loot = LootSystemRef;
@@ -2640,7 +2656,7 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            if (!RequiresMandatoryLootBarrier(CurrentMode))
+            if (!RequiresMandatoryLootBarrier(CurrentLootMode))
             {
                 EndPostKillCloseMobCheck(releaseNormalLoot: false, $"mode changed to {CurrentMode}");
                 _postKillNormalLootWithheld = false;
@@ -2824,7 +2840,7 @@ namespace DriverScanTester.Services
             if (IsAutomaticLootSuppressed)
                 return false;
 
-            if (!RequiresMandatoryLootBarrier(CurrentMode))
+            if (!RequiresMandatoryLootBarrier(CurrentLootMode))
                 return false;
 
             if (!_lootBarrier.TryGetRequestId(out long requestId) ||
@@ -2886,7 +2902,7 @@ namespace DriverScanTester.Services
                 return false;
 
             if (IsAutomaticLootSuppressed ||
-                !RequiresMandatoryLootBarrier(CurrentMode) ||
+                !RequiresMandatoryLootBarrier(CurrentLootMode) ||
                 _gameUnresponsiveDetected || _isCityStuckFatal)
                 return false;
 
@@ -3048,6 +3064,7 @@ namespace DriverScanTester.Services
                 return;
 
             _combatGateTargetReleasePending = true;
+            _combatGateTargetReadDeadlineUtc = DateTime.UtcNow.AddSeconds(2);
             _combatGateTargetReleaseTargetId = targetId;
             _combatGateTargetReleaseClickCount = 0;
             _combatGateTargetReleaseRetryAtUtc = DateTime.MinValue;
@@ -3070,16 +3087,21 @@ namespace DriverScanTester.Services
                 return false;
 
             int targetId = _combatGateTargetReleaseTargetId;
-            int currentTargetId = _memoryService.GetSelectedTargetId();
-            CombatTargetValidation validation = ValidateCurrentTarget();
-            if (currentTargetId != targetId || validation.TargetId != targetId)
+            if (!_memoryService.TryGetSelectedTargetId(out int currentTargetId))
+                return WaitForTargetReleaseRead(targetId);
+            if (currentTargetId != targetId)
             {
                 CompleteCombatGateTargetRelease(targetId,
-                    $"selection changed to {currentTargetId}/{validation.Kind}", verified: true);
+                    $"selection changed to {currentTargetId}", verified: true);
                 return true;
             }
 
+            CombatTargetValidation validation = ValidateCurrentTarget();
+            if (validation.TargetId != targetId)
+                return WaitForTargetReleaseRead(targetId);
+
             DateTime now = DateTime.UtcNow;
+            _combatGateTargetReadDeadlineUtc = now.AddSeconds(2);
             if (_combatGateTargetReleaseRetryAtUtc != DateTime.MinValue &&
                 now < _combatGateTargetReleaseRetryAtUtc)
                 return false;
@@ -3112,22 +3134,30 @@ namespace DriverScanTester.Services
 
             _combatGateTargetReleaseClickCount++;
             _combatGateTargetReleaseWaitLogged = false;
-            int targetAfterClick = _memoryService.GetSelectedTargetId();
-            CombatTargetValidation afterClick = ValidateCurrentTarget();
-            if (targetAfterClick != targetId || afterClick.TargetId != targetId)
+            bool readAfterClick = _memoryService.TryGetSelectedTargetId(out int targetAfterClick);
+            if (readAfterClick && targetAfterClick != targetId)
             {
                 CompleteCombatGateTargetRelease(targetId,
-                    $"selection changed to {targetAfterClick}/{afterClick.Kind}", verified: true);
+                    $"selection changed to {targetAfterClick}", verified: true);
                 return true;
             }
 
-            if (_combatGateTargetReleaseClickCount < CombatGateTargetReleaseMaximumClicks)
+            if (!readAfterClick || _combatGateTargetReleaseClickCount < CombatGateTargetReleaseMaximumClicks)
             {
                 _combatGateTargetReleaseRetryAtUtc = DateTime.UtcNow.AddMilliseconds(CombatGateTargetReleaseRetryDelayMs);
                 return false;
             }
 
             CompleteCombatGateTargetRelease(targetId, "target still selected after bounded attempts", verified: false);
+            return true;
+        }
+
+        private bool WaitForTargetReleaseRead(int targetId)
+        {
+            if (DateTime.UtcNow < _combatGateTargetReadDeadlineUtc)
+                return false;
+
+            CompleteCombatGateTargetRelease(targetId, "selection could not be verified within two seconds", verified: false);
             return true;
         }
 
@@ -3502,7 +3532,7 @@ namespace DriverScanTester.Services
             // and its request. Resume that exact request even if the generic orphan
             // detection still sees queued work or stale combat bookkeeping.
             if (stalledRequestId > 0 && !IsAutomaticLootSuppressed &&
-                RequiresMandatoryLootBarrier(CurrentMode) &&
+                RequiresMandatoryLootBarrier(CurrentLootMode) &&
                 LootSystemRef?.RequestPostKillLootResume(stalledRequestId, "stalled combat target released") == true)
             {
                 _postKillNormalLootWithheld = false;
@@ -4195,7 +4225,7 @@ namespace DriverScanTester.Services
         {
             if (requestId <= 0 ||
                 IsAutomaticLootSuppressed ||
-                !RequiresMandatoryLootBarrier(CurrentMode) ||
+                !RequiresMandatoryLootBarrier(CurrentLootMode) ||
                 !_postKillNormalLootWithheld ||
                 _postKillCloseMobCheckActive ||
                 _combatGateTargetReleasePending)
@@ -4506,12 +4536,6 @@ namespace DriverScanTester.Services
             // transition and the host's next loot-loop tick.
             SynchronizeAutomaticLootPolicy();
             ApplyAutomaticLootDisabledPolicy();
-            if (!IsDotOpeningCombatMode(CurrentMode))
-            {
-                _combatManaStallRecovery.ResetObservations();
-                _combatManaReverseStart = null;
-            }
-
             _tickCount++;
 
             // The first-step turn holds A/D across ticks while W stays released. If the
@@ -4708,7 +4732,7 @@ namespace DriverScanTester.Services
             // not try to loot or attack. Every loot hold below is skipped so waypoint
             // movement is never suspended for a pickup/scan. Heal stays always on —
             // it is not a movement action and runs in its own HealManaSystem task.
-            bool moveOnlyActive = IsMoveOnlyActive;
+            bool moveOnlyActive = CurrentLootMode == BotMode.OnlyMove;
             if (moveOnlyActive)
             {
                 CancelDotOpening("OnlyMove mode");
@@ -5067,6 +5091,17 @@ namespace DriverScanTester.Services
             // CombatGate release helper, whose click reserves a route-return handoff.
             RefreshLootBarrier();
             ResumeOrphanedPostKillLootObligation(targetId, confirmedMonsterTarget);
+            if (FailedAttackTravelActive && _combatGateTargetReleasePending)
+            {
+                ProcessCombatGateTargetRelease(token);
+                return;
+            }
+            if (_failedAttackNeedsUnstuck)
+            {
+                _failedAttackNeedsUnstuck = false;
+                await StartCombatUnstuckAsync(currX, currY, token);
+                return;
+            }
             if (ObserveExpContextSearch(targetRead, targetId))
                 return;
             if (_postKillTargetReleaseId > 0)
@@ -5123,7 +5158,7 @@ namespace DriverScanTester.Services
             if (_waypoints.Count > 0)
             {
                 var currentWaypoint = _waypoints.Peek();
-                currentMode = _continueRouteWithoutCombat || _cotStalledAttackPosition.HasValue
+                currentMode = FailedAttackTravelActive || _continueRouteWithoutCombat || _cotStalledAttackPosition.HasValue
                     ? BotMode.OnlyMove
                     : currentWaypoint.Mode;
                 manhattanDistanceToTarget = GeometryUtils.ManhattanDistance(currX, currY, currentWaypoint.X, currentWaypoint.Y);
@@ -5252,7 +5287,7 @@ namespace DriverScanTester.Services
 
             _combatHandler.ResumeAfterExternalMovement();
 
-            if (await HandlePostKillRetargetRequestAsync(token))
+            if (!FailedAttackTravelActive && await HandlePostKillRetargetRequestAsync(token))
                 return;
 
             if (_combatRetargetCameraStage != CombatRetargetCameraStage.None)
@@ -5354,7 +5389,7 @@ namespace DriverScanTester.Services
                 currY,
                 () => ValidateCurrentTarget());
             if (_combatHandler.ManaConsumedOnCurrentTarget)
-                _combatManaStallRecovery.Reset();
+                ResetFailedAttackHistory();
             if (targetValidation.AttackAllowed && _isSkillThreeHeld && _attackRetryTargetId == targetId &&
                 manaSpendCount != _combatHandler.VerifiedAttackManaSpendCount)
                 RecordExpContextCombat(targetId);
@@ -5362,11 +5397,15 @@ namespace DriverScanTester.Services
             // During a return that never established an attack, this cannot prove a kill.
             if (combatAction == CombatAction.TabAfterKill && SkipStalledExpContextTarget(targetId))
                 return;
-            if (_isSkillThreeHeld && _combatHandler.StalledTargetWithoutMana is > 0 and var stalledTarget &&
-                IsGameClientForegroundForRecovery() &&
-                _memoryService.TryGetSelectedTargetId(out int selectedTarget) && selectedTarget == stalledTarget &&
-                TryHandleCombatManaStall(stalledTarget, token))
+            if (confirmedMonsterTarget && (combatAction is CombatAction.Unstuck or CombatAction.RepositionAndRetry) &&
+                IsGameClientForegroundForRecovery() && _memoryService.TryGetSelectedTargetId(out int selectedTarget) &&
+                selectedTarget == targetId &&
+                TryStartFailedAttackTravel(targetId, token,
+                    _isSkillThreeHeld && _combatHandler.StalledTargetWithoutMana == targetId))
+            {
+                _failedAttackNeedsUnstuck = FailedAttackTravelActive && combatAction == CombatAction.Unstuck;
                 return;
+            }
 
             if (confirmedMonsterTarget && TryContinueCotRouteAfterStalledAttack(combatAction, targetId, currX, currY))
             {
@@ -5804,7 +5843,7 @@ namespace DriverScanTester.Services
             // ── Route resync after combat ──
             // The resync request is preserved while loot is pending; this branch can only
             // run after the mandatory barrier released navigation.
-            if (_combatManaBacktrackWaypointsRemaining == 0 && CanRunRouteResyncAfterCombat(
+            if (!FailedAttackTravelActive && CanRunRouteResyncAfterCombat(
                     _routeResyncPendingAfterCombat,
                     !IsAutomaticLootSuppressed && _lootBarrier.IsBlockingNavigation))
             {
@@ -5878,9 +5917,9 @@ namespace DriverScanTester.Services
                     }
                 }
 
-                bool wasBacktracking = _combatManaBacktrackWaypointsRemaining > 0;
+                int returnPoints = _manaBacktrackPointsRemaining;
                 await AdvanceReachedWaypoints(legacyX, legacyY, token);
-                if (wasBacktracking && _combatManaBacktrackWaypointsRemaining == 0)
+                if (returnPoints != _manaBacktrackPointsRemaining)
                     return;
 
                 if (_goalReached)
@@ -5941,7 +5980,6 @@ namespace DriverScanTester.Services
                     !IsCombatRecoveryMovementStillValid())
                 {
                     _reverseDiagonalRecovery.Stop();
-                    _combatManaReverseStart = null;
                     EndCombatRecoveryMovement("authorization lost during recovery");
                     _isUnstuckRoutineActive = false;
                     ReleaseRecoveryOwnership("combat recovery authorization lost");
@@ -5957,9 +5995,6 @@ namespace DriverScanTester.Services
                         case RecoveryResult.InProgress:
                             return;
                         case RecoveryResult.Recovered:
-                            if (_combatManaReverseStart is { } combatStart)
-                                _combatManaStallRecovery.RecordReposition(GeometryUtils.Distance(combatStart.X, combatStart.Y, currX, currY));
-                            _combatManaReverseStart = null;
                             if (_combatRecoveryMovementAuthorized)
                             {
                                 // The barrier still blocks ordinary navigation, so the handoff
@@ -5985,7 +6020,6 @@ namespace DriverScanTester.Services
                             ResetActionStuckTracking();
                             return;
                         case RecoveryResult.Failed:
-                            _combatManaReverseStart = null;
                             EndCombatRecoveryMovement("ReverseDiagonal failed");
                             _isUnstuckRoutineActive = false;
                             ReleaseRecoveryOwnership("ReverseDiagonal failed");
@@ -6206,12 +6240,12 @@ namespace DriverScanTester.Services
                     }
 
                     ConfirmCotRouteMovement(x, y);
-                    if (!cotApproachPoint && _initialPath.Contains(target))
+                    if (!cotApproachPoint && !_returningAfterFailedAttack && _initialPath.Contains(target))
                     {
                         _lastReachedWaypoint = target;
                         _lastReachedRouteIndex = GetCurrentWaypointIndex(LoopPath && !IsClosedLoop() && !_loopForward);
                         _nextIndexAfterReturn = -1;
-                        reachedExpBase = TrailRecoveryEnabled && !isGhost && _combatManaBacktrackWaypointsRemaining == 0;
+                        reachedExpBase = TrailRecoveryEnabled && !isGhost;
                         if (reachedExpBase)
                             ClearExpTrail();
                         _waypointReturnsAttempted.Remove((target.X, target.Y));
@@ -6219,6 +6253,25 @@ namespace DriverScanTester.Services
                 }
 
                 _waypoints.Dequeue();
+                bool returnedAfterFailure = _returningAfterFailedAttack;
+                if (returnedAfterFailure)
+                {
+                    _manaBacktrackPointsRemaining--;
+                    if (_manaBacktrackPointsRemaining == 0 && _lastReachedWaypoint is { } anchor &&
+                        string.IsNullOrWhiteSpace(anchor.OnArrivalOperation) && TrailRecoveryEnabled)
+                        BeginExpTrail(anchor, currX, currY);
+                    if (_manaBacktrackPointsRemaining == 0 && _completeManaBacktrackOnReturn)
+                    {
+                        _combatManaStallRecovery.CompleteBacktrack();
+                        _completeManaBacktrackOnReturn = false;
+                    }
+                    StopMoving();
+                }
+                else if (FailedAttackTravelActive && !cotApproachPoint && !isGhost &&
+                         !target.IsOperationStep && _initialPath.Contains(target))
+                {
+                    _failedAttackPointsRemaining--;
+                }
                 if (_continueRouteWithoutCombat && !isGhost && !target.IsOperationStep && !cotApproachPoint)
                 {
                     _continueRouteWithoutCombat = false;
@@ -6228,14 +6281,6 @@ namespace DriverScanTester.Services
                 }
                 if (cotApproachPoint)
                     _cotApproachPointsRemaining--;
-                bool completedCombatManaBacktrack = _combatManaBacktrackWaypointsRemaining > 0 &&
-                    --_combatManaBacktrackWaypointsRemaining == 0;
-                if (completedCombatManaBacktrack)
-                {
-                    StopMoving();
-                    _combatManaStallRecovery.CompleteBacktrack();
-                    _log("[CombatRecovery] Backtrack complete. Resuming the route in its normal mode.");
-                }
                 // A consumed waypoint ends its leg; the next target must be able to apply
                 // its own start camera even when it repeats the same coordinates.
                 ClearStartCameraAngleApplication();
@@ -6276,13 +6321,17 @@ namespace DriverScanTester.Services
 
                 advanced = true;
 
-                if (completedCombatManaBacktrack)
+                if (returnedAfterFailure && _waypoints.Count > 0)
                     break;
 
                 if (_waypoints.Count == 0)
                 {
+                    if (!LoopPath || _initialPath.Count == 0)
+                        _failedAttackPointsRemaining = 0;
                     // Save the last waypoint's info BEFORE calling HandleEmpty,
                     // so standby mode knows its position, mode and AtkDis.
+                    if (returnedAfterFailure)
+                        target = _finalStandbyWaypoint;
                     _finalStandbyX = target.X;
                     _finalStandbyY = target.Y;
                     _finalStandbyMode = target.Mode;
@@ -6303,7 +6352,7 @@ namespace DriverScanTester.Services
 
                 // Remember the actual successor before combat can replace the queue.
                 // At a loop endpoint the queue already reflects the new direction.
-                if (!cotApproachPoint && !isGhost && _combatManaBacktrackWaypointsRemaining == 0 &&
+                if (!cotApproachPoint && !isGhost && !_returningAfterFailedAttack &&
                     _lastReachedWaypoint.HasValue && (target.IsOperationStep || target.Equals(_lastReachedWaypoint.Value)))
                     _nextIndexAfterReturn = GetCurrentWaypointIndex(LoopPath && !IsClosedLoop() && !_loopForward);
 
@@ -8506,15 +8555,18 @@ namespace DriverScanTester.Services
             _cotApproachPointsRemaining = 0;
             _cotStalledAttackPosition = null;
             _continueRouteWithoutCombat = false;
-
-            while (_combatManaBacktrackWaypointsRemaining > 0 && _waypoints.Count > 0)
+            if (!_movementDesyncActive)
             {
-                _waypoints.Dequeue();
-                _combatManaBacktrackWaypointsRemaining--;
+                while (_manaBacktrackPointsRemaining > 0 && _waypoints.Count > 0)
+                {
+                    _waypoints.Dequeue();
+                    _manaBacktrackPointsRemaining--;
+                }
+                _manaBacktrackPointsRemaining = 0;
+                _failedAttackNeedsUnstuck = false;
+                _failedAttackPointsRemaining = 0;
+                ResetFailedAttackHistory();
             }
-            _combatManaBacktrackWaypointsRemaining = 0;
-            _combatManaStallRecovery.Reset();
-            _combatManaReverseStart = null;
             CancelCombatGateWaypointReturn($"route reset: {reason}");
             CancelMobGrouping($"unstuck state reset: {reason}");
             _reverseDiagonalRecovery.Stop();
@@ -8870,7 +8922,8 @@ namespace DriverScanTester.Services
                 return;
             }
 
-            if (target.StuckRecoveryType is WaypointStuckRecoveryType.Default or WaypointStuckRecoveryType.ReturnToLastReachedWaypoint)
+            if (target.StuckRecoveryType is WaypointStuckRecoveryType.Default or WaypointStuckRecoveryType.ReturnToLastReachedWaypoint ||
+                (FailedAttackTravelActive && target.StuckRecoveryType == WaypointStuckRecoveryType.AttackMob))
             {
                 var fallbackPosition = await TryRetraceWaypointLegAsync((currX, currY), target, token);
                 if (fallbackPosition is { } position)
@@ -8978,7 +9031,7 @@ namespace DriverScanTester.Services
             _routeResyncPendingAfterCombat = false;
             _postCombatResumeWaypoint = null;
             if (_nextIndexAfterReturn < 0 || _nextIndexAfterReturn >= _initialPath.Count ||
-                _combatManaBacktrackWaypointsRemaining > 0 || _cotApproachPointsRemaining > 0)
+                _returningAfterFailedAttack || _cotApproachPointsRemaining > 0)
                 return target;
 
             if (RebuildWaypointQueueFromIndex(_nextIndexAfterReturn, target) == RouteResyncResult.Applied)
@@ -9289,7 +9342,6 @@ namespace DriverScanTester.Services
                 _reverseDiagonalRecovery.Start(currX, currY, target.X, target.Y,
                     _lastHealthyMoveBearingDeg != UnsetBearing ? _lastHealthyMoveBearingDeg : (float?)null,
                     _lastHealthyMoveTime, corner);
-                _combatManaReverseStart = null;
 
                 // Mark the unstuck routine as active: while it runs, the combat handler
                 // returns None (no TAB / no attack) and the route resync is skipped, so the
@@ -9406,8 +9458,6 @@ namespace DriverScanTester.Services
                     target.X == _navigationProgressTargetX && target.Y == _navigationProgressTargetY &&
                     GeometryUtils.Distance(currX, currY, previous.X, previous.Y) <= CotCornerRetryDistance;
                 StartReverseDiagonalRecovery(currX, currY, target, token, tryCorner: nearPreviousStuck);
-                if (_reverseDiagonalRecovery.IsActive)
-                    _combatManaReverseStart = (currX, currY);
             }
             finally
             {
@@ -9585,7 +9635,6 @@ namespace DriverScanTester.Services
             switch (result)
             {
                 case CombatRepositionResult.Moved:
-                    _combatManaStallRecovery.RecordReposition(displacement);
                     _log($"[Combat] Reposition confirmed by {displacement:F2} units of real displacement — {report}.");
                     break;
 
@@ -9677,140 +9726,155 @@ namespace DriverScanTester.Services
             await RepositionAndRetryAttack(currX, currY, token);
         }
 
-        private bool TryHandleCombatManaStall(int targetId, CancellationToken token)
+        private void ObserveFailedAttackTarget(int targetId)
         {
-            if (token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0 || _memoryService.GetIsInCity())
-                return false;
+            if (_failedAttackLastTarget != targetId)
+            {
+                _failedAttackLastTarget = targetId;
+                _failedAttackDistance = 0;
+            }
+        }
 
-            bool stalledOnTwoTargets = _combatManaStallRecovery.RecordStalledAttack(targetId);
-            _log($"[CombatRecovery] No mana drop on target {targetId}. " +
-                 $"verified repositions={_combatManaStallRecovery.Repositions}, " +
-                 $"distinct stalled targets={_combatManaStallRecovery.StalledTargets}/{CombatManaStallRecovery.RequiredTargets}.");
+        private void ResetFailedAttackHistory()
+        {
+            _failedAttackLastTarget = 0;
+            _failedAttackDistance = 0;
+            _completeManaBacktrackOnReturn = false;
+            _combatManaStallRecovery.Reset();
+        }
+
+        private bool HandleManaStall(int targetId, out bool backtrack)
+        {
+            backtrack = false;
+            bool twoTargets = _combatManaStallRecovery.RecordStalledAttack(targetId);
             if (_combatManaStallRecovery.ConsecutiveStallsOnTarget >= 2)
             {
                 _combatHandler.IgnoreStalledTarget(targetId);
                 _combatManaStallRecovery.ResetObservations();
-                _repositionRetryCount = 0;
-                _lastRepositionPos = null;
-                CancelDotOpening("target ignored after repeated attack stall");
-                ReleaseCombatKeys();
-                _combatHandler.ResetState();
-                ClearCombatRetargetSearch();
                 _log($"[CombatRecovery] Ignoring target {targetId} for 60 seconds after two attacks without a verified mana drop.");
-
-                RefreshLootBarrier();
-                if (_lootBarrier.Reason == LootBarrierReason.PostKill && _lootBarrier.Phase == LootBarrierPhase.Deferred)
-                {
-                    EndPostKillCloseMobCheck(releaseNormalLoot: true, "stalled target ignored");
-                    _postKillNormalLootWithheld = false;
-                    LootSystemRef?.RequestPostKillLootResume(_lootBarrier.RequestId, "stalled target ignored");
-                }
-                return true;
             }
-
-            if (SkipStalledExpContextTarget(targetId))
-                return true;
-            if (!stalledOnTwoTargets || InternalRepotEnabled)
-                return false;
-
-            if (!_combatManaStallRecovery.BacktrackCompleted)
+            else if (twoTargets && !InternalRepotEnabled && !ExpContextReturnActive)
             {
-                if (TryStartCombatManaBacktrack())
+                if (_combatManaStallRecovery.BacktrackCompleted)
+                {
+                    _log("[CombatRecovery] No mana drop on two distinct targets after backtrack. Requesting Repot.");
+                    ClearExpTrail();
+                    _waypointRepotRequested = true;
+                    CaptureStuckScreenshot();
+                    CancelDotOpening("combat mana stall requested Repot");
+                    ReleaseCombatKeys();
+                    StopMoving();
                     return true;
+                }
 
-                _log("[CombatRecovery] No earlier waypoint on this route leg is available for a backtrack.");
-                _combatManaStallRecovery.ResetObservations();
-                return false;
+                backtrack = true;
             }
 
-            _log($"[CombatRecovery] No mana drop on {CombatManaStallRecovery.RequiredTargets} distinct targets after " +
-                 "the OnlyMove backtrack. Requesting Repot.");
-            ClearExpTrail();
-            _waypointRepotRequested = true;
-            CaptureStuckScreenshot();
-            CancelDotOpening("combat mana stall requested Repot");
-            ReleaseCombatKeys();
-            StopMoving();
-            return true;
+            return false;
         }
 
-        private bool TryStartCombatManaBacktrack()
+        private bool TryStartFailedAttackTravel(int targetId, CancellationToken token, bool verifiedManaStall)
         {
-            bool goBackward = LoopPath && !IsClosedLoop() && !_loopForward;
-            int currentIndex = _finalStandbyActive
-                ? _initialPath.IndexOf(_finalStandbyWaypoint)
-                : GetCurrentWaypointIndex(goBackward);
-            if (currentIndex < 0)
+            if (targetId <= 0 || token.IsCancellationRequested || Volatile.Read(ref _stopRequested) != 0 ||
+                _memoryService.GetIsInCity() || (!_finalStandbyActive && _waypoints.Count == 0))
                 return false;
 
-            const int backtrackWaypointCount = 2;
-            int previousIndexStep = goBackward ? 1 : -1;
-            var previousWaypoints = new List<Waypoint>(backtrackWaypointCount);
-            for (int step = 1; step <= backtrackWaypointCount; step++)
-            {
-                int index = currentIndex + step * previousIndexStep;
-                if (index < 0 || index >= _initialPath.Count)
-                    break;
+            bool backtrack = false;
+            if (verifiedManaStall && HandleManaStall(targetId, out backtrack))
+                return true;
 
-                Waypoint previous = _initialPath[index];
-                // Never backtrack across an operation that may have changed the map or
-                // require executing it again from the opposite direction.
-                if (previous.IsOperationStep || !string.IsNullOrWhiteSpace(previous.OnArrivalOperation))
-                    break;
-
-                previousWaypoints.Add(previous);
-            }
-            if (previousWaypoints.Count == 0)
-                return false;
-
-            CancelDotOpening("combat mana backtrack");
-            CancelMobGrouping("combat mana backtrack");
+            ObserveFailedAttackTarget(targetId);
+            _failedAttackDistance = Math.Max(2, _failedAttackDistance + 1);
+            _failedAttackLootMode = CurrentLootMode;
+            _failedAttackPointsRemaining = _failedAttackDistance;
+            ClearExpTrail();
+            _fightTrail = null;
+            _expCombatContext.ResetSearch();
+            if (ExpContextReturnActive)
+                ResetExpCombatContext();
+            CancelDotOpening("failed attack");
+            CancelMobGrouping("failed attack");
             StopMoving();
             ResetCombatStateForWaypointChange();
-            ResetSpecialRecoveryAttempt();
+            ClearCombatRetargetSearch();
+            ClearCombatGateTargetSuppression();
+            ResetNavigationProgressTracking();
             ResetBearingState();
             ClearStartCameraAngleApplication();
-            ResetActionStuckTracking();
-            ResetNavigationProgressTracking();
             _routeResyncPendingAfterCombat = false;
             _repositionRetryCount = 0;
             _lastRepositionPos = null;
-            _consecutiveStuckAttempts = 0;
-            _lastStuckAttemptPos = null;
-
-            var retreatRoute = new Queue<Waypoint>();
-            foreach (Waypoint previous in previousWaypoints)
-            {
-                Waypoint retreat = previous;
-                retreat.Mode = BotMode.OnlyMove;
-                retreat.StartCameraAngleBits = null;
-                retreat.StuckRecoveryType = WaypointStuckRecoveryType.Default;
-                retreatRoute.Enqueue(retreat);
-            }
-
-            // Once at the retreat destination, retrace the same bends in the
-            // original mode and then continue the unconsumed portion of the route.
-            for (int i = previousWaypoints.Count - 2; i >= 0; i--)
-                retreatRoute.Enqueue(previousWaypoints[i]);
-            foreach (Waypoint waypoint in _waypoints)
-                retreatRoute.Enqueue(waypoint);
-            if (_finalStandbyActive)
-            {
-                Waypoint returnToStandby = _finalStandbyWaypoint;
-                returnToStandby.OnArrivalOperation = string.Empty;
-                retreatRoute.Enqueue(returnToStandby);
-                _finalStandbyActive = false;
-            }
-
-            _waypoints = retreatRoute;
-            _combatManaBacktrackWaypointsRemaining = previousWaypoints.Count;
             _initialResyncDone = true;
-            RearmInitialHeadingAlignment("combat mana backtrack");
-            RefreshLootBarrier();
-            Waypoint destination = previousWaypoints[^1];
-            _log($"[CombatRecovery] No mana drop on {CombatManaStallRecovery.RequiredTargets} distinct targets. " +
-                 $"Backtracking {previousWaypoints.Count} waypoint(s) in OnlyMove to ({destination.X:F1},{destination.Y:F1}).");
+            RearmInitialHeadingAlignment("failed attack");
+
+            QueueFailedAttackReturn(backtrack);
+            if (_lootBarrier.Reason == LootBarrierReason.PostKill && _lootBarrier.Phase == LootBarrierPhase.Deferred)
+            {
+                _postKillNormalLootWithheld = false;
+                LootSystemRef?.RequestPostKillLootResume(_lootBarrier.RequestId, "failed attack");
+            }
+
+            _log($"[CombatRecovery] Failed attack on {targetId}. Returning to the route, then moving {_failedAttackDistance} waypoints without TAB.");
+            BeginCombatGateTargetRelease(targetId);
+            ProcessCombatGateTargetRelease(token);
             return true;
+        }
+
+        private void QueueFailedAttackReturn(bool backtrack)
+        {
+            Waypoint? anchor = _finalStandbyActive ? _finalStandbyWaypoint : _lastReachedWaypoint;
+            Waypoint? earlier = null;
+            if (backtrack && !_finalStandbyActive)
+            {
+                bool backward = LoopPath && !IsClosedLoop() && !_loopForward;
+                int index = GetCurrentWaypointIndex(backward);
+                int step = backward ? 1 : -1;
+                if (index >= 0 && BacktrackPoint(index + step) is { } previous)
+                {
+                    anchor ??= previous;
+                    if (anchor.Value.Equals(previous))
+                        earlier = BacktrackPoint(index + 2 * step);
+                }
+            }
+
+            if (anchor is not { } point || point.IsOperationStep)
+            {
+                // Before the first arrival, use the first reached point as the anchor.
+                _failedAttackPointsRemaining++;
+                if (backtrack)
+                    _combatManaStallRecovery.ResetObservations();
+                return;
+            }
+
+            // The extra bend on a two-target retreat does not count towards the
+            // forward distance. Retrace it before resuming the original queue.
+            var route = new Queue<Waypoint>();
+            if (earlier is { } bend)
+                route.Enqueue(ReturnPoint(bend));
+            route.Enqueue(ReturnPoint(point));
+            _manaBacktrackPointsRemaining = route.Count;
+            _completeManaBacktrackOnReturn = backtrack;
+            foreach (Waypoint next in _waypoints)
+                route.Enqueue(next);
+            _waypoints = route;
+            _finalStandbyActive = false;
+        }
+
+        private Waypoint? BacktrackPoint(int index)
+        {
+            if (index < 0 || index >= _initialPath.Count)
+                return null;
+            Waypoint point = _initialPath[index];
+            return point.IsOperationStep || !string.IsNullOrWhiteSpace(point.OnArrivalOperation) ? null : point;
+        }
+
+        private static Waypoint ReturnPoint(Waypoint point)
+        {
+            point.Mode = BotMode.OnlyMove;
+            point.OnArrivalOperation = string.Empty;
+            point.StartCameraAngleBits = null;
+            point.StuckRecoveryType = WaypointStuckRecoveryType.Default;
+            return point;
         }
 
         private void ResumePostKillLootWithNoTarget(CancellationToken token, string reason = "no target after combat reposition")
@@ -10479,7 +10543,7 @@ namespace DriverScanTester.Services
         {
             lock (_inputLock)
             {
-                if (Volatile.Read(ref _stopRequested) != 0 || _isSkillThreeHeld || _dotOpeningController.IsOpeningActive)
+                if (FailedAttackTravelActive || Volatile.Read(ref _stopRequested) != 0 || _isSkillThreeHeld || _dotOpeningController.IsOpeningActive)
                     return;
 
                 // ── Central attack safety gate ──
@@ -10497,6 +10561,7 @@ namespace DriverScanTester.Services
                 if (_combatHandler.IsIgnoringStalledTarget(_attackRetryTargetId) ||
                     (expectedTargetId > 0 && _attackRetryTargetId != expectedTargetId))
                     return;
+                ObserveFailedAttackTarget(_attackRetryTargetId);
                 _attackRetryHasManaBaseline = _memoryService.TryGetMana(out short mana);
                 _log("[Key] 3 hold (attack skill)");
                 SendSkillThreeKeyEvent(keyUp: false);
@@ -10560,7 +10625,7 @@ namespace DriverScanTester.Services
                     RecordExpContextCombat(targetId);
                 if (_combatHandler.AttackManaObserved)
                 {
-                    _combatManaStallRecovery.Reset();
+                    ResetFailedAttackHistory();
                     _attackRetryStartedAt = DateTime.MinValue;
                     _log("[Combat] Mana consumption detected — attack retry not needed.");
                     return;
@@ -10955,7 +11020,7 @@ namespace DriverScanTester.Services
             requestId = 0;
             detail = string.Empty;
 
-            if (IsAutomaticLootSuppressed || !RequiresMandatoryLootBarrier(CurrentMode))
+            if (IsAutomaticLootSuppressed || !RequiresMandatoryLootBarrier(CurrentLootMode))
                 return false;
 
             if (!_lootBarrier.IsActive ||
@@ -11322,7 +11387,7 @@ namespace DriverScanTester.Services
 
             void Press()
             {
-                if (Volatile.Read(ref _stopRequested) != 0)
+                if (FailedAttackTravelActive || Volatile.Read(ref _stopRequested) != 0)
                     return;
 
                 if (expectedCameraDistance.HasValue)

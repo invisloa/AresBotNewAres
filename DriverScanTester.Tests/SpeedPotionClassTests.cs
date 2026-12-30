@@ -223,7 +223,7 @@ namespace DriverScanTester.Tests
                     {
                         byte[]? value = address switch
                         {
-                            0x489BC8 => BitConverter.GetBytes(0x100000UL),
+                            0x493C58 => BitConverter.GetBytes(0x100000UL),
                             0x100A9C => ClassValue.HasValue ? BitConverter.GetBytes(ClassValue.Value) : null,
                             _ => null
                         };
@@ -264,7 +264,7 @@ namespace DriverScanTester.Tests
                         ReadRequests.Add((address, buffer.Length));
                         byte[]? value = address switch
                         {
-                            0x489BC8 => BitConverter.GetBytes(PlayerBase),
+                            0x493C58 => BitConverter.GetBytes(PlayerBase),
                             PlayerBase + 0xEFA => RunSpeedUnreadable ? null : new[] { RunSpeed },
                             _ => null
                         };

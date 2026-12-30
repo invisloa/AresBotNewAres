@@ -626,6 +626,7 @@ namespace DriverScanTester.Services
 
         /// <summary>Defers the combined post-kill scan while MovementSystem checks for nearby mobs.</summary>
         public Func<bool>? ShouldWithholdPostKillNormalLoot { get; set; }
+        internal Func<bool>? SuppressTargetCycle { get; set; }
         internal Func<int, bool>? ShouldIgnoreCombatTarget { get; set; }
 
         /// <summary>
@@ -1956,7 +1957,7 @@ namespace DriverScanTester.Services
             // ── Track mob selection to detect mob death ──
             bool isMobSelected = HasSelectedCombatMob(out bool ignoredTarget);
             // Disengaging from a stalled target must not look like a kill.
-            if (ignoredTarget)
+            if (ignoredTarget || SuppressTargetCycle?.Invoke() == true)
                 _wasMobSelectedPrev = false;
 
             // ── Post-kill SOD/SOP pink-scan request ──
@@ -2152,8 +2153,11 @@ namespace DriverScanTester.Services
                         // IsMobSelected check at the top of Update() will cancel loot.
                         // Do NOT wait and check the result — that would conflict with
                         // the combat bot's own TAB cycle and might keep loot stuck in Idle.
-                        GameInput.PressKey(GameInput.VK_TAB, GameInput.SCAN_TAB);
-                        _log("[Loot] TAB pressed — starting loot cycle.");
+                        if (SuppressTargetCycle?.Invoke() != true)
+                        {
+                            GameInput.PressKey(GameInput.VK_TAB, GameInput.SCAN_TAB);
+                            _log("[Loot] TAB pressed, starting loot cycle.");
+                        }
                         _lootState = LootMachineState.Scan;
                         _nextActionTime = DateTime.UtcNow;
                     }

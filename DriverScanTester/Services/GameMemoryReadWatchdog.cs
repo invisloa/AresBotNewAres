@@ -5,7 +5,7 @@ namespace DriverScanTester.Services
     /// <summary>
     /// Detects a game client that can no longer serve required memory reads.
     /// The connection monitor feeds it the success of the A_attack1 read
-    /// (<c>[Ares.exe + 0x489BC8] + 0x47A</c>), which the lock tool renders as "?" when
+    /// (<c>[Ares.exe + 0x493C58] + 0x47A</c>), which the lock tool renders as "?" when
     /// the pointer chain breaks. A single failed sample is ignored; only a continuously
     /// unreadable value for the configured timeout is treated as a crash.
     ///

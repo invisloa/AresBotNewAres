@@ -490,7 +490,7 @@ namespace DriverScanTester.Services
 
                     if (!movement.IsAutoBuffCastActive)
                     {
-                        BotMode mode = movement.CurrentMode;
+                        BotMode mode = movement.CurrentLootMode;
                         bool disabled = movement.IsAutomaticLootDisabled;
                         bool canLoot = !disabled && !movement.IsRecoveryInputOwnershipActive &&
                             !movement.IsWaypointSpecialRecoveryActive &&

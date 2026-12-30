@@ -34,7 +34,7 @@ namespace DriverScanTester.Services
         private void PrepareCotApproach(float x, float y)
         {
             if (!IsCotLevelOneRoute || _cotApproachPointsRemaining != 0 ||
-                _isUnstuckRoutineActive || _combatManaBacktrackWaypointsRemaining != 0 ||
+                _isUnstuckRoutineActive || _returningAfterFailedAttack ||
                 _lootNavigationBarrierHoldsInput || _lootBarrier.IsBlockingNavigation)
                 return;
 

@@ -7,7 +7,7 @@ namespace DriverScanTester.Tests
 {
     /// <summary>
     /// The connection watchdog uses A_attack1
-    /// (<c>[Ares.exe + 0x489BC8] + 0x47A</c>) as its crash heartbeat. The read must
+    /// (<c>[Ares.exe + 0x493C58] + 0x47A</c>) as its crash heartbeat. The read must
     /// distinguish a real value from a broken pointer chain / failed read ("?").
     /// </summary>
     public sealed class AttackPointerReadTests

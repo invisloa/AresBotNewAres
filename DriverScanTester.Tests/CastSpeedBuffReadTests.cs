@@ -7,7 +7,7 @@ namespace DriverScanTester.Tests
 {
     /// <summary>
     /// Covers the cast-speed buff read:
-    /// <c>[[Ares.exe + 0x489BE8] + 0x178] + 0x13A</c> (16-bit), where the verified live
+    /// <c>[[Ares.exe + 0x493C78] + 0x178] + 0x13A</c> (16-bit), where the verified live
     /// value -16512 (0xBF80) means the buff is NOT active.
     /// </summary>
     public sealed class CastSpeedBuffReadTests
@@ -111,7 +111,7 @@ namespace DriverScanTester.Tests
 
             public MemoryFixture()
             {
-                // Verified chain: [Ares.exe + 0x489BE8] -> UiWindow, [UiWindow + 0x178] -> holder.
+                // Verified chain: [Ares.exe + 0x493C78] -> UiWindow, [UiWindow + 0x178] -> holder.
                 Set(UiWindowAddress, BitConverter.GetBytes((uint)UiWindow));
                 Set(CastSpeedHolderAddress, BitConverter.GetBytes((uint)CastSpeedHolder));
             }

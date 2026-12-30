@@ -127,7 +127,7 @@ namespace DriverScanTester.Services
             if (!_isMovingForward ||
                 _waypoints.Peek().IsOperationStep || _attackSuppressedForCurrentWaypoint ||
                 IsManaRegenCastControlOwnedByRecovery() || _manaRegenActive || _isUnstuckRoutineActive ||
-                _combatManaBacktrackWaypointsRemaining > 0 || _reverseDiagonalRecovery.IsActive ||
+                FailedAttackTravelActive || _reverseDiagonalRecovery.IsActive ||
                 _postKillTargetReleaseId > 0 || _lootBarrier.IsBlockingNavigation ||
                 LootCollectionStillOwnsInput() || IsMobGroupingSequenceActive)
                 return false;

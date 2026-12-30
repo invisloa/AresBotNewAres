@@ -6,7 +6,7 @@ using Xunit;
 namespace DriverScanTester.Tests
 {
     /// <summary>
-    /// Covers the money ("segel") read at <c>[Ares.exe + 0x489BC8] + 0xEBC</c>
+    /// Covers the money ("segel") read at <c>[Ares.exe + 0x493C58] + 0xEBC</c>
     /// (lock-tool name: XMoneySegel, ValueType = CLong). The bot only observes the
     /// value: the balance read at profile start is the money zero point.
     /// </summary>
@@ -100,7 +100,7 @@ namespace DriverScanTester.Tests
         public void MoneySegelOffsetMatchesTheLockToolAddress()
         {
             Assert.Equal(0xEBCUL, BotConstants.MemoryOffsets.MoneySegel);
-            Assert.Equal(0x489BC8UL, BotConstants.MemoryOffsets.PlayerPtr);
+            Assert.Equal(0x493C58UL, BotConstants.MemoryOffsets.PlayerPtr);
         }
 
         [Fact]

@@ -352,11 +352,11 @@ namespace DriverScanTester.Services
         private const int DialogOpenPtrOffset = BotConstants.MemoryOffsets.DialogOpenPtr;
         private const int DialogOpen1Offset = BotConstants.MemoryOffsets.DialogOpen1;
 
-        // --- Cast-speed buff state ([[Ares.exe + 0x489BE8] + 0x178] + 0x13A) ---
+        // --- Cast-speed buff state ([[Ares.exe + 0x493C78] + 0x178] + 0x13A) ---
         private const int CastSpeedBuffPtrOffset = BotConstants.MemoryOffsets.CastSpeedBuffPtr;
         private const int CastSpeedBuffOffset = BotConstants.MemoryOffsets.CastSpeedBuff;
 
-        // --- Buff-slot array ([[Ares.exe + 0x489BE8] + 0x178] + 0x12C + i * 0x50) ---
+        // --- Buff-slot array ([[Ares.exe + 0x493C78] + 0x178] + 0x12C + i * 0x50) ---
         private const int BuffSlotsPtrOffset = BotConstants.MemoryOffsets.BuffSlotsPtr;
         private const int FirstBuffSlotOffset = BotConstants.MemoryOffsets.FirstBuffSlot;
         private const int BuffSlotSize = BotConstants.MemoryOffsets.BuffSlotSize;
@@ -1046,7 +1046,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Checks whether the mouse is currently pointing at an NPC/mob (highlighted).
-        /// Pointer: [Ares.exe + 0x489BC4] + 0x7C
+        /// Pointer: [Ares.exe + 0x493C54] + 0x7C
         /// Returns 1 if pointed, 0 if not.
         /// </summary>
         public bool IsNpcMousePointed()
@@ -1079,7 +1079,7 @@ namespace DriverScanTester.Services
         }
 
         /// <summary>
-        /// Reads the seller mouseover int (clong / 32-bit) from <c>[Ares.exe + 0x4883E8] + 0xC</c>.
+        /// Reads the seller mouseover int (clong / 32-bit) from <c>[Ares.exe + 0x492468] + 0xC</c>.
         /// Returns 0 when the pointer chain fails (treat 0 as "not pointed").
         /// The expected value while the mouse is pointing at the seller/NPC is 138599240
         /// (0x0842DB48) — stable across sessions (Sesja 2-4, see MouseOverValues_Log.txt),
@@ -1112,7 +1112,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Checks whether a loot item is currently under the mouse cursor by reading
-        /// L_LootSelectedItem1 at <c>[Ares.exe + 0x4883E8] + 0xC</c> (same pointer as
+        /// L_LootSelectedItem1 at <c>[Ares.exe + 0x492468] + 0xC</c> (same pointer as
         /// seller mouseover but interpreted as a 32-bit clong value).
         ///
         /// VALUE-BASED check against <see cref="BotConstants.GameMagicValues.LootMouseOverValue"/>:
@@ -1124,7 +1124,7 @@ namespace DriverScanTester.Services
         /// A MOB or NPC under the cursor produces a DIFFERENT cl value, so exact matching
         /// cleanly separates ground items from mobs/NPCs. The previous STRUCTURAL check
         /// (value != 0 && !IsNpcMousePointed()) mistook mobs for items, because mobs do
-        /// not set the NPC-highlight flag ([Ares.exe + 0x489BC4] + 0x7C).
+        /// not set the NPC-highlight flag ([Ares.exe + 0x493C54] + 0x7C).
         /// </summary>
         public bool IsLootMouseOver(int? expectedValue = null)
         {
@@ -1153,8 +1153,8 @@ namespace DriverScanTester.Services
         private static bool _warnedNoLootCalibration = false;
 
         /// <summary>
-        /// Captures the FULL mouseover value dump at <c>[Ares.exe + 0x4883E8] + 0xA..+0xF</c>
-        /// (bytes, shorts, ints) plus the NPC-highlight flag (<c>[Ares.exe + 0x489BC4] + 0x7C</c>).
+        /// Captures the FULL mouseover value dump at <c>[Ares.exe + 0x492468] + 0xA..+0xF</c>
+        /// (bytes, shorts, ints) plus the NPC-highlight flag (<c>[Ares.exe + 0x493C54] + 0x7C</c>).
         ///
         /// The cl int at +0xC is the hovered object's heap address/ID (48-bit pointer in
         /// bytes +0xA..+0xF) — it changes every game launch and per object, so it cannot be
@@ -1201,7 +1201,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Explicit-success variant of <see cref="GetAttackSpeed"/> for A_attack1
-        /// (<c>[Ares.exe + 0x489BC8] + 0x47A</c>). Returns false when the player pointer
+        /// (<c>[Ares.exe + 0x493C58] + 0x47A</c>). Returns false when the player pointer
         /// cannot be read or the value behind it cannot be read — the same condition the
         /// lock tool renders as "?". The connection watchdog uses this as the crash
         /// heartbeat, so a failed read must never be confused with a real 0 value.
@@ -1227,7 +1227,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads the player's current run-speed value (single BYTE at
-        /// <c>[Ares.exe + 0x489BC8] + 0xEFA</c>). Both white-potion speeds depend on
+        /// <c>[Ares.exe + 0x493C58] + 0xEFA</c>). Both white-potion speeds depend on
         /// the character. Zero indicates an unavailable sample.
         /// </summary>
         public int GetRunSpeed()
@@ -1371,7 +1371,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads the currently playing character class id from the player structure
-        /// (<c>[Ares.exe + 0x489BC8] + 0xA9C</c>, 32-bit int; lock-tool name
+        /// (<c>[Ares.exe + 0x493C58] + 0xA9C</c>, 32-bit int; lock-tool name
         /// M_CurrentCLassPlayer). Values: 0 = Knight, 1 = Archer, 2 = Mage/Sorcerer,
         /// 3 = Spear (see <see cref="BotConstants.PlayerClassIds"/>).
         /// Returns false when the player pointer or the class value cannot be read, so a
@@ -1415,7 +1415,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads the money ("segel") 32-bit int from the player structure
-        /// (<c>[Ares.exe + 0x489BC8] + 0xEBC</c>, lock-tool name: XMoneySegel,
+        /// (<c>[Ares.exe + 0x493C58] + 0xEBC</c>, lock-tool name: XMoneySegel,
         /// ValueType = CLong). The bot only observes the value: the difference between
         /// the value at profile start and the current balance is what the
         /// Statistics section shows.
@@ -1469,7 +1469,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Checks whether an NPC/game dialog box is open using the confirmed
-        /// S_IsDialogOpen1 address (rooted at UiWindow [Ares.exe + 0x489BE8]):
+        /// S_IsDialogOpen1 address (rooted at UiWindow [Ares.exe + 0x493C78]):
         ///   S_IsDialogOpen1 = [[UiWindow] + 0xBC] + 0xE8   (== 1 → dialog open)
         /// A broken pointer chain counts as "not open".
         /// </summary>
@@ -1486,7 +1486,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads the cast-speed buff state, rooted at the UI window pointer:
-        ///   [[Ares.exe + 0x489BE8] + 0x178] + 0x13A   (16-bit)
+        ///   [[Ares.exe + 0x493C78] + 0x178] + 0x13A   (16-bit)
         /// A verified live value of -16512 (0xBF80) means the buff is NOT active
         /// (<see cref="BotConstants.CastSpeed.BuffInactiveValue"/>).
         /// Returns false when any link of the pointer chain or the value cannot be read, so
@@ -1522,7 +1522,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads one 16-bit buff-slot value from the six-slot array:
-        ///   [[Ares.exe + 0x489BE8] + 0x178] + 0x12C + slotIndex * 0x50
+        ///   [[Ares.exe + 0x493C78] + 0x178] + 0x12C + slotIndex * 0x50
         /// where slotIndex 0 = FirstSlotBuff (verified live at 0x3EFF9FEC, value 3384)
         /// and slotIndex 1 = SecondSlotBuff (0x3EFFA03C). Slots 2..5 continue with the
         /// same 0x50 stride. Returns false for an out-of-range index, a broken pointer
@@ -1548,7 +1548,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads all six 16-bit buff-slot values in one pass:
-        ///   [[Ares.exe + 0x489BE8] + 0x178] + 0x12C + i * 0x50   (i = 0..5)
+        ///   [[Ares.exe + 0x493C78] + 0x178] + 0x12C + i * 0x50   (i = 0..5)
         /// Returns false when any link of the pointer chain or ANY slot value cannot be
         /// read. Automatic buffing requires a successful full read.
         /// </summary>
@@ -1770,7 +1770,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Gets the base address for inventory sell slots.
-        /// Slot 0 item type is at [Ares.exe + 0x489BC8] + 0xF1A (playerBase + 0xF1A).
+        /// Slot 0 item type is at [Ares.exe + 0x493C58] + 0xF1A (playerBase + 0xF1A).
         /// Each slot is 0x20 bytes. Slot 1 item type is at playerBase + 0x10BA.
         /// </summary>
         private ulong TryGetInventorySlotBase()
@@ -1783,8 +1783,8 @@ namespace DriverScanTester.Services
         /// <summary>
         /// Reads inventory slot item type (2 bytes, short).
         /// Item type is at offset 0 of each 0x20-byte slot.
-        /// Slot 0: [Ares.exe + 0x489BC8] + 0xF1A
-        /// Slot 1: [Ares.exe + 0x489BC8] + 0x10BA
+        /// Slot 0: [Ares.exe + 0x493C58] + 0xF1A
+        /// Slot 1: [Ares.exe + 0x493C58] + 0x10BA
         /// </summary>
         public int TryGetSellSlotItemType(int slotIndex)
         {
@@ -1796,7 +1796,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads inventory slot item count.
-        /// Verified: [Ares.exe + 0x489BC8] + 0x10A0 → slot offset +6.
+        /// Verified: [Ares.exe + 0x493C58] + 0x10A0 → slot offset +6.
         /// </summary>
         public int TryGetSellSlotItemCount(int slotIndex)
             => ReadSellSlotCountOrNull(slotIndex) ?? 0;
@@ -1881,7 +1881,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads inventory slot item stat1 (Baruch).
-        /// Verified offset: Baruch = [Ares.exe + 0x489BC8] + 0x109C → slot offset +2.
+        /// Verified offset: Baruch = [Ares.exe + 0x493C58] + 0x109C → slot offset +2.
         /// </summary>
         public int TryGetSellSlotItemStat1(int slotIndex)
         {
@@ -1893,7 +1893,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Reads inventory slot item stat2 (Keluchi).
-        /// First sell slot: [Ares.exe + 0x489BC8] + 0xF1E (slot offset +4).
+        /// First sell slot: [Ares.exe + 0x493C58] + 0xF1E (slot offset +4).
         /// The next byte (slot offset +5) has an unverified meaning. Earlier Dalphon
         /// tooltip observations suggested +8, but a later edit showed Dexterity +10.
         /// The edited address and both byte values must be confirmed before interpreting it.
@@ -1977,7 +1977,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Returns the current inventory tab (0 = first tab, 1 = second tab).
-        /// Pointer chain provided by user: [[Ares.exe + 0x4CDEE8] - 0x9] - 0x36B
+        /// Pointer chain provided by user: [[Ares.exe + 0x4D7F88] - 0x9] - 0x36B
         /// </summary>
         public int TryGetCurrentInventoryTab()
         {
@@ -2047,7 +2047,7 @@ namespace DriverScanTester.Services
 
         /// <summary>
         /// Checks whether the SELL CONFIRMATION dialog is open (popup after right-clicking an item).
-        /// Pointer: [Ares.exe + 0x489BD8] + 0xE8
+        /// Pointer: [Ares.exe + 0x493C68] + 0xE8
         /// </summary>
         public bool IsSellConfirmWindowOpen()
         {
@@ -2185,18 +2185,18 @@ namespace DriverScanTester.Services
     }
 
     /// <summary>
-    /// Full mouseover value dump captured at <c>[Ares.exe + 0x4883E8] + 0xA..+0xF</c>
-    /// plus the NPC-highlight flag (<c>[Ares.exe + 0x489BC4] + 0x7C</c>).
+    /// Full mouseover value dump captured at <c>[Ares.exe + 0x492468] + 0xA..+0xF</c>
+    /// plus the NPC-highlight flag (<c>[Ares.exe + 0x493C54] + 0x7C</c>).
     /// Read via <see cref="GameMemoryService.ReadMouseOverDump"/>. Used to compare
     /// NPC vs item hovers across sessions (see MouseOverValues_Log.txt) so detection
     /// can be automated structurally.
     /// </summary>
     public sealed class MouseOverDumpData
     {
-        /// <summary>False when the pointer chain [Ares.exe + 0x4883E8] failed (no buffer).</summary>
+        /// <summary>False when the pointer chain [Ares.exe + 0x492468] failed (no buffer).</summary>
         public bool Success;
 
-        /// <summary>Address of the buffer ([Ares.exe + 0x4883E8] value).</summary>
+        /// <summary>Address of the buffer ([Ares.exe + 0x492468] value).</summary>
         public ulong BufferAddress;
 
         /// <summary>Byte at +0xA.</summary>
@@ -2241,7 +2241,7 @@ namespace DriverScanTester.Services
         /// <summary>Int at +0xD (dl).</summary>
         public int Dl;
 
-        /// <summary>NPC-highlight flag ([Ares.exe + 0x489BC4] + 0x7C == 1).</summary>
+        /// <summary>NPC-highlight flag ([Ares.exe + 0x493C54] + 0x7C == 1).</summary>
         public bool NpcFlag;
 
         /// <summary>
@@ -2258,18 +2258,18 @@ namespace DriverScanTester.Services
         {
             var sb = new StringBuilder();
             sb.AppendLine($"--- Mouseover dump ({hoverType}) ---");
-            sb.AppendLine($"  buffer  [Ares.exe + 0x4883E8] = 0x{BufferAddress:X8}    IsNpcMousePointed = {NpcFlag}");
-            sb.AppendLine($"  cb      [Ares.exe + 0x4883E8] + 0xC  0x{BufferAddress + 0xC:X8}  {C} (0x{C:X2})");
-            sb.AppendLine($"  db      [Ares.exe + 0x4883E8] + 0xD  0x{BufferAddress + 0xD:X8}  {D} (0x{D:X2})");
-            sb.AppendLine($"  eb      [Ares.exe + 0x4883E8] + 0xE  0x{BufferAddress + 0xE:X8}  {E} (0x{E:X2})");
-            sb.AppendLine($"  fb      [Ares.exe + 0x4883E8] + 0xF  0x{BufferAddress + 0xF:X8}  {F} (0x{F:X2})");
-            sb.AppendLine($"  bs      [Ares.exe + 0x4883E8] + 0xB  0x{BufferAddress + 0xB:X8}  {Bs} (0x{(ushort)Bs:X4})");
-            sb.AppendLine($"  cs      [Ares.exe + 0x4883E8] + 0xC  0x{BufferAddress + 0xC:X8}  {Cs} (0x{(ushort)Cs:X4})");
-            sb.AppendLine($"  ds      [Ares.exe + 0x4883E8] + 0xD  0x{BufferAddress + 0xD:X8}  {Ds} (0x{(ushort)Ds:X4})");
-            sb.AppendLine($"  al      [Ares.exe + 0x4883E8] + 0xA  0x{BufferAddress + 0xA:X8}  {Al} (0x{(uint)Al:X8})");
-            sb.AppendLine($"  bl      [Ares.exe + 0x4883E8] + 0xB  0x{BufferAddress + 0xB:X8}  {Bl} (0x{(uint)Bl:X8})");
-            sb.AppendLine($"  cl      [Ares.exe + 0x4883E8] + 0xC  0x{BufferAddress + 0xC:X8}  {Cl} (0x{(uint)Cl:X8})");
-            sb.AppendLine($"  dl      [Ares.exe + 0x4883E8] + 0xD  0x{BufferAddress + 0xD:X8}  {Dl} (0x{(uint)Dl:X8})");
+            sb.AppendLine($"  buffer  [Ares.exe + 0x492468] = 0x{BufferAddress:X8}    IsNpcMousePointed = {NpcFlag}");
+            sb.AppendLine($"  cb      [Ares.exe + 0x492468] + 0xC  0x{BufferAddress + 0xC:X8}  {C} (0x{C:X2})");
+            sb.AppendLine($"  db      [Ares.exe + 0x492468] + 0xD  0x{BufferAddress + 0xD:X8}  {D} (0x{D:X2})");
+            sb.AppendLine($"  eb      [Ares.exe + 0x492468] + 0xE  0x{BufferAddress + 0xE:X8}  {E} (0x{E:X2})");
+            sb.AppendLine($"  fb      [Ares.exe + 0x492468] + 0xF  0x{BufferAddress + 0xF:X8}  {F} (0x{F:X2})");
+            sb.AppendLine($"  bs      [Ares.exe + 0x492468] + 0xB  0x{BufferAddress + 0xB:X8}  {Bs} (0x{(ushort)Bs:X4})");
+            sb.AppendLine($"  cs      [Ares.exe + 0x492468] + 0xC  0x{BufferAddress + 0xC:X8}  {Cs} (0x{(ushort)Cs:X4})");
+            sb.AppendLine($"  ds      [Ares.exe + 0x492468] + 0xD  0x{BufferAddress + 0xD:X8}  {Ds} (0x{(ushort)Ds:X4})");
+            sb.AppendLine($"  al      [Ares.exe + 0x492468] + 0xA  0x{BufferAddress + 0xA:X8}  {Al} (0x{(uint)Al:X8})");
+            sb.AppendLine($"  bl      [Ares.exe + 0x492468] + 0xB  0x{BufferAddress + 0xB:X8}  {Bl} (0x{(uint)Bl:X8})");
+            sb.AppendLine($"  cl      [Ares.exe + 0x492468] + 0xC  0x{BufferAddress + 0xC:X8}  {Cl} (0x{(uint)Cl:X8})");
+            sb.AppendLine($"  dl      [Ares.exe + 0x492468] + 0xD  0x{BufferAddress + 0xD:X8}  {Dl} (0x{(uint)Dl:X8})");
             sb.AppendLine($"  ptr48   bytes +0xA..+0xF = 0x{Pointer48:X12} (hovered object address/ID)");
             return sb.ToString();
         }

@@ -211,7 +211,7 @@
                                     </Button>
                                     <TextBlock Text="{Binding SelectedPoint.StartCameraAngleDescription}"
                                                TextWrapping="Wrap" Foreground="Gray" FontSize="10" Margin="3,0,3,3"/>
-                                    <TextBlock Text="Raw 4-byte value of C_CameraHorizontal ([Ares.exe + 0x4883F0] + 0x1A8), shown exactly as the address list shows it: 1070780928 / 0x3FD2D200. Blank = none. Degrees (90deg / 90°) and radians (1.5736735rad) are also accepted. The button reads the current camera yaw from the game and inserts its exact value; the bot sets it before W."
+                                    <TextBlock Text="Raw 4-byte value of C_CameraHorizontal ([Ares.exe + 0x492470] + 0x1A8), shown exactly as the address list shows it: 1070780928 / 0x3FD2D200. Blank = none. Degrees (90deg / 90°) and radians (1.5736735rad) are also accepted. The button reads the current camera yaw from the game and inserts its exact value; the bot sets it before W."
                                                TextWrapping="Wrap" Foreground="Gray" FontSize="10" Margin="3,0,3,6"/>
                                     <CheckBox Content="Standalone method step (ignore position)"
                                               IsChecked="{Binding SelectedPoint.IsOperationStep, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"

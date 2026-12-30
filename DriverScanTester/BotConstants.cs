@@ -159,7 +159,7 @@ namespace DriverScanTester
 
         // ════════════════════════════════════════════════════════════════
         //  CAMERA ANGLE — bit-patterns of the exact float radians stored at
-        //  [Ares.exe + 0x4883F0] + 0x1A8 for each cardinal direction.
+        //  [Ares.exe + 0x492470] + 0x1A8 for each cardinal direction.
         //  These are the ONLY authoritative target values for writing the
         //  camera angle via the int bit-pattern helper.
         //  Source: exact measurement of full 4-byte float at +0x1A8.
@@ -1009,13 +1009,19 @@ namespace DriverScanTester
 
         public static class MemoryOffsets
         {
-            // Game patch note: the Ares.exe .data section moved +0x3000 relative to the
-            // previous build, so every module-relative pointer slot below was shifted
-            // by +0x3000. Players/camera/UI globals were verified against the patched
-            // Ares.exe (code references now address the new slots).
+            // Game patch note (Ares.exe built 2026-12-29): the module globals moved by DIFFERENT
+            // amounts, so do not apply one blanket shift to these slots:
+            //   camera / mouseover (0x4883xx)            +0xA080
+            //   player / UI / NPC / confirm (0x489Bxx)   +0xA090
+            //   later .data (InventoryTabSelectedPtr)    +0xA0A0
+            // Struct field offsets did not change. Player, camera, UI, NPC and mouseover slots
+            // were verified against the live client. InventoryTabSelectedPtr was only mapped
+            // statically; its pointer chain did not resolve live (the UiWindow fallback did).
+            // CurrentItemHighlightedType, HealManaBasePtr2, InventoryCurrentTabM, SellWindowM and
+            // InventoryTestPtr are unused legacy values and were left as they were.
 
             // Player structure
-            public const ulong PlayerPtr = 0x489BC8;
+            public const ulong PlayerPtr = 0x493C58;
             public const ulong X = 0x144;
             public const ulong Y = 0xEE8;
             public const ulong Hp = 0x168;
@@ -1028,7 +1034,7 @@ namespace DriverScanTester
             public const ulong CurrentWeight = 0xC70;
             public const ulong MaxWeight = 0xC74;
             // Run speed is a single BYTE (lock-tool name: A_RunSpeed, ValueType = Byte):
-            //   [Ares.exe + 0x489BC8] + 0xEFA
+            //   [Ares.exe + 0x493C58] + 0xEFA
             public const ulong RunSpeed = 0xEFA;
             public const ulong SkillSpeed = 0xACA;
             public const ulong Animation1 = 0x3ba;
@@ -1048,7 +1054,7 @@ namespace DriverScanTester
             public const ulong CurrentAction = 0x3B0;
 
             // Currently playing character class id — 32-bit int read from the player base:
-            //   [Ares.exe + 0x489BC8] + 0xA9C     (lock-tool name: M_CurrentCLassPlayer)
+            //   [Ares.exe + 0x493C58] + 0xA9C     (lock-tool name: M_CurrentCLassPlayer)
             // Verified live value 1 = Archer. The numbering matches the legacy
             // AresTrainerV3_oldBot mapping (PointersAndValues.classSelected = 0x7D4):
             //   0 = Knight, 1 = Archer, 2 = Mage/Sorcerer, 3 = Spear.
@@ -1056,13 +1062,13 @@ namespace DriverScanTester
             public const ulong CurrentClassPlayer = 0xA9C;
 
             // Money ("segel") — 32-bit int read from the player base:
-            //   [Ares.exe + 0x489BC8] + 0xEBC     (lock-tool name: XMoneySegel, ValueType = CLong)
+            //   [Ares.exe + 0x493C58] + 0xEBC     (lock-tool name: XMoneySegel, ValueType = CLong)
             // Read-only for the bot: the value at profile start is the money zero point and
             // the Bot Control Panel shows only the difference, refreshed after every sell.
             public const ulong MoneySegel = 0xEBC;
 
             // Camera structure
-            public const ulong CameraPtr = 0x4883F0;
+            public const ulong CameraPtr = 0x492470;
             public const ulong CameraDistance = 0x1a6;
             // Horizontal camera yaw (full 32-bit float) lives at +0x1A8.
             // Do NOT read it from +0x1AA — that is only the upper 16 bits of
@@ -1074,8 +1080,8 @@ namespace DriverScanTester
             public const ulong CameraVerticalAngle = 0x1B0;
 
             // UI / Window
-            public const ulong BaseNormalM = 0x489BC8;
-            public const ulong UiWindowM = 0x489BE8;
+            public const ulong BaseNormalM = 0x493C58;
+            public const ulong UiWindowM = 0x493C78;
             public const int ShopWindow2M = 0x94;
             public const int ShopWindow1 = 0x100;
             public const int InventoryOpen = 0xE8;
@@ -1091,12 +1097,12 @@ namespace DriverScanTester
             public const int InventoryWindow2 = 0xd8;
             public const int InventoryCurrentTab = 0x110;
             public const int InventoryCurrentTabM = 0x2AD2EC;
-            public const ulong InventoryTabSelectedPtr = 0x4CDEE8;
+            public const ulong InventoryTabSelectedPtr = 0x4D7F88;
             public const int InventoryTabSelectedSub1 = 0x9;
             public const int InventoryTabSelectedSub2 = 0x36B;
             public const int SellWindow = 0xc0;
             public const ulong SellWindowM = 0x2AD308;
-            public const ulong SellConfirmWindowPtr = 0x489BD8;
+            public const ulong SellConfirmWindowPtr = 0x493C68;
             public const int DeleteWindow = 0x138c;
             public const int SellItemSelected = 0x12e;
             public const int SlotHP = 0xbb2;
@@ -1109,14 +1115,14 @@ namespace DriverScanTester
             public const ulong InventoryTestSub = 0xF0;
 
             // Dialog box open state (S_IsDialogOpen1), rooted at the UI window pointer
-            // [Ares.exe + 0x489BE8]:
+            // [Ares.exe + 0x493C78]:
             //   S_IsDialogOpen1 = [[UiWindow] + 0xBC] + 0xE8   (== 1 → dialog open)
             // Confirmed as the reliable flag; used by GameMemoryService.IsDialogOpen().
             public const int DialogOpenPtr = 0xBC;
             public const int DialogOpen1 = 0xE8;
 
             // Cast-speed buff state, also rooted at the UI window pointer
-            // [Ares.exe + 0x489BE8] (lock-tool name: "CastSpeedBuff?"):
+            // [Ares.exe + 0x493C78] (lock-tool name: "CastSpeedBuff?"):
             //   CastSpeedBuff = [[UiWindow] + 0x178] + 0x13A   (16-bit / Int16 read)
             // Verified live in the lock tool: resolved address 0x3EFF9FFA held the Int16
             // value -16512 (0xBF80) = cast-speed buff NOT active. Read width is 2 bytes —
@@ -1149,17 +1155,17 @@ namespace DriverScanTester
             // Heal/Mana
             public const ulong HealManaBasePtr2 = 0x8A3DA8;
             public const ulong HealManaOffset2 = 0xC58;
-            public const ulong HealManaBasePtr1 = 0x5C78CB;
+            public const ulong HealManaBasePtr1 = 0x5D196B;
             public const ulong HealManaOffset1 = 0x2C8;
 
             // Mouseover / NPC highlight
-            public const ulong IsNpcMousePointedPtr = 0x489BC4;
+            public const ulong IsNpcMousePointedPtr = 0x493C54;
             public const ulong IsNpcMousePointed = 0x7C;
 
             // Seller mouseover (S_IsSellerPointed)
             // Pointer chain: [Ares.exe + <IsSellerPointedPtr>] + <IsSellerPointed>
             // Expected value when the mouse is pointing at the seller/NPC: 143850200.
-            public const ulong IsSellerPointedPtr = 0x4883E8;
+            public const ulong IsSellerPointedPtr = 0x492468;
             public const ulong IsSellerPointed = 0xC;
 
             // Camera vertical "lock" (16-bit), e.g. 16330 for the top-down stationary/NPC
@@ -1211,7 +1217,7 @@ namespace DriverScanTester
             public static readonly int[] ItemsNotForSale = { 0, 246, 247, 1092, 1093, 1094, 1095, 3093, 9049, 9050, 9324 };
 
             /// <summary>
-            /// Full 32-bit value of L_LootSelectedItem1 at [Ares.exe+0x4883E8]+0xC when a loot item is
+            /// Full 32-bit value of L_LootSelectedItem1 at [Ares.exe+0x492468]+0xC when a loot item is
             /// under the mouse cursor.  WARNING: This value changes every game launch (per-session seed).
             /// It can be calibrated manually via the 'Mouseover Item' button in the Bot window
             /// (MainViewModel.CaptureItemMouseOver) or automatically by the loot system: a value read in
@@ -1254,7 +1260,7 @@ namespace DriverScanTester
         // ════════════════════════════════════════════════════════════════
         //  NPC MOUSEOVER VALUES — current per-session values read while the
         //  mouse cursor hovers the NPC (seller).
-        //  Pointer chain: [Ares.exe + 0x4883E8] + 0xA..0xD
+        //  Pointer chain: [Ares.exe + 0x492468] + 0xA..0xD
         //  WARNING: these values change every game launch (per-session seed)
         //  and are likely the hovered object's address/ID (heap), so they may
         //  only match ONE specific NPC. Re-read the dump when detection fails.
@@ -1289,7 +1295,7 @@ namespace DriverScanTester
             /// <summary>Int at +0xD (dl).</summary>
             public const int Dl = 541403;         // 0x000842DB
 
-            /// <summary>Camera vertical angle (short at [Ares.exe + 0x4883F0] + 0x1BE)
+            /// <summary>Camera vertical angle (short at [Ares.exe + 0x492470] + 0x1BE)
             /// observed while hovering the NPC. This is an NPC-hover observation only;
             /// it is NOT the general stationary camera baseline (16330).</summary>
             public const short CameraVerticalAngle = 16320; // 0x3FB6
@@ -1413,7 +1419,7 @@ namespace DriverScanTester
 
             /// <summary>How long the attack pointer chain may stay unreadable before the client is
             /// treated as crashed. The live value is A_attack1
-            /// (<c>[Ares.exe + 0x489BC8] + 0x47A</c>); the lock tool shows it as "?" when the
+            /// (<c>[Ares.exe + 0x493C58] + 0x47A</c>); the lock tool shows it as "?" when the
             /// player pointer or the value behind it can no longer be read. 15 seconds is longer
             /// than a normal map-transition settle, so a loading screen is not mistaken for a crash.</summary>
             public const int AttackReadFailureTimeoutMs = 15_000;

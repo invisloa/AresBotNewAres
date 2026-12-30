@@ -856,83 +856,150 @@ namespace DriverScanTester.Tests
         }
 
         [Theory]
-        [InlineData(BotMode.MoveAndAttack, 25, 1500, true)]
-        [InlineData(BotMode.MoveAndAttackAndLoot, 137, 2000, true)]
-        [InlineData(BotMode.MoveAndAttackAndLoot, 137, 2000, false)]
-        public async Task StalledDotRetargetsOnlyAfterVerifiedReposition(BotMode mode, byte action, int timeoutMs,
-            bool canReposition)
+        [InlineData(BotMode.MoveAndAttack, 25, 1500)]
+        [InlineData(BotMode.MoveAndAttackAndLoot, 137, 2000)]
+        public async Task StalledDotReleasesSkillAndTargetBeforeMoving(BotMode mode, byte action, int timeoutMs)
         {
             var client = new FakeClient();
             using var rig = new DotOpeningRig(client, mode: mode, sharedCamera: true);
             using var loot = new LootSystem(client.CreateMemory(), rig.Logs.Add, rig.Camera);
-            long requestId = 0;
-            if (mode == BotMode.MoveAndAttackAndLoot)
+            rig.LootSystemRef = loot;
+            int clicks = 0;
+            rig.OnCenterClick = () =>
             {
-                rig.DisableAllLootOverride = false;
-                rig.LootSystemRef = loot;
-                typeof(MovementSystem).GetMethod("ArmMandatoryLootBarrier", PrivateInstance)!
-                    .Invoke(rig, [LootBarrierReason.PostKill]);
-                requestId = rig.LootBarrier.RequestId;
-                typeof(LootSystem).GetMethod("ServiceMandatoryLootRequest", PrivateInstance)!
-                    .Invoke(loot, [true]);
-            }
-
-            int releaseCountAtReposition = 0;
-            int tabCountAtReposition = -1;
-            rig.OnForwardDown = () =>
-            {
-                releaseCountAtReposition = rig.SkillFourReleases;
-                tabCountAtReposition = rig.TabCount;
-                if (canReposition)
-                    client.X = client.Y = 5005;
+                Assert.Equal(1, rig.SkillFourReleases);
+                Assert.Equal(0, rig.MovementDowns);
+                clicks++;
+                client.Target = 0;
             };
 
             await rig.Tick();
             client.Action = action;
             await rig.Tick(timeoutMs - 1);
-            Assert.Equal(0, rig.MovementDowns);
-            Assert.Equal(0, rig.TabCount);
+            Assert.Equal(0, clicks);
             await rig.Tick(1);
-
-            Assert.Equal(1, rig.MovementDowns);
-            Assert.Equal(1, releaseCountAtReposition);
-            Assert.Equal(0, tabCountAtReposition);
-            string expectedRepositionLog = canReposition ? "Reposition confirmed by" : "Reposition failed — moved only";
-            Assert.Contains(rig.Logs, line => line.Contains(expectedRepositionLog));
-            Assert.Equal(0, rig.DottedCount);
-            Assert.Equal(canReposition ? 1 : 0, rig.TabCount);
-            Assert.Empty(rig.SkillThreeTargets);
-            Assert.Equal(new[] { MonsterA }, rig.SkillFourTargets);
+            Assert.Equal(1, clicks);
             Assert.False(rig.IsSweeping);
-
-            if (mode == BotMode.MoveAndAttackAndLoot)
-            {
-                Assert.Contains(rig.Logs, line => line.Contains($"Authorized physical recovery movement request={requestId}"));
-                Assert.True(loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus status));
-                Assert.Equal(LootRequestState.Deferred, status.State);
-                Assert.False(status.CameraVerified);
-                Assert.False(rig.IsCombatRecoveryMovementAuthorized);
-            }
+            Assert.True(loot.SuppressTargetCycle!());
+            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
+            await rig.Tick();
+            Assert.Equal(0, rig.TabCount);
+            Assert.Empty(rig.SkillThreeTargets);
         }
 
         [Fact]
-        public async Task FailedDotRepositionLetsNavigationHandleTheStallAfterTargetAvoidanceExpires()
+        public async Task UnreadableTargetAfterClickWaitsForConfirmedRelease()
+        {
+            var client = new FakeClient();
+            using var rig = new DotOpeningRig(client);
+            rig.OnCenterClick = () => client.Target = null;
+            await rig.Tick();
+            await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+            await rig.Tick();
+            Assert.Equal(0, rig.MovementDowns);
+            Assert.Equal(0, rig.TabCount);
+            client.Target = 0;
+            await rig.Tick();
+            await rig.Tick();
+            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
+            Assert.Contains(rig.Logs, line => line.Contains("Target release result: Cleared"));
+            Assert.Equal(0, rig.TabCount);
+        }
+
+        [Fact]
+        public async Task PersistentReadFailureDoesNotFreezeFailedAttackReturn()
+        {
+            var client = new FakeClient();
+            using var rig = new DotOpeningRig(client);
+            rig.OnCenterClick = () => client.Target = null;
+            await rig.Tick();
+            await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+            typeof(MovementSystem).GetField("_combatGateTargetReadDeadlineUtc", PrivateInstance)!
+                .SetValue(rig, DateTime.UtcNow.AddSeconds(-1));
+            await rig.Tick();
+            Assert.Contains(rig.Logs, line => line.Contains("Target release FAILED"));
+            await rig.Tick();
+            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
+            Assert.Equal(0, rig.TabCount);
+            Assert.True(rig.MovementDowns > 0, string.Join(Environment.NewLine, rig.Logs));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FailedAttackPreservesPendingPostKillScanAndWaitsForLoot(bool clickClearsTarget)
+        {
+            var client = new FakeClient();
+            using var rig = new DotOpeningRig(client, mode: BotMode.MoveAndAttackAndLoot, sharedCamera: true);
+            using var loot = new LootSystem(client.CreateMemory(), rig.Logs.Add, rig.Camera);
+            rig.DisableAllLootOverride = false;
+            rig.LootSystemRef = loot;
+            if (clickClearsTarget)
+                rig.OnCenterClick = () => client.Target = 0;
+            typeof(MovementSystem).GetMethod("ArmMandatoryLootBarrier", PrivateInstance)!
+                .Invoke(rig, [LootBarrierReason.PostKill]);
+            long request = rig.LootBarrier.RequestId;
+            typeof(LootSystem).GetMethod("ServiceMandatoryLootRequest", PrivateInstance)!.Invoke(loot, [true]);
+            await rig.Tick();
+            await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+            if (!clickClearsTarget)
+                typeof(MovementSystem).GetField("_combatGateTargetReleaseRetryAtUtc", PrivateInstance)!
+                    .SetValue(rig, DateTime.MinValue);
+            await rig.Tick();
+
+            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
+            Assert.Equal(BotMode.MoveAndAttackAndLoot, rig.CurrentLootMode);
+            Assert.True(loot.TryGetMandatoryLootRequestStatus(request, out var status));
+            Assert.Equal(LootRequestState.Deferred, status.State);
+            Assert.Equal(request, rig.LootBarrier.RequestId);
+            Assert.Equal(0, rig.MovementDowns);
+            Assert.Equal(0, rig.TabCount);
+            bool selected = loot.HasSelectedCombatMob(out bool ignored);
+            Assert.Equal(!clickClearsTarget, ignored);
+            typeof(LootSystem).GetMethod("ServiceMandatoryLootRequest", PrivateInstance)!.Invoke(loot, [selected]);
+            Assert.True(loot.TryGetMandatoryLootRequestStatus(request, out status));
+            Assert.Equal(LootRequestState.Running, status.State);
+        }
+
+        [Theory]
+        [InlineData(25)]
+        [InlineData(39)]
+        public async Task FailedNormalAttackReleasesSkillBeforeClickAndBlocksTab(byte action)
+        {
+            var client = new FakeClient { Action = action };
+            using var rig = new DotOpeningRig(client, enabled: false);
+            int clicks = 0;
+            rig.OnCenterClick = () =>
+            {
+                Assert.False(rig.IsAttackKeyHeld);
+                clicks++;
+                client.Target = 0;
+            };
+            await rig.Tick();
+            Assert.True(rig.IsAttackKeyHeld);
+            await rig.Tick();
+            var combat = (CombatHandler)typeof(MovementSystem).GetField("_combatHandler", PrivateInstance)!
+                .GetValue(rig)!;
+            foreach (string field in new[] { "_attackInputAt", "_lastManaChangeAt", "_lastMovementProgressAt", "_combatIdleStartTime" })
+                typeof(CombatHandler).GetField(field, PrivateInstance)!.SetValue(combat, DateTime.Now.AddSeconds(-5));
+
+            await rig.Tick();
+            Assert.True(clicks == 1, string.Join(Environment.NewLine, rig.Logs));
+            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
+            await rig.Tick();
+            Assert.Equal(0, rig.TabCount);
+            Assert.Equal(new[] { "3 down", "3 up" }, rig.SkillThreeAndTabEvents);
+        }
+
+        [Fact]
+        public async Task FailedDotStillLetsNavigationHandleAStall()
         {
             var client = new FakeClient { Action = 25, X = 5005, Y = 4980 };
             using var rig = new DotOpeningRig(client) { StopOnNavigationStuck = true };
-
+            rig.OnCenterClick = () => client.Target = 0;
             await rig.Tick();
             await rig.Tick(1500);
-            Assert.False(rig.IsSweeping);
-            Assert.Contains(rig.Logs, line => line.Contains("Reposition made no waypoint progress"));
-
-            var combat = (CombatHandler)typeof(MovementSystem).GetField("_combatHandler", PrivateInstance)!
-                .GetValue(rig)!;
-            typeof(CombatHandler).GetField("_avoidTargetUntil", PrivateInstance)!
-                .SetValue(combat, DateTime.MinValue);
             await rig.Tick();
-            Assert.True(rig.MovementDowns > 1, string.Join(Environment.NewLine, rig.Logs));
-
             typeof(MovementSystem).GetField("_lastNavigationProgressTime", PrivateInstance)!
                 .SetValue(rig, DateTime.UtcNow.AddSeconds(-16));
             await rig.Tick();
@@ -944,116 +1011,104 @@ namespace DriverScanTester.Tests
         }
 
         [Fact]
-        public async Task RepeatedStallsIgnoreTheSelectedMobAndLetLootAndMovementContinue()
+        public async Task FailedAttackReturnsToAnchorThenWalksTwoThreeAndFourPointsWithoutTab()
         {
             var client = new FakeClient();
-            using var rig = new DotOpeningRig(client, mode: BotMode.MoveAndAttackAndLoot, sharedCamera: true);
-            using var loot = new LootSystem(client.CreateMemory(), rig.Logs.Add, rig.Camera);
-            rig.DisableAllLootOverride = false;
-            rig.LootSystemRef = loot;
-            rig.OnForwardDown = () => client.X = client.Y = 5005;
-            int centerClicks = 0;
-            rig.OnCenterClick = () => centerClicks++;
-            client.TabResults.Enqueue(MonsterA);
-
-            typeof(MovementSystem).GetMethod("ArmMandatoryLootBarrier", PrivateInstance)!
-                .Invoke(rig, [LootBarrierReason.PostKill]);
-            long requestId = rig.LootBarrier.RequestId;
-            typeof(MovementSystem).GetField("_postKillNormalLootWithheld", PrivateInstance)!.SetValue(rig, true);
-            MainViewModelTestHarness.InvokePrivate(loot, "ServiceMandatoryLootRequest", true);
-
-            for (int attempt = 0; attempt < 2; attempt++)
+            using var rig = new DotOpeningRig(client, sharedCamera: true);
+            var route = Enumerable.Range(0, 12).Select(i =>
+                new Waypoint(4990 + i * 10, 4990 + i * 10, MovementPrecision.Medium, BotMode.MoveAndAttack)).ToList();
+            typeof(MovementSystem).GetField("_initialPath", PrivateInstance)!.SetValue(rig, route);
+            typeof(MovementSystem).GetField("_waypoints", PrivateInstance)!.SetValue(rig, new Queue<Waypoint>(route.Skip(1)));
+            typeof(MovementSystem).GetField("_lastReachedWaypoint", PrivateInstance)!.SetValue(rig, route[0]);
+            typeof(MovementSystem).GetField("_initialResyncDone", PrivateInstance)!.SetValue(rig, true);
+            rig.OnCenterClick = () => client.Target = 0;
+            var clock = new StallClock();
+            var combat = new CombatHandler(rig.Logs.Add, clock);
+            typeof(MovementSystem).GetField("_combatHandler", PrivateInstance)!.SetValue(rig, combat);
+            int anchor = 0;
+            foreach (int distance in new[] { 2, 3, 4 })
             {
-                client.X = client.Y = 5000;
+                client.Target = MonsterA;
+                client.X = client.Y = (short)(4995 + anchor * 10);
                 await rig.Tick();
                 await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+                Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
+                for (int step = 0; step <= distance; step++)
+                {
+                    client.X = client.Y = (short)(4990 + (anchor + step) * 10);
+                    await rig.Tick();
+                    Assert.Equal(0, rig.TabCount);
+                    Assert.Equal(step < distance ? BotMode.OnlyMove : BotMode.MoveAndAttack, rig.CurrentMode);
+                }
+                anchor += distance;
+                if (distance == 3)
+                {
+                    Assert.True(combat.IsIgnoringStalledTarget(MonsterA));
+                    clock.Now += TimeSpan.FromSeconds(59);
+                    Assert.True(combat.IsIgnoringStalledTarget(MonsterA));
+                    clock.Now += TimeSpan.FromSeconds(1);
+                    Assert.False(combat.IsIgnoringStalledTarget(MonsterA));
+                }
             }
-
-            Assert.Equal(1, rig.MovementDowns);
-            Assert.Equal(new[] { MonsterA, MonsterA }, rig.SkillFourTargets);
-            Assert.False(rig.IsSweeping);
-            Assert.Equal(1, rig.TabCount);
-            Assert.Equal(MonsterA, client.Target);
-            Assert.Equal(0, centerClicks);
-            Assert.True(loot.TryGetMandatoryLootRequestStatus(requestId, out LootRequestStatus status));
-            Assert.Equal(LootRequestState.Deferred, status.State);
-            Assert.Contains(rig.Logs, line => line.Contains($"Resume requested request={requestId}"));
-
-            bool selectedForLoot = loot.HasSelectedCombatMob(out bool ignoredTarget);
-            Assert.True(ignoredTarget);
-            Assert.False(selectedForLoot);
-            MainViewModelTestHarness.InvokePrivate(loot, "ServiceMandatoryLootRequest", selectedForLoot);
-            Assert.True(loot.TryGetMandatoryLootRequestStatus(requestId, out status));
-            Assert.Equal(LootRequestState.Running, status.State);
-            const LootSystem.LootScanPassResult empty = LootSystem.LootScanPassResult.NoItem;
-            MainViewModelTestHarness.InvokePrivate(loot, "CompleteMandatoryLootRequest", requestId,
-                new LootSystem.LootScanPassOutcome(empty, empty, empty, CameraVerified: true, "test empty pass"));
-
-            rig.OnForwardDown = null;
-            client.X = 5005;
-            client.Y = 4990;
-            client.Distance = Waypoint.DefaultCameraDistanceLock;
-            var combat = (CombatHandler)typeof(MovementSystem).GetField("_combatHandler", PrivateInstance)!.GetValue(rig)!;
-            typeof(CombatHandler).GetField("_lastMoveModeTabTime", PrivateInstance)!.SetValue(combat, DateTime.MinValue);
-            client.TabResults.Enqueue(MonsterA);
-            await rig.Tick(100);
-            await rig.Tick(100);
-            Assert.True(rig.MovementDowns > 1, string.Join(Environment.NewLine, rig.Logs));
-            Assert.Equal(2, rig.TabCount);
-            Assert.Equal(MonsterA, client.Target);
-            Assert.Equal(new[] { MonsterA, MonsterA }, rig.SkillFourTargets);
-            Assert.Empty(rig.SkillThreeTargets);
-
-            client.Target = MonsterB;
-            await rig.Tick(100);
-            await rig.Tick(500);
-            Assert.Equal(new[] { MonsterA, MonsterA, MonsterB }, rig.SkillFourTargets);
         }
 
         [Fact]
-        public async Task SecondStalledMobBacktracksTwoWaypointsThenARepeatRequestsRepot()
+        public async Task DistinctFailedTargetsRequestRepotAfterCompletedBacktrack()
         {
             var client = new FakeClient();
-            using var rig = new DotOpeningRig(client, mode: BotMode.MoveAndAttackAndLoot, sharedCamera: true);
-            var route = new[] { 4980, 4990, 5005, 5030 }.Select(coordinate =>
-                new Waypoint(coordinate, coordinate, MovementPrecision.Medium, BotMode.MoveAndAttackAndLoot)).ToList();
+            using var rig = new DotOpeningRig(client, sharedCamera: true);
+            var route = Enumerable.Range(0, 10).Select(i =>
+                new Waypoint(4990 + i * 10, 4990 + i * 10, MovementPrecision.Medium, BotMode.MoveAndAttack)).ToList();
             typeof(MovementSystem).GetField("_initialPath", PrivateInstance)!.SetValue(rig, route);
-            typeof(MovementSystem).GetField("_waypoints", PrivateInstance)!.SetValue(rig, new Queue<Waypoint>(route.Skip(2)));
+            typeof(MovementSystem).GetField("_waypoints", PrivateInstance)!.SetValue(rig, new Queue<Waypoint>(route.Skip(1)));
+            typeof(MovementSystem).GetField("_lastReachedWaypoint", PrivateInstance)!.SetValue(rig, route[0]);
             typeof(MovementSystem).GetField("_initialResyncDone", PrivateInstance)!.SetValue(rig, true);
-            rig.OnForwardDown = () => client.X = client.Y = 5005;
-            client.TabResults.Enqueue(MonsterB);
+            rig.OnCenterClick = () => client.Target = 0;
 
-            for (int attempt = 0; attempt < 2; attempt++)
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                client.X = client.Y = 5000;
+                client.Target = attempt % 2 == 0 ? MonsterA : MonsterB;
+                client.X = client.Y = (short)(4995 + attempt * 20);
                 await rig.Tick();
                 await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+                if (attempt == 3)
+                    break;
                 Assert.False(rig.IsWaypointRepotRequested);
+                // On the second distinct target, the legacy retreat goes one bend farther.
+                for (int step = attempt == 1 ? -1 : 0; step <= 2; step++)
+                {
+                    client.X = client.Y = (short)(4990 + attempt * 20 + step * 10);
+                    await rig.Tick();
+                }
+                Assert.Equal(BotMode.MoveAndAttack, rig.CurrentMode);
             }
 
-            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
-            Assert.Equal(1, rig.TabCount);
-            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
-            Assert.False(rig.IsSweeping);
-            rig.OnForwardDown = null;
-            client.X = client.Y = 4990;
-            await rig.Tick();
-            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
-            client.X = client.Y = 4980;
-            await rig.Tick();
-            Assert.Equal(BotMode.MoveAndAttackAndLoot, rig.CurrentMode);
-            Assert.Equal(new[] { MonsterA, MonsterB }, rig.SkillFourTargets);
-            Assert.Equal(1, rig.TabCount);
-
-            rig.OnForwardDown = () => client.X = client.Y = 4990;
-            client.TabResults.Enqueue(MonsterA);
-            await rig.Tick();
-            await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
-            Assert.False(rig.IsWaypointRepotRequested);
-            await rig.Tick();
-            await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
-            Assert.True(rig.IsWaypointRepotRequested);
+            Assert.True(rig.IsWaypointRepotRequested, string.Join(Environment.NewLine, rig.Logs));
             Assert.Equal(1, rig.StuckScreenshots);
+            Assert.Equal(0, rig.TabCount);
+        }
+
+        [Fact]
+        public async Task ReturnAtFinalWaypointRestoresStandbyCombatMode()
+        {
+            var client = new FakeClient { Target = null, X = 5005, Y = 5005 };
+            using var rig = new DotOpeningRig(client, sharedCamera: true);
+            rig.OnCenterClick = () => client.Target = 0;
+            await rig.Tick();
+            int tabsBeforeAttack = rig.TabCount;
+            client.Target = MonsterA;
+            await rig.Tick();
+            await rig.Tick((int)BotConstants.Combat.CombatManaStuckTimeoutMs);
+            Assert.Equal(BotMode.OnlyMove, rig.CurrentMode);
+            await rig.Tick();
+            Assert.Equal(BotMode.MoveAndAttack, rig.CurrentMode);
+            Assert.Equal(tabsBeforeAttack, rig.TabCount);
+        }
+
+        private sealed class StallClock : TimeProvider
+        {
+            public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
+            public override DateTimeOffset GetUtcNow() => Now;
         }
 
         [Fact]

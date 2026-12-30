@@ -341,6 +341,21 @@ namespace DriverScanTester.Services
                         double idleMs = (DateTime.Now - _combatIdleStartTime).TotalMilliseconds;
                         if (idleMs >= idleTimeoutMs)
                         {
+                            // A held attack with no mana cost and a still-selected mob is
+                            // a failed attempt. Check the latest sample before treating it as a kill.
+                            if (_attackInputAt != DateTime.MinValue && !_manaConsumedOnCurrentTarget)
+                            {
+                                DateTime now = DateTime.Now;
+                                bool canCompareMana = memoryService.TryGetMana(out short idleMana) && _lastManaValue != int.MinValue;
+                                if (canCompareMana)
+                                    ObserveMana(idleMana, now, currentAction);
+                                if (!_manaConsumedOnCurrentTarget)
+                                {
+                                    _combatIdleStartTime = DateTime.MinValue;
+                                    return RepositionAndAvoidCurrentTarget(currX, currY, now, canCompareMana);
+                                }
+                            }
+
                             _log($"[Combat] Action stuck for {idleMs:F0}ms. Mob dead or stuck. TAB.");
                             EndAttackEpisode();
                             _currentTargetId = 0;

@@ -1252,7 +1252,7 @@ namespace DriverScanTester.ViewModels
                         AppendLog)
                     {
                         NameText = "Camera Vertical Angle",
-                        AddressText = "[Ares.exe + 0x4883F0] + 0x1BE",
+                        AddressText = "[Ares.exe + 0x492470] + 0x1BE",
                         ValueType = LockValueType.Short,
                         ValueText = BotConstants.Camera.StationaryVerticalLock.ToString()
                     });
@@ -3902,7 +3902,7 @@ namespace DriverScanTester.ViewModels
         public int StatisticsItemsSold => BotStatisticsService.Instance.ItemsSold;
 
         /// <summary>
-        /// Money ("segel", <c>[Ares.exe + 0x489BC8] + 0xEBC</c>) gained/lost since money
+        /// Money ("segel", <c>[Ares.exe + 0x493C58] + 0xEBC</c>) gained/lost since money
         /// tracking started in this session (profile restarts and crash recoveries keep the
         /// running total). The zero point is read when the first profile starts and the value
         /// is refreshed during the workflow, after sales and at shutdown.

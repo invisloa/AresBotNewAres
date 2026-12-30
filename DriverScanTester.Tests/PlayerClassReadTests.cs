@@ -8,7 +8,7 @@ namespace DriverScanTester.Tests
 {
     /// <summary>
     /// Covers the current-class read at
-    /// <c>[Ares.exe + 0x489BC8] + 0xA9C</c> (M_CurrentCLassPlayer):
+    /// <c>[Ares.exe + 0x493C58] + 0xA9C</c> (M_CurrentCLassPlayer):
     /// 0 = Knight, 1 = Archer, 2 = Mage/Sorcerer, 3 = Spear.
     /// </summary>
     public sealed class PlayerClassReadTests

@@ -34,7 +34,7 @@ namespace DriverScanTester.Tests
                 GameMemoryService.ReadMemoryDelegate read = (uint pid, ulong address, byte[] buffer, out uint count) =>
                 {
                     byte[]? value = address switch {
-                        0x489BC8 => BitConverter.GetBytes(0x100000UL),
+                        0x493C58 => BitConverter.GetBytes(0x100000UL),
                         0x100060 => BitConverter.GetBytes(Target),
                         0x1003B0 => new[] { Action },
                         0x100C58 => ManaUnavailable ? null : BitConverter.GetBytes(Mana),

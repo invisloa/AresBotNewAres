@@ -641,7 +641,7 @@ namespace DriverScanTester.Tests
                 byte[]? value;
                 switch (address)
                 {
-                    case 0x489BC8:
+                    case 0x493C58:
                         value = BitConverter.GetBytes(playerBase);
                         break;
                     case playerBase + 0x5F8:
@@ -733,7 +733,7 @@ namespace DriverScanTester.Tests
             const ulong yWindowStart = playerBase + 0xEE8 - 20;
             var reads = new Dictionary<ulong, byte[]>
             {
-                [0x489BC8] = BitConverter.GetBytes(playerBase),
+                [0x493C58] = BitConverter.GetBytes(playerBase),
                 [playerBase + 0x5F8] = BitConverter.GetBytes(17),
                 [playerBase + 0x144] = BitConverter.GetBytes((short)590),
                 [playerBase + 0xEE8] = BitConverter.GetBytes((short)559),

@@ -10,7 +10,7 @@ namespace DriverScanTester.Tests
 {
     public sealed class WaypointCoordinateModeTests
     {
-        private const ulong PlayerPointer = 0x489BC8;
+        private const ulong PlayerPointer = 0x493C58;
         private const ulong PlayerBase = 0x100000;
         private const float PreciseX = 100.85f;
         private const float PreciseY = 100.45f;

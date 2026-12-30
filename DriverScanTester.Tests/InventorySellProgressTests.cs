@@ -52,8 +52,8 @@ namespace DriverScanTester.Tests
         [InlineData(5, true, RepotInventoryResult.NoItemsOutsideFirstRow)]
         [InlineData(6, true, RepotInventoryResult.ItemsOutsideFirstRowFound)]
         [InlineData(6, false, RepotInventoryResult.ItemsOutsideFirstRowFound)]
-        [InlineData(36, true, RepotInventoryResult.NoItemsOutsideFirstRow)]
-        [InlineData(41, false, RepotInventoryResult.NoItemsOutsideFirstRow)]
+        [InlineData(36, true, RepotInventoryResult.ItemsOutsideFirstRowFound)]
+        [InlineData(41, false, RepotInventoryResult.ItemsOutsideFirstRowFound)]
         [InlineData(42, true, RepotInventoryResult.ItemsOutsideFirstRowFound)]
         [InlineData(42, false, RepotInventoryResult.ItemsOutsideFirstRowFound)]
         [InlineData(71, true, RepotInventoryResult.ItemsOutsideFirstRowFound)]
@@ -99,11 +99,11 @@ namespace DriverScanTester.Tests
             var memory = new GameMemoryService(0, Read, Write, 0, 8, _ => { });
             var seller = new ItemSellerService(memory, _ => { });
             Assert.Equal(expected, seller.ScanInventoryForDeposit());
-            Assert.True(seller.TryReadDepositSlots(out var allExceptFirstRow));
-            if (slot is >= 6 and < 36 or >= 42)
-                Assert.Equal(slot, Assert.Single(allExceptFirstRow));
+            Assert.True(seller.TryReadDepositSlots(out var depositSlots));
+            if (slot >= 6)
+                Assert.Equal(slot, Assert.Single(depositSlots));
             else
-                Assert.Empty(allExceptFirstRow);
+                Assert.Empty(depositSlots);
 
             Array.Clear(inventory);
             Assert.Equal(RepotInventoryResult.NoItemsOutsideFirstRow, seller.ScanInventoryForDeposit());

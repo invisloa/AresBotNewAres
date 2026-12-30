@@ -10,6 +10,7 @@
       "CompletionMode": 0,
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "",
+      "SelectRepotRouteByStartPosition": false,
       "RepotPaths": [
         {
           "PathFile": "4KharonRepor_01.json",
@@ -21,7 +22,9 @@
           "ProtectionMapNumber": 44,
           "StartPositionTolerance": 5
         }
-      ]
+      ],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 0,
@@ -63,7 +66,10 @@
       "CompletionMode": 1,
       "ExpectedDestinationMapNumber": 45,
       "OperationName": "",
-      "RepotPaths": []
+      "SelectRepotRouteByStartPosition": false,
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 0,
@@ -85,7 +91,10 @@
       "CompletionMode": 0,
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "Wait",
-      "RepotPaths": []
+      "SelectRepotRouteByStartPosition": false,
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     },
     {
       "Type": 3,
@@ -107,13 +116,24 @@
       "CompletionMode": 0,
       "ExpectedDestinationMapNumber": 0,
       "OperationName": "",
-      "RepotPaths": []
+      "SelectRepotRouteByStartPosition": false,
+      "RepotPaths": [],
+      "GoToStorageHouse": null,
+      "GoOutFromStorageHouse": null
     }
   ],
   "MinHpPotions": 2,
   "MinManaPotions": 2,
   "MaxWeightRatio": 0.94,
   "MinMana": 100,
+  "HpPotionPercent": null,
+  "ManaPotionPercent": null,
+  "PotionUseByClass": {
+    "Spear": {
+      "HpPotionPercent": 80,
+      "ManaPotionPercent": 40
+    }
+  },
   "HpBuyTarget": 45,
   "ManaBuyTarget": 25,
   "RedBuyTarget": 5,
@@ -123,24 +143,32 @@
       "MinHpPotions": 2,
       "MinManaPotions": 2,
       "MaxWeightRatio": 0.94,
+      "MaxWeightValue": 1970,
       "MinMana": 100,
-      "HpBuyTarget": 45,
-      "ManaBuyTarget": 25,
-      "RedBuyTarget": 5,
-      "WhiteBuyTarget": 5,
-      "MaxWeightValue": 1970
+      "HpBuyTarget": 75,
+      "ManaBuyTarget": 55,
+      "RedBuyTarget": 4,
+      "WhiteBuyTarget": 4
     }
   },
   "DotOpeningByClass": {
     "Archer": {
       "Enabled": true,
+      "SkillKey": 4,
       "AttackIntervalMs": 3000,
       "IsValid": true
     },
     "Spear": {
       "Enabled": true,
       "SkillKey": 3,
-      "AttackIntervalMs": 1000
+      "AttackIntervalMs": 1000,
+      "IsValid": true
+    },
+    "Mage": {
+      "Enabled": false,
+      "SkillKey": 4,
+      "AttackIntervalMs": 1000,
+      "IsValid": true
     }
   },
   "AutoBuffByClass": {
@@ -180,6 +208,7 @@
     }
   },
   "DryRunRepot": false,
+  "StorageHouseEnabled": false,
   "EnableStartPositionCheck": true,
   "StartPositionX": 127,
   "StartPositionY": 114,

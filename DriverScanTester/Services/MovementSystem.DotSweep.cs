@@ -64,7 +64,7 @@ namespace DriverScanTester.Services
                 IsGameClientForegroundForRecovery() && ValidateDotTarget(stalledTargetId).AttackAllowed &&
                 _memoryService.TryGetSelectedTargetId(out int currentTargetId) && currentTargetId == stalledTargetId)
             {
-                if (_dotOpeningController.HasManaComparison && TryHandleCombatManaStall(stalledTargetId, token))
+                if (TryStartFailedAttackTravel(stalledTargetId, token, _dotOpeningController.HasManaComparison))
                     return true;
 
                 _log($"[DoT] The opening skill stalled on 0x{stalledTargetId:X8} without a verified cast or movement progress. Starting combat recovery.");
@@ -409,6 +409,7 @@ namespace DriverScanTester.Services
                 _dotWaitingForPreviousAttackSince = null;
                 int skillKey = settings.SkillKey;
                 _log($"[Key] {skillKey} down (DoT target 0x{targetId:X8}, action {action}, mana {mana?.ToString() ?? "unreadable"})");
+                ObserveFailedAttackTarget(targetId);
                 _dotHeldSkillKey = skillKey;
                 _dotPositionSettlingSince = null;
                 _dotLastAttackProgressAt = DotOpeningNowProvider();
@@ -428,7 +429,7 @@ namespace DriverScanTester.Services
             encounter.ObserveMana(now, mana, action, canConfirmCast: attacking);
             if (!castAlreadyConfirmed && encounter.CastConfirmed)
             {
-                _combatManaStallRecovery.Reset();
+                ResetFailedAttackHistory();
                 RecordExpContextCombat(targetId);
             }
             if (encounter.IsSequenceComplete(now))

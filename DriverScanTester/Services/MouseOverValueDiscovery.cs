@@ -70,7 +70,7 @@ namespace DriverScanTester.Services
     /// Bookkeeping for TWO-STAGE NPC detection, stage 2 (slow discovery and automatic
     /// calibration).
     ///
-    /// The bot compares the value read at <c>[Ares.exe + 0x4883E8] + 0xC</c> with the
+    /// The bot compares the value read at <c>[Ares.exe + 0x492468] + 0xC</c> with the
     /// configured NPC value while the cursor sweeps the game window. That value is the
     /// hovered object's heap address/ID (see MouseOverValues_Log.txt), so it changes
     /// between game launches and a value captured in an older session no longer matches.

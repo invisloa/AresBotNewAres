@@ -7,7 +7,7 @@ namespace DriverScanTester.Tests
 {
     /// <summary>
     /// Covers the buff-slot array:
-    /// <c>[[Ares.exe + 0x489BE8] + 0x178] + 0x12C + i * 0x50</c> (16-bit values).
+    /// <c>[[Ares.exe + 0x493C78] + 0x178] + 0x12C + i * 0x50</c> (16-bit values).
     /// Slot 0 (0x3EFF9FEC) and slot 1 (0x3EFFA03C) were verified live; the remaining
     /// slots follow the measured 0x50 stride.
     /// </summary>

@@ -10,7 +10,7 @@ namespace DriverScanTester.Utils
     /// without precision loss.
     ///
     /// The editor shows the value the same way the address list (C_CameraHorizontal at
-    /// [Ares.exe + 0x4883F0] + 0x1A8) shows it: the raw 4-byte value, e.g. 1070780928 /
+    /// [Ares.exe + 0x492470] + 0x1A8) shows it: the raw 4-byte value, e.g. 1070780928 /
     /// 0x3FD2D200. Radians are never the stored/displayed form.
     ///
     /// Accepted input (blank = no start angle):

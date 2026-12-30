@@ -18,7 +18,7 @@ public partial class MovementSystem
     {
         if (!TrailRecoveryEnabled || StopOnNavigationStuck || IsNavigationStuck ||
             _expTrailInCity || _waypointRepotRequested || IsReportAndGoBackRequested ||
-            _combatManaBacktrackWaypointsRemaining > 0 || _cotApproachPointsRemaining > 0 ||
+            _returningAfterFailedAttack || _cotApproachPointsRemaining > 0 ||
             _navigationFailureEscalationRequested || _goalReached || token.IsCancellationRequested ||
             Volatile.Read(ref _stopRequested) != 0 || _expTrail is not { IsContinuous: true } trail ||
             !_waypoints.TryPeek(out var current) || !current.Equals(target) ||
@@ -83,7 +83,7 @@ public partial class MovementSystem
         // this call in Update. Do not starve it by holding every tick here.
         RefreshLootBarrier();
         if (_combatGateReturnActive || _combatRecoveryMovementAuthorized || ExpContextReturnActive ||
-            _reverseDiagonalRecovery.IsActive || _combatManaBacktrackWaypointsRemaining > 0)
+            _reverseDiagonalRecovery.IsActive || _returningAfterFailedAttack)
             return false;
 
         bool underPostKillHold = _lootNavigationBarrierHoldsInput || _lootBarrier.IsBlockingNavigation;
@@ -165,7 +165,7 @@ public partial class MovementSystem
         if (IsWaypointSpecialRecoveryActive || _reverseDiagonalRecovery.IsActive ||
             _combatGateReturnActive || ExpContextReturnActive ||
             (_combatRecoveryMovementAuthorized && !underPostKillHold) ||
-            _combatManaBacktrackWaypointsRemaining > 0 || ExpReturnInputBlocked(underPostKillHold))
+            _returningAfterFailedAttack || ExpReturnInputBlocked(underPostKillHold))
             return ExpReturnResult.Deferred;
 
         var result = ExpReturnResult.Interrupted;

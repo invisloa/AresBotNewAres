@@ -96,7 +96,7 @@ namespace DriverScanTester.Models
         /// Optional horizontal camera yaw (left/right camera) applied once when the bot
         /// starts moving toward this point, while W is released and before the leg's
         /// first W-down. The value is the exact 32-bit float bit pattern written at
-        /// [Ares.exe + 0x4883F0] + 0x1A8, so a captured camera angle round-trips
+        /// [Ares.exe + 0x492470] + 0x1A8, so a captured camera angle round-trips
         /// without precision loss. Null = leave the camera untouched. The first point
         /// therefore controls the camera at the start of the whole path.
         /// </summary>

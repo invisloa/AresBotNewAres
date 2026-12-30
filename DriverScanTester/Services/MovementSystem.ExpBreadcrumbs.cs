@@ -29,7 +29,7 @@ namespace DriverScanTester.Services
             !_expTrailInCity && !_waypointRepotRequested && !_goalReached && _pendingExpReturn == null &&
             !IsRecoveryInputOwnershipActive && !IsReportAndGoBackRequested &&
             !_combatGateReturnActive && !ExpContextReturnActive &&
-            !_combatRecoveryMovementAuthorized && _combatManaBacktrackWaypointsRemaining == 0;
+            !_combatRecoveryMovementAuthorized && !_returningAfterFailedAttack;
 
         // Combat can retarget the queue several times before the first physical arrival.
         // Keep the real starting position separate from reached waypoint bookkeeping.

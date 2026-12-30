@@ -11,6 +11,12 @@ namespace DriverScanTester.Services
         internal static SellIgnoreList Shared { get; } =
             new(Path.Combine(AppContext.BaseDirectory, "SellIgnoreList.json"));
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, SellIgnoreList> MapLists = new();
+
+        internal static SellIgnoreList ForMap(int map) =>
+            MapLists.GetOrAdd(map, id => new SellIgnoreList(
+                Path.Combine(AppContext.BaseDirectory, $"SellIgnoreList.{id}.json")));
+
         private readonly object _gate = new();
         private HashSet<int>? _types;
 

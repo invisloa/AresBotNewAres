@@ -121,7 +121,7 @@ namespace DriverScanTester.Services
         public int IncrementCompletedCycles() => Interlocked.Increment(ref _completedCycles);
 
         /// <summary>
-        /// Money ("segel", <c>[Ares.exe + 0x489BC8] + 0xEBC</c>) gained/lost since money
+        /// Money ("segel", <c>[Ares.exe + 0x493C58] + 0xEBC</c>) gained/lost since money
         /// tracking started in this session, or null when no zero point is known. The
         /// total is cumulative: restarting the profile (including after a crash recovery)
         /// re-anchors the zero point instead of discarding the money already counted.
